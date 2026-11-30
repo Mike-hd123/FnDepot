@@ -52,6 +52,8 @@ export interface Instance {
   dataDir?: string;
   // 实例在 woc-lan 的固定 IP（多实例支持：创建时分配并持久化，重建沿用）。缺省=未分配。
   lanIP?: string;
+  // 实例在 woc-mgmt 的固定 IP（管理网 172.30.0.10 起递增；1.7.1-4 双网，重建沿用）。缺省=未分配。
+  mgmtIP?: string;
   kasmUser: string; // 随机生成，服务端注入反代，永不下发前端
   kasmPassword: string;
   createdAt: string;
@@ -283,6 +285,7 @@ export function publicInstance(i: Instance) {
     icon: i.icon,
     dataDir: i.dataDir,
     lanIP: i.lanIP,
+    mgmtIP: i.mgmtIP,
     createdAt: i.createdAt,
     createdBy: i.createdBy,
     memSoftLimitMB: i.memSoftLimitMB,
@@ -327,6 +330,17 @@ export function setInstanceLanIP(id: string, ip: string) {
   persist();
   return inst.lanIP;
 }
+
+// 设置实例在 woc-mgmt 的固定 IP（runInstance 双网挂载时分配；重建容器沿用同 IP）。
+export function setInstanceMgmtIP(id: string, ip: string) {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  inst.mgmtIP = ip;
+  persist();
+  return inst.mgmtIP;
+}
+
+// 兼容旧 store：mgmtIP 缺失即视为未分配（instanceMgmtIP 按规则重分）。
 
 export function findInstance(id: string) {
   return data.instances.find((i) => i.id === id);

@@ -174,5 +174,14 @@ RUN chmod 755 /custom-cont-init.d/01-woc-autostart
 COPY woc-app-init.sh /custom-cont-init.d/02-woc-app
 RUN chmod 755 /custom-cont-init.d/02-woc-app
 
+# 上游 v1.7.1 新增（稳定性修复合入）：启动钩子（03）清残留 X 显示锁（断电/强杀后桌面不再一直「连接中」）；
+# 桌面会话入口改走 woc-startwm.sh：停止容器时先让应用正常退出再停 Xvnc（配 S6_SERVICES_GRACETIME=10s，
+# 与面板侧 STOP_GRACE_SEC=15s 配合），重启/升级不再直接 SIGKILL 致 Chromium/微信崩溃。
+COPY woc-xlock.sh /custom-cont-init.d/03-woc-xlock
+RUN chmod 755 /custom-cont-init.d/03-woc-xlock
+COPY woc-startwm.sh /defaults/startwm.sh
+RUN chmod 755 /defaults/startwm.sh && grep -q graceful_stop /defaults/startwm.sh
+ENV S6_SERVICES_GRACETIME=10000
+
 # 3000 = HTTP web 客户端, 3001 = HTTPS
 EXPOSE 3000 3001

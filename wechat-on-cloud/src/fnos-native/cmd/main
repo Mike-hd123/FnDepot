@@ -185,9 +185,9 @@ do_start() {
   export PANEL_DATA="${PANEL_DATA:-${DATA_DIR}/accounts.json}"
   # 面板版本强制跟随 fnOS 包版本（TRIM_APPVER 去掉 -N 本地后缀），不继承 wizard 保存的旧值：
   # fnOS 升级/重装会保留旧安装写入的 WOC_VERSION 环境变量（如 1.5.2），若用「未设置才默认」的
-  # :- 写法，旧值会覆盖，导致面板版本与实例镜像 tag 错配（1.6.0 面板 + 1.5.2 镜像）。强制赋值
+  # :- 写法，旧值会覆盖，导致面板版本与实例镜像 tag 错配（1.7.1 面板 + 旧版镜像）。强制赋值
   # 后面板与实例镜像 tag 始终与包版本一致，wizard 的「镜像版本」字段仅作展示。
-  export WOC_VERSION="$(echo "${TRIM_APPVER:-1.6.0-2}" | sed -E 's/-[0-9]+$//')"
+  export WOC_VERSION="$(echo "${TRIM_APPVER:-1.7.1-4}" | sed -E 's/-[0-9]+$//')"
   export PANEL_ALLOWED_HOSTS="${PANEL_ALLOWED_HOSTS:-*.mike-hd123.fnos.net}"
   # docker 权限检测：非 root 运行时若无 docker 组，实例管理不可用
   if ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker 2>/dev/null; then
@@ -196,7 +196,21 @@ do_start() {
     fi
   fi
   export WOC_WECHAT_IMAGE="${WOC_WECHAT_IMAGE:-ghcr.nju.edu.cn/gloridust/wechat-on-cloud:latest}"
-  export WOC_DOCKER_NETWORK="${WOC_DOCKER_NETWORK:-woc-lan}"
+  # 实例反代网络：留空 → 面板自动建 woc-instances 隔离网并把自己接入（v1.7.1 上游语义）。
+  # 注意：此前曾写死默认 woc-lan，导致 EXPLICIT_NETWORK 非空、woc-instances 永不建立，
+  # 实例退回 ipvlan 单网、宿主→容器 No route to host → VNC 502（1.7.1-2 修复）。
+  # woc-lan 业务网卡不受影响：docker.ts 的 ensureWocLan 无条件调用，照挂（微信备份同广播域）。
+  export WOC_DOCKER_NETWORK="${WOC_DOCKER_NETWORK:-}"
+  # 1.7.1-4 双网：幂等确保管理网桥 woc-mgmt（172.30.0.0/24）存在。
+  # 独立隔离段，与 woc-lan(192.168.5.x)、默认 bridge(172.17.x) 均不重叠。
+  # 宿主 systemd woc-mgmt.service 也会建，这里双保险（升级/重装/无 systemd 场景兜底）。
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    if ! docker network inspect woc-mgmt >/dev/null 2>&1; then
+      docker network create -d bridge --subnet=172.30.0.0/24 --gateway=172.30.0.1 \
+        -o com.docker.network.bridge.name=br-woc-mgmt woc-mgmt >/dev/null 2>&1 \
+        && echo "woc-mgmt 管理网桥已创建" >> "${VAR_DIR}/migrate.log" 2>/dev/null || true
+    fi
+  fi
   # 默认数据父目录（bind 形态）：1.4.9-5 起导出给面板进程 —— 此前只有 install_callback
   # 知道这个默认值，面板 env 里根本没有 → 孤儿 bind 目录（如删实例留下的
   # woc-data-*）无固定扫描根。现在扫描集合 = 此 env ∪ settings.orphanScanDirs ∪

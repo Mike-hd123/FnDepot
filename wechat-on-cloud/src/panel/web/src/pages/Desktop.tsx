@@ -1440,6 +1440,31 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     }
   };
 
+  // 应用里复制的图片 → 本机（上游 v1.7.1 新增，#91 反方向）：只读容器剪贴板、不占控制权。
+  // HTTPS 写本机剪贴板；局域网 http 下改存图片文件。ClipboardItem 直接收 Promise，
+  // 在点击同一轮发起 write，不会因等待网络丢用户手势。
+  const [copyingImage, setCopyingImage] = useState(false);
+  const copyRemoteImage = () => {
+    if (!id || copyingImage) return;
+    setCopyingImage(true);
+    const image = api.clipboardImage(id);
+    const canWrite = window.isSecureContext && !!navigator.clipboard?.write && typeof ClipboardItem !== 'undefined';
+    const done = canWrite
+      ? navigator.clipboard.write([new ClipboardItem({ 'image/png': image })]).then(() => '已复制到本机剪贴板，可直接粘贴')
+      : image.then((blob) => {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `应用图片-${Date.now()}.png`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+          return '当前为 http 访问，浏览器不允许写剪贴板，已存为图片文件';
+        });
+    done
+      .then((msg) => toast(msg, 'ok'))
+      .catch((e: any) => image.then(() => e, (readErr) => readErr).then((err: any) => toast(err?.message || '复制图片失败', 'error')))
+      .finally(() => setCopyingImage(false));
+  };
+
   const stopInstance = async () => {
     const ok = await confirm({
       title: '关机该实例？',
@@ -1544,6 +1569,17 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                       }}
                     >
                       剪贴板
+                    </button>
+                    <button
+                      className="btn-text"
+                      title="把应用里复制的图片取回本机（HTTPS 写剪贴板，http 存文件）"
+                      disabled={copyingImage}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        copyRemoteImage();
+                      }}
+                    >
+                      {copyingImage ? '正在读取图片…' : '复制应用图片到本机'}
                     </button>
                   </div>
                 </div>
@@ -1887,6 +1923,9 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
               <button className="btn-text" style={{ alignSelf: 'flex-start', marginTop: 6 }} onClick={pullClipboardFromRemote}>
                 ↓ 读取容器剪贴板到此框
               </button>
+              <button className="btn-text" style={{ alignSelf: 'flex-start' }} disabled={copyingImage} onClick={copyRemoteImage}>
+                {copyingImage ? '正在读取图片…' : '复制应用里的图片到本机'}
+              </button>
               <div className="files-hint">
                 局域网 http 访问时浏览器会禁用系统级剪贴板同步，故用此框中转：文本→容器剪贴板，再在应用里 Ctrl+V。
               </div>
@@ -2004,9 +2043,13 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                       ? '这个实例已在别处打开；要在这里用，请点桌面上的「在这里继续使用」'
                       : readOnly
                       ? `「${control?.holder}」正在操作，你当前为只读；要操作请点桌面上的「申请控制」`
-                      : autoEnter
-                        ? '中文输入这里 → 回车直接发送到应用（先点好应用的输入框）。Shift+回车换行。'
-                        : '中文输入这里 → 回车只把文字填进应用输入框，不自动发送（发送由你按）。Shift+回车换行。'
+                      : typeof window !== 'undefined' && window.matchMedia('(max-width: 600px)').matches
+                        ? autoEnter
+                          ? '中文输入，回车发送'
+                          : '中文输入，回车填入'
+                        : autoEnter
+                          ? '中文输入这里 → 回车直接发送到应用（先点好应用的输入框）。Shift+回车换行。'
+                          : '中文输入这里 → 回车只把文字填进应用输入框，不自动发送（发送由你按）。Shift+回车换行。'
                   }
                   rows={1}
                 />

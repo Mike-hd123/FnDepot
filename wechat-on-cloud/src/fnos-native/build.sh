@@ -106,7 +106,7 @@ if [ -n "$APPBAK" ]; then
 fi
 
 # --- 2. fnpack build -d . 结构校验 (产物丢弃) ---
-if ! ( cd "$WORK" && fnpack build -d . ); then
+if ! ( cd "$WORK" && fnpack build --nosign -d . ); then
   echo "ERROR: fnpack build 结构校验失败, 中止" >&2
   exit 1
 fi
