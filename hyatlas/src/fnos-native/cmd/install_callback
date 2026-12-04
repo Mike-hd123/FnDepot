@@ -2,11 +2,11 @@
 # 安装后置（v4.7.3-2 合规修复版）：以 root 跑（privilege run-as:root + username 声明）
 # 职责：运行用户兜底 + share 路径两跳解析 + 幂等迁移 + 数据/运行时/模型属主与可读性修复
 set -u
-LOG="${TRIM_PKGVAR:-/vol1/@appdata/hyatlas}/install.log"
-mkdir -p "${TRIM_PKGVAR:-/vol1/@appdata/hyatlas}"
+LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/install.log"
+mkdir -p "${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}"
 echo "===== install_callback $(date) =====" > "$LOG"
 
-APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/hyatlas}"
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}"
 
 # ── share 根目录：官方两跳解析（与 cmd/main 逐字同款，禁止 source 兄弟文件）──
 # 旧写法 dirname "${TRIM_DATA_SHARE_PATHS}" 在安装阶段拿到未落卷占位路径 /vol0/@appshare/<app>，
@@ -58,9 +58,9 @@ _cov="${TRIM_SHARE_DIR:-}"
 if [ -n "${_cov}" ]; then
   SHARE_ROOT="${_cov%/}/hyatlas"
 else
-  SHARE_ROOT="$(resolve_share_root hyatlas hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
+  SHARE_ROOT="$(resolve_share_root mike-hd123.hyatlas.share hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
 fi
-SHARE_ROOT="${SHARE_ROOT:-/var/apps/hyatlas/shares/hyatlas}"
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hd123.hyatlas.share/shares/hyatlas}"
 APP_SHARE="$(dirname "${SHARE_ROOT}")"
 DATA_DIR="${SHARE_ROOT}/go-data"
 RUN_USER="${TRIM_USERNAME:-hy-memory}"
@@ -83,7 +83,7 @@ chown -R "${RUN_USER}:${RUN_GRP}" "${DATA_DIR}" 2>/dev/null || true
 echo "data dir ready: ${DATA_DIR} (share root ${SHARE_ROOT}, owner ${RUN_USER})" >> "$LOG"
 
 # 1a) shares 软链存在性校验（保留历史兜底，改为不破坏性的两跳之上的校验）：
-#     历史背景：安装/升级期 fnOS 安装器曾把 /var/apps/hyatlas/shares 重建为实体目录，
+#     历史背景：安装/升级期 fnOS 安装器曾把 /var/apps/mike-hd123.hyatlas.share/shares 重建为实体目录，
 #     应用随即读到空壳、真库留在 appshare（4.1.1-4 改名包后数据空过两次）。
 #     现在主路径解析已改成读这条软链本身（两跳第①跳），所以软链状态必须显式核对：
 #       - 软链正常            → 只记录指向，什么都不动（常态）
@@ -91,10 +91,10 @@ echo "data dir ready: ${DATA_DIR} (share root ${SHARE_ROOT}, owner ${RUN_USER})"
 #     保守保留原因：两跳解析的可用性依赖这条软链；它一旦被安装器重建为实体目录，
 #     解析会落到"实体空目录"上而不报错。这条校验是唯一能发现该故障并补救的闸门，
 #     且它本身是幂等 + 不破坏性的（有 bak、不删数据），保留成本低、失效代价高。
-SHARES_LINK="/var/apps/hyatlas/shares"
+SHARES_LINK="/var/apps/mike-hd123.hyatlas.share/shares"
 # SHARE_SRC 必须来自「加固后的解析结果」，不能用早先在实体目录上算出来的路径：
 # 旧写法 SHARE_SRC="${APP_SHARE}" 在 shares 被实体化时恰好等于 SHARES_LINK 自身，
-# 于是 ln -sfn 建出 shares -> /var/apps/hyatlas/shares 的**自指软链**（4.9.0-1 实测）。
+# 于是 ln -sfn 建出 shares -> /var/apps/mike-hd123.hyatlas.share/shares 的**自指软链**（4.9.0-1 实测）。
 SHARE_SRC="$(dirname "${SHARE_ROOT}")"
 heal_shares_link() {
   local _src="$1"
@@ -148,13 +148,13 @@ chown -R "${RUN_USER}:${RUN_GRP}" "${SHARE_ROOT}" 2>/dev/null || true
 
 # 1a-2) 幂等不覆盖迁移（配方 C）：只在 share 目标为空时从老位置 cp -a，源保留不删
 #       老位置 = @appdata（TRIM_PKGVAR）与 @appcenter（TRIM_APPDEST）下的历史数据目录。
-MIG_LOG="${TRIM_PKGVAR:-/vol1/@appdata/hyatlas}/migrate.log"
+MIG_LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/migrate.log"
 if [ -z "$(ls -A "${DATA_DIR}" 2>/dev/null)" ]; then
   for OLD in \
-    "${TRIM_PKGVAR:-/vol1/@appdata/hyatlas}/go-data" \
-    "${TRIM_PKGVAR:-/vol1/@appdata/hyatlas}/data" \
-    "${TRIM_APPDEST:-/vol1/@appcenter/hyatlas}/go-data" \
-    "${TRIM_APPDEST:-/vol1/@appcenter/hyatlas}/data" ; do
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/go-data" \
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}/go-data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}/data" ; do
     if [ -d "$OLD" ] && [ -n "$(ls -A "$OLD" 2>/dev/null)" ]; then
       if cp -a "$OLD/." "${DATA_DIR}/" 2>/dev/null; then
         echo "$(date) migrated: $OLD -> ${DATA_DIR} (source kept)" >> "$MIG_LOG" 2>/dev/null || true
@@ -172,7 +172,7 @@ else
 fi
 
 # 1b) 运行时目录/文件（日志、pid、HOME、TMPDIR）属主归还
-VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/hyatlas}"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}"
 chown -R "${RUN_USER}:${RUN_GRP}" "${VAR_DIR}" 2>/dev/null || true
 mkdir -p "${VAR_DIR}/home" "${VAR_DIR}/tmp" 2>/dev/null || true
 chown "${RUN_USER}:${RUN_GRP}" "${VAR_DIR}/home" "${VAR_DIR}/tmp" 2>/dev/null || true

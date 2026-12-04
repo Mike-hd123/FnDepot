@@ -5,8 +5,8 @@
 # ⚠️ 本库是 hyatlas 的长期记忆正源，清掉不可恢复；wizard 里已用红字强调。
 # 注意：uninstall_callback 里 TRIM_TEMP_LOGFILE 不生效（系统不支持），失败只写自己的日志。
 set -u
-VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/hyatlas}"
-APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/hyatlas}"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}"
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}"
 PID_FILE="${VAR_DIR}/panel.pid"
 GW_PID_FILE="${VAR_DIR}/gateway.pid"
 LOG="${VAR_DIR}/uninstall.log"
@@ -55,9 +55,9 @@ _cov="${TRIM_SHARE_DIR:-}"
 if [ -n "${_cov}" ]; then
   SHARE_ROOT="${_cov%/}/hyatlas"
 else
-  SHARE_ROOT="$(resolve_share_root hyatlas hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
+  SHARE_ROOT="$(resolve_share_root mike-hd123.hyatlas.share hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
 fi
-SHARE_ROOT="${SHARE_ROOT:-/var/apps/hyatlas/shares/hyatlas}"
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hd123.hyatlas.share/shares/hyatlas}"
 
 # ── 先停进程，避免清数据时服务还在写 ──
 # main 脚本与本脚本同目录（/var/apps/<app>/cmd/），卸载阶段 TRIM_APPDEST 可能已被清空

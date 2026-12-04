@@ -27,6 +27,8 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-/vol2/1000/download/hyatlas-5.0.0-1-x86.fpk}"
+# 确定性手拼包 = 中间产物（逐字节可复现，SHA_BIN/SHA_ONNX 断言金标准）；最终上架包由 fnpack 签名产出
+DET_OUT="$(mktemp -u "${TMPDIR:-/tmp}/hyatlas-det-XXXXXX.fpk")"
 VER="5.0.0-1"   # 本包版本，manifest 校验与身份闸提示共用（上游版本 + fork 修订号）
 REF_FPK="/vol2/1000/workspace/hy450-sync/out/hyatlas-4.5.0-2-x86.fpk"   # 242,218,811B 实测存在；其内层模型三件套 sha 与 SHA_ONNX/SHA_ORT/SHA_TOK 逐件相同
 
@@ -172,7 +174,7 @@ if [ -n "$BAK" ]; then
   echo "$BAK" >&2
   exit 1
 fi
-python3 - "$OUT" << 'PYEOF'
+python3 - "$DET_OUT" << 'PYEOF'
 import gzip, os, stat, sys, tarfile
 out = sys.argv[1]
 # 外层钉死自已发布产物（uid/gid=hermes-studio 运行身份，tar 路径无 ./ 前缀）
@@ -244,7 +246,31 @@ os.replace(out + '.tmp', out)
 print('fpk assembled')
 PYEOF
 
+echo "=== 3.5/4 fnpack 签名打包（上架必需）==="
+# 确定性手拼包 DET_OUT 仅作内容中间产物；最终 OUT 由 fnpack 产出签名包
+# （fnpack 自动生成 META-INF/signature.json + checksums.json + developer.crt）。
+# fnpack 需要 app/ 目录（它自己打 app.tgz），故把确定性 app.tgz 解包成 app/ 再喂 fnpack；
+# 内容与确定性 app.tgz 完全一致 → 下方 SHA_BIN/SHA_ONNX 断言仍对最终包内 app.tgz 生效。
+# LOCAL=1 跳过签名（直接用确定性未签名包，仅本机调试，不可上架）。
+mkdir -p "$STAGING/app"
+tar -xzf "$STAGING/app.tgz" -C "$STAGING/app"
+rm -f "$STAGING/app.tgz"   # 移除裸 app.tgz，避免 fnpack 见到 app/ 与 app.tgz 并存时歧义
+if [ "${LOCAL:-0}" = "1" ]; then
+  cp "$DET_OUT" "$OUT"
+  echo "ℹ️  LOCAL=1：输出确定性未签名包（不可上架，仅本机调试）"
+else
+  (cd "$STAGING" && fnpack build -d "$STAGING" > /tmp/hyatlas-fnpack.log 2>&1) || { cat /tmp/hyatlas-fnpack.log >&2; echo "FATAL: fnpack build 失败" >&2; exit 1; }
+  grep -q 'Packing successfully' /tmp/hyatlas-fnpack.log || { cat /tmp/hyatlas-fnpack.log >&2; echo "FATAL: fnpack 未成功打包" >&2; exit 1; }
+  SIGNED="$(ls "$STAGING"/mike-hd123.hyatlas.share*.fpk 2>/dev/null | head -1)"
+  [ -n "$SIGNED" ] || { echo "FATAL: fnpack 未产出签名 fpk" >&2; exit 1; }
+  mv "$SIGNED" "$OUT"
+  rm -f "$DET_OUT"
+fi
+
 echo "=== 4/4 verify (structural) ==="
+# 校验段大量用 `tar | grep -q`：grep -q 命中即退 → tar 收 SIGPIPE(141) → pipefail 把管道判成非零 →
+# `if !` 误判成"未命中"（时序相关、时好时坏）。本段错误由显式 FAIL 标志管理，不依赖 pipefail，故临时关闭。
+set +o pipefail
 GOT_SHA=$(sha256sum "$OUT" | cut -d' ' -f1)
 GOT_SIZE=$(stat -c '%s' "$OUT")
 FAIL=0
@@ -257,8 +283,8 @@ fi
 # 2) manifest 版本/appname
 GOT_VER=$(tar -xOf "$OUT" manifest | awk -F'= *' '$1 ~ /^version/ {print $2}' | tr -d ' ')
 GOT_APP=$(tar -xOf "$OUT" manifest | awk -F'= *' '$1 ~ /^appname/ {print $2}' | tr -d ' ')
-if [ "$GOT_VER" != "$VER" ] || [ "$GOT_APP" != "hyatlas" ]; then
-  echo "FAIL: manifest appname=$GOT_APP version=$GOT_VER (expected hyatlas $VER)" >&2; FAIL=1
+if [ "$GOT_VER" != "$VER" ] || [ "$GOT_APP" != "mike-hd123.hyatlas.share" ]; then
+  echo "FAIL: manifest appname=$GOT_APP version=$GOT_VER (expected mike-hd123.hyatlas.share $VER)" >&2; FAIL=1
 fi
 
 # 3) shares 校验/自愈回调在位（install/upgrade 双回调都含特征串）
@@ -293,15 +319,18 @@ for f in main install_callback upgrade_callback uninstall_callback; do
 done
 
 # 4) app.tgz payload 完整（二进制 + 模型三件套 + 网关 + ui/config）
+#    ⚠️ 兼容两种 tar 路径前缀：确定性手拼 app.tgz 用 ./hyatlas-go，fnpack 产的 app.tgz 用 hyatlas-go（无 ./）。
 tar -xf "$OUT" -O app.tgz > "$STAGING/inner.tgz"
-for p in './hyatlas-go' './models/model_int8.onnx' './models/libonnxruntime.so' './models/tokenizer.json' './gateway/gateway_proxy.py' './ui/config' './env.example'; do
-  if ! tar -tzf "$STAGING/inner.tgz" "$p" >/dev/null 2>&1; then
+INNER_LIST="$(tar -tzf "$STAGING/inner.tgz" 2>/dev/null | sed 's#^\./##')"
+for p in 'hyatlas-go' 'models/model_int8.onnx' 'models/libonnxruntime.so' 'models/tokenizer.json' 'gateway/gateway_proxy.py' 'ui/config' 'env.example'; do
+  if ! grep -qxF "$p" <<<"$INNER_LIST"; then
     echo "FAIL: app.tgz missing $p" >&2; FAIL=1
   fi
 done
 
 # 5) 内层二进制 = 本次构建的新二进制（防旧包混入）
-INNER_BIN_SHA=$(tar -xzf "$STAGING/inner.tgz" -O ./hyatlas-go | sha256sum | cut -d' ' -f1)
+#    从 check4 已解出的 inner.tgz（fnpack 产的 app.tgz）里取 hyatlas-go（无 ./ 前缀）
+INNER_BIN_SHA=$(tar -xzOf "$STAGING/inner.tgz" hyatlas-go 2>/dev/null | sha256sum | cut -d' ' -f1)
 if [ "$INNER_BIN_SHA" != "$SHA_BIN" ]; then
   echo "FAIL: inner hyatlas-go sha mismatch ($INNER_BIN_SHA != $SHA_BIN)" >&2; FAIL=1
 fi
