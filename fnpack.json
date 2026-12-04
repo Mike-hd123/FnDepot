@@ -1,106 +1,117 @@
 {
- "schema_version": "2",
- "source_info": {
-  "name": "Mike 的飞牛应用源",
-  "author": "Mike",
-  "homepage": "https://github.com/Mike-hd123",
-  "description": "个人维护的飞牛 fnOS 第三方应用源：自打包 NAS 应用，fpk 安装包 + 上游源码 fork + fnpack.json 单文件索引，均为上游开源项目的 NAS 原生化打包。"
- },
- "apps": {
-  "wechat-on-cloud": {
-   "display_name": "云微",
-   "desc": "NAS 原生微信面板：Node.js 面板 + dockerode 管理微信实例容器，ipvlan 单网卡直连局域网，数据落主机目录，移动端触屏优化。上游项目：Gloridust/WechatOnCloud。",
-   "platform": [
-    "all"
-   ],
-   "categories": [
-    "生活服务",
-    "系统工具"
-   ],
-   "icon_url": "./wechat-on-cloud/ICON.PNG",
-   "maintainer": "Mike",
-   "maintainer_url": "https://github.com/Mike-hd123",
-   "distributor": "Mike",
-   "run_as": "package",
-   "install_type": "root",
-   "is_docker": false,
-   "service_port": "8080",
-   "releases": {
-    "1.7.1-4": {
-     "changelog": "1.7.1-4（2026-11-30）：真双网——实例容器同时挂 woc-lan(ipvlan 192.168.5.x 业务网，微信备份同广播域，默认路由走它出网) + woc-mgmt(独立 bridge 172.30.0.0/24 管理网，仅 VNC/3000 反代用)。面板 VNC 反代优先取容器 woc-mgmt IP(172.30.x)，宿主走 docker 桥可达，彻底摆脱 ipvlan/arp-fix 钉子；主网卡仍是 woc-lan、默认路由不变，微信出网不受影响，不挂默认 bridge(172.17.x)。ensureMgmtNet 幂等附加网卡(store.mgmtIP 持久化重建沿用)，cmd/main do_start 幂等建桥(与宿主 woc-mgmt.service 双保险)。【2026.12.3 重新发布】启用开发者签名打包（META-INF 三件套）+ 包名统一为 mike-hd123.woc.share（入口 ID 遵 fnpack 32 字符上限取缩写），fpk 走主 Release v2026.12.03。⚠️ 包名变更=新应用标识，旧安装需卸载重装；share 数据目录 wechat-on-cloud 不变、数据保留。③修 run-as=package 非 root 下 docker 权限——install/upgrade_callback 补幂等 usermod -aG docker（面板 dockerode 连 /var/run/docker.sock 属 root:docker，非 root 须在 docker 组，否则实例管理全废），加组后需重启面板生效。",
-     "updated_at": "2026-12-03T17:00:00+08:00",
-     "packages": {
-      "all": {
-       "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/mike-hd123.woc.share.fpk",
-       "sha256": "dd91e46ecc3e880e44f84623834be9c8f82ceed3cabcfae0d7aaf4b9f6e47f73",
-       "size": 15822149
-      }
-     }
-    }
-   }
+  "schema_version": "2",
+  "source_info": {
+    "name": "Mike 的飞牛应用源",
+    "author": "Mike",
+    "homepage": "https://github.com/Mike-hd123",
+    "description": "个人维护的飞牛 fnOS 第三方应用源：自打包 NAS 应用，fpk 安装包 + 上游源码 fork + fnpack.json 单文件索引，均为上游开源项目的 NAS 原生化打包。"
   },
-  "hyatlas": {
-   "display_name": "混元记忆",
-   "desc": "混元记忆系统：AI 长期记忆与知识库。v4 纯 Go 单二进制，内置 ONNX Runtime int8 向量引擎(bge-large-zh 1024d)，移除 llama.cpp 18080 依赖；dashboard 全量汉化 + 移动端响应式；chromem-go 存储，fnOS 网关 socket 入口 /app/hyatlas，端口 19528。上游项目：tuancookiez-hub/HyAtlas-Memory。",
-   "platform": [
-    "x86"
-   ],
-   "categories": [
-    "AI赋能"
-   ],
-   "icon_url": "./hyatlas/ICON.PNG",
-   "maintainer": "Mike",
-   "maintainer_url": "https://github.com/Mike-hd123",
-   "distributor": "Mike",
-   "run_as": "package",
-   "install_type": "root",
-   "is_docker": false,
-   "service_port": "19528",
-   "releases": {
-    "5.0.0-1": {
-     "changelog": "5.0.0-1：同步上游 v4.9.1→v5.0.0（49 commits / 148 files / +11715 −2412，上游首个 5.x 大版本）。上游要点：①catch-up extraction（catchup.go，漏抽/抽失败的 L2 定期补抽，key 到达即触发）；②写路径单次 embedding（dedupe 搜索/事实/镜像共用一个向量）+ 倒排关键词索引；③search 重构成显式流水线（search_pipeline.go，handleSearch 拆命名步骤：embed once→向量/子句/关键词/标识符→融合→MMR 多样性 HYATLAS_MMR_LAMBDA→链接事实补入→层配额→渲染）；④别名全面进 store 层（SetAliases/owners/canonicalOwner/ownerWhere，list/search/forget 全别名感知）；⑤链接事实（reconcile 产 links，召回 admitLinkedFacts，图谱召回占 limit 内 1/3）+ 周期事件 series（series_count/series_dates）；⑥镜像 Hermes 的 replace/remove 为可逆 forget（forget.go，mirrors/replacedBy）；⑦/flush 端点 + 优雅停机（beginExtract/endExtract 等待在跑抽取、bg.Wait）；⑧typed retire 记录（Retire{By,How} 单点）、raw decay 计数、usage 合并写（usageQueued 单飞）、LLM 宽松解码只在解析错误重试、tokenizer 有界扫描（longestToken）、embedding 张量释放、lite 标识符检索与经验在检索内过滤；⑨admin 维护面（bulk delete admin 闸、doctor/onboarding 属插件侧不取）。上游 5.0 移除了 15 个旧 assets 并换 5.0 hero/infographics；.env.example/README/hyatlas-go.ps1 按上游安全口径更新。fork 合并细节：区间补丁 git diff v4.9.1..v5.0.0 --binary 排除 plugins/**（上游 Hermes 插件整轮重写 onboarding/doctor，fork 对应的是 DSH hy-memory 插件，不取）与 assets/**（hero/infographics 直取、上游删的 15 个旧图照删、fork 的 v3 时代老图保留），git apply --reject 后对 12 个分歧文件改用 git merge-file 三方合并（base=v4.9.1，fork/v5.0.0 双侧），53 个冲突块逐块手解（store.go 16、bge/bge.go 12、server.go 8、.env.example/README/extract_context/pages/reconcile/fixes_test/search_quality_test 各 1-3）——比预评估的 34 多，是三方逐行对齐后的真实数。定制存活清单逐项核验：端口 19528 与 fnos-native 控制层零触碰；delete_guard 三道闸 + dry_run 默认开 + 审计行原样（上游 handler 级 admin 闸不取，语义由 guard 承担，上游新测试 TestBulkDeleteNeedsAdmin 断言的是上游姿势故失败，见下）；includeExpired 6 参签名保留，上游新调用点经 searchOpts.includeExpired 透传，API include_expired 进 searchRequest→searchRun→SearchOwnersVec；embedDims/status 报实存维度，rebuildIndex 零向量查询用 s.dimFor(l)（1024）；bge-large-zh 双布局 fork 版整目录保留并把上游 longestToken 有界扫描移植进 bge_legacy_en.go（防单 token 二次方卡死）；汉化面板零触碰（上游本轮 dashboard 无改动）；System1 不写 L1（上游的 addWithVector L1 mirror 剔除）；L7 dedup 0.80+硬顶 100、retryWorker、touch/patch、LLM 关思考补丁三方自动合并后 grep+单测复核存活。持久层换血：fork 的 1s debounce 合流器（HYATLAS_INDEX_FLUSH_SEC）退役，换上游 flushLoop（固定 1s 间隔 + dirty 标记 + Close 停机排空 + Flush() + POST /api/v1/flush），行为等价（1s=fork 默认）；fork persistIndex 保留为元数据补丁与重建守卫的同步落盘桥（markDirty+Flush）；usage 计数改 usageQueued CAS；fork closedFlag/usageWriteMu 由上游 pending.Wait+closeMu 等价替代。固定回填：上游新测试 NewMemoryStore 4 参补 dims=384（6 处）、textCountingEmbedder/countingEmbedder 补 Dim()、search_pipeline 的 SearchOwnersVec 补 includeExpired 位。质量：go build/go vet 全绿；go test 失败 12 项 vs 基线 11——旧基线 10 项里 9 项逐名保持（TestSetExtractedSurvivesRestart 被上游 extracted 持久化路径修复转 pass，3 次复跑稳定），新增 3 项各有归属：TestWritePathEmbedsEachTextOnce（断言上游 L1 mirror 行为，fork 刻意移除）、TestBulkDeleteNeedsAdmin（断言上游 handler 级 admin 闸与无 dry_run 即写，fork 为 guard 三道闸 + dry_run 默认开）、TestEpisodeLoadsOldStateWithoutNextTry（上游 TempDir RemoveAll 夹具竞争，与基线内 TestEpisodePersistsAcrossRestart 同款，单跑 6/6 过）。按「出现新失败即停」约定，本包**未推送**，等拍板。二进制 sha bb3376bab085b4a568c48ad9ce2bd15e1c69c96509cea66cac2bc371e5459ae3（go1.27.1，CGO_ENABLED=1，-trimpath，-buildvcs=false，GOAMD64=v1，16,873,936B；/vol2 与 /vol1 两份不同挂载重编逐字节一致；-buildvcs=false 与 4.9.1-1 出货件 buildinfo 形状一致——git 仓库内默认 VCS 戳会让两路径产物不一致）。现役 4.9.1-1 二进制留底 bin/hyatlas-go-linux-amd64.bak_20261020_4911（sha 1cb6d4cc…）。 【fork 补丁 · LLM 关思考】上游 llm.go 发请求时既不带 max_tokens 也不带任何关思考参数，而本机 octopus 三条别名 （compression/chat/default）的 pri=1 全是 reasoning-first 模型（neohorse-1-9b / deepseek-flash / glm-5.3-flash），于是「只回 JSON」的整理任务把整个输出预算烧在 reasoning_content 上、content 返回空且 finish_reason=length，单 cluster 稳定 ok=false in 9m55s/10m0s（= consolidateTimeout 被烧穿），4 轮下来 ClustersRun:2 而 ClustersPending 死卡 1399~1401、净进度≈0。同一 1,905-token 输入实测：原样 95.0s/6,000 token/17,502 字推理/正文 0；reasoning_effort:\"none\" 与 chat_template_kwargs 嵌套姿势都被渠道忽略；**顶层 enable_thinking:false 12.4s/732 token/0 推理/正文 1,837 字且可直接 json.loads（20 条 operations 齐全）**；4 路并发同 prompt 各 7.6s 全成功 ⇒ 不是排队。改动（llm.go + server.go）：LLMClient 增 DisableThinking/MaxTokens 两个字段，请求体在 chatOnce 里统一构造（主/兜底模型都生效），带顶层 enable_thinking=false（由 HYATLAS_LLM_DISABLE_THINKING 控制，**默认开**，=off 回上游姿势）；MaxTokens>0 才发 max_tokens（HYATLAS_LLM_MAX_TOKENS，默认 0 保持不截断）；**遇 HTTP 400 自动去掉该字段重试一次**（防个别渠道不认未知字段）；启动日志新增一行 `llm: enable_thinking=false on=…, max_tokens=…` 供装机后复核。新增 5 项单测（llm_thinking_fork_test.go）覆盖：默认带键且不发 max_tokens、设了才发、400 去键重试且第二次不带、未开该选项时不重试、空回复错误里点明 finish_reason。预期效果：单 cluster 由「10 分钟零产出」变「~12 秒有产出」，每轮可消化的 cluster 从 2 个变数十个，1,400 个积压才开始被吃掉，L5 知识与 L6 schema（ultra 独有 System2 产物）恢复增长。⚠ 明确不采用 HYATLAS_MODE=pro 止血：mode.go 里 Consolidates()==(mode==ultra)，pro 会连 L5/L6 一起关掉。",
-     "updated_at": "2026-10-20T08:45:00+08:00",
-     "packages": {
-      "x86": {
-       "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/hyatlas-5.0.0-1-x86.fpk",
-       "sha256": "a53e0d401a88181ecab59f1812f4a86e48a3de847fee0f42ce82719da25441de",
-       "size": 239669421
+  "apps": {
+    "wechat-on-cloud": {
+      "display_name": "云微",
+      "desc": "NAS 原生微信面板：Node.js 面板 + dockerode 管理微信实例容器，ipvlan 单网卡直连局域网，数据落主机目录，移动端触屏优化。上游项目：Gloridust/WechatOnCloud。",
+      "platform": [
+        "all"
+      ],
+      "categories": [
+        "生活服务",
+        "系统工具"
+      ],
+      "icon_url": "./wechat-on-cloud/ICON.PNG",
+      "maintainer": "Mike",
+      "maintainer_url": "https://github.com/Mike-hd123",
+      "distributor": "Mike",
+      "run_as": "package",
+      "install_type": "root",
+      "is_docker": false,
+      "service_port": "8080",
+      "releases": {
+        "1.7.1-4": {
+          "changelog": "1.7.1-4（2026-11-30）：真双网——实例容器同时挂 woc-lan(ipvlan 192.168.5.x 业务网，微信备份同广播域，默认路由走它出网) + woc-mgmt(独立 bridge 172.30.0.0/24 管理网，仅 VNC/3000 反代用)。面板 VNC 反代优先取容器 woc-mgmt IP(172.30.x)，宿主走 docker 桥可达，彻底摆脱 ipvlan/arp-fix 钉子；主网卡仍是 woc-lan、默认路由不变，微信出网不受影响，不挂默认 bridge(172.17.x)。ensureMgmtNet 幂等附加网卡(store.mgmtIP 持久化重建沿用)，cmd/main do_start 幂等建桥(与宿主 woc-mgmt.service 双保险)。【2026.12.3 重新发布】启用开发者签名打包（META-INF 三件套）+ 包名统一为 mike-hd123.woc.share（入口 ID 遵 fnpack 32 字符上限取缩写），fpk 走主 Release v2026.12.03。⚠️ 包名变更=新应用标识，旧安装需卸载重装；share 数据目录 wechat-on-cloud 不变、数据保留。③修 run-as=package 非 root 下 docker 权限——install/upgrade_callback 补幂等 usermod -aG docker（面板 dockerode 连 /var/run/docker.sock 属 root:docker，非 root 须在 docker 组，否则实例管理全废），加组后需重启面板生效。",
+          "updated_at": "2026-12-03T17:00:00+08:00",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/mike-hd123.woc.share.fpk",
+              "sha256": "dd91e46ecc3e880e44f84623834be9c8f82ceed3cabcfae0d7aaf4b9f6e47f73",
+              "size": 15822149
+            }
+          }
+        },
+        "1.7.1-2": {
+          "changelog": "1.7.1-2（2026-12-04）：ipvlan 网段通用化——woc-lan 段不再写死 192.168.5.0/24，改为=父网卡物理段自动探测（容器网关=真实路由器，能出网+微信同广播域），别人 NAS 装不再撞段；容器 IP 改高位避让（.254 往下，排除网关/NAS/ARP 存活设备），不再写死 .50（实测 .50/.51/.52 已被物理网设备占用）；废弃 ipvl0/.51（woc-lan=物理段后同段会 ARP 冲突，反代走 woc-mgmt 桥），装/升级/卸载幂等清理残留；保留双网卡 woc-lan(业务)+woc-mgmt(管理)。另含桌面端 VNC 工具栏修复（.ws-more 重复 display:none 致桌面顶栏空、手机正常）与 VNC 连不上 7 环修复（真根因=noVNC 拼 ws URL 的 path 带前导斜杠→//app 双斜杠→网关 404）。⚠️ 包名已统一为 mike-woc.fpk（旧 mike-hd123.woc.share.fpk 作废）。",
+          "updated_at": "2026-12-04T13:25:00+08:00",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/mike-woc.fpk",
+              "sha256": "ffba0f07c3c777577cd7cfa5000ec3142e6d536f1d231f9f80ec247e89249e41",
+              "size": 15851243
+            }
+          }
+        }
       }
-     }
-    }
-   }
-  },
-  "vikunja": {
-   "display_name": "待办",
-   "desc": "自托管待办管理面板 —— Vikunja v2.8.0，Go 单二进制静态链接，SQLite 存储，新增任务/项目回收站(30天)，19 个安全修复(含任意文件读取 GHSA-fppf-ghrf-8wp7)，桌面 3456 + 手机 /app/vikunja 双通道。上游项目：go-vikunja/vikunja（v2.8.0）。",
-   "platform": [
-    "x86"
-   ],
-   "categories": [
-    "办公工具",
-    "生活服务"
-   ],
-   "icon_url": "./vikunja/ICON.PNG",
-   "maintainer": "kolaente",
-   "maintainer_url": "https://github.com/go-vikunja/vikunja",
-   "distributor": "Mike",
-   "distributor_url": "https://github.com/Mike-hd123",
-   "run_as": "package",
-   "install_type": "volume",
-   "is_docker": false,
-   "service_port": "3456",
-   "releases": {
-    "2.8.0-1": {
-     "changelog": "2.8.0-1（2026-11-06）：同步上游 v2.8.0（340 commits：75 features / 140 fixes / 33 deps）。安全为重：19 个安全修复——高危 GHSA-fppf-ghrf-8wp7（v1 API XML 绕过只读字段→任意文件读取，0.14.0 起即有）、GHSA-pp3p-qw5m-rgm2（逾期 webhook 泄漏他人私有项目）、DoS 系列日历/导入/超宽图片/巨型表格、2FA 重放、SSO 抢号；新功能：任务/项目回收站（删除可撤销、30 天自动清）、OIDC 显式账号绑定、groups claim 建团队、登录失败 10 次锁定、Quick Add 自然语言日期（'两周后'）、时间跟踪显示记录人+任务页停表、色盲友好图标化逾期标记、升级时自动回订已退订任务。fork 定制六项逐条存活（fpk 解包实证）：systemd+override User=vikunja、share 两跳解析四脚本、WAL/-shm 迁移对（2.7.1 血泪坑）、卸载双选、tk_/Webhook/CalDAV、桌面 3456+手机 /app/vikunja。前端切 rolldown 构建链但 sidecar 锚点语义不变——净室运行时实测 8 项全过（HTML 前缀重写/API_URL 注入/JS·CSS·二级 chunk/favicon/PWA 全 200、v2 路由 401 通）。注意：v2.8.0 起 service.JWTSecret deprecated（改用 service.secret），现役配置仅日志 WARN 不断，功能不受影响，迁移另立项。二进制 sha256 e445714c…88e2607b（zip 内自带 .sha256 校验 + 包内与上游官方 cmp 逐字节一致）；fpk sha256 5cfa7656de1e17897529693f0034c38c5af12ab0e34a68cf7b79df380ab356b1（48,850,552B）。用户实测通过（2026-11-06）。",
-     "packages": {
-      "x86": {
-       "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/vikunja-2.8.0-1-x86.fpk",
-       "sha256": "8d928acfbc5c50f3fab4cce1d36436a7cbb569992e696fcb6ec53d0760c89fd1",
-       "size": 48853549
+    },
+    "hyatlas": {
+      "display_name": "混元记忆",
+      "desc": "混元记忆系统：AI 长期记忆与知识库。v4 纯 Go 单二进制，内置 ONNX Runtime int8 向量引擎(bge-large-zh 1024d)，移除 llama.cpp 18080 依赖；dashboard 全量汉化 + 移动端响应式；chromem-go 存储，fnOS 网关 socket 入口 /app/hyatlas，端口 19528。上游项目：tuancookiez-hub/HyAtlas-Memory。",
+      "platform": [
+        "x86"
+      ],
+      "categories": [
+        "AI赋能"
+      ],
+      "icon_url": "./hyatlas/ICON.PNG",
+      "maintainer": "Mike",
+      "maintainer_url": "https://github.com/Mike-hd123",
+      "distributor": "Mike",
+      "run_as": "package",
+      "install_type": "root",
+      "is_docker": false,
+      "service_port": "19528",
+      "releases": {
+        "5.0.0-1": {
+          "changelog": "5.0.0-1：同步上游 v4.9.1→v5.0.0（49 commits / 148 files / +11715 −2412，上游首个 5.x 大版本）。上游要点：①catch-up extraction（catchup.go，漏抽/抽失败的 L2 定期补抽，key 到达即触发）；②写路径单次 embedding（dedupe 搜索/事实/镜像共用一个向量）+ 倒排关键词索引；③search 重构成显式流水线（search_pipeline.go，handleSearch 拆命名步骤：embed once→向量/子句/关键词/标识符→融合→MMR 多样性 HYATLAS_MMR_LAMBDA→链接事实补入→层配额→渲染）；④别名全面进 store 层（SetAliases/owners/canonicalOwner/ownerWhere，list/search/forget 全别名感知）；⑤链接事实（reconcile 产 links，召回 admitLinkedFacts，图谱召回占 limit 内 1/3）+ 周期事件 series（series_count/series_dates）；⑥镜像 Hermes 的 replace/remove 为可逆 forget（forget.go，mirrors/replacedBy）；⑦/flush 端点 + 优雅停机（beginExtract/endExtract 等待在跑抽取、bg.Wait）；⑧typed retire 记录（Retire{By,How} 单点）、raw decay 计数、usage 合并写（usageQueued 单飞）、LLM 宽松解码只在解析错误重试、tokenizer 有界扫描（longestToken）、embedding 张量释放、lite 标识符检索与经验在检索内过滤；⑨admin 维护面（bulk delete admin 闸、doctor/onboarding 属插件侧不取）。上游 5.0 移除了 15 个旧 assets 并换 5.0 hero/infographics；.env.example/README/hyatlas-go.ps1 按上游安全口径更新。fork 合并细节：区间补丁 git diff v4.9.1..v5.0.0 --binary 排除 plugins/**（上游 Hermes 插件整轮重写 onboarding/doctor，fork 对应的是 DSH hy-memory 插件，不取）与 assets/**（hero/infographics 直取、上游删的 15 个旧图照删、fork 的 v3 时代老图保留），git apply --reject 后对 12 个分歧文件改用 git merge-file 三方合并（base=v4.9.1，fork/v5.0.0 双侧），53 个冲突块逐块手解（store.go 16、bge/bge.go 12、server.go 8、.env.example/README/extract_context/pages/reconcile/fixes_test/search_quality_test 各 1-3）——比预评估的 34 多，是三方逐行对齐后的真实数。定制存活清单逐项核验：端口 19528 与 fnos-native 控制层零触碰；delete_guard 三道闸 + dry_run 默认开 + 审计行原样（上游 handler 级 admin 闸不取，语义由 guard 承担，上游新测试 TestBulkDeleteNeedsAdmin 断言的是上游姿势故失败，见下）；includeExpired 6 参签名保留，上游新调用点经 searchOpts.includeExpired 透传，API include_expired 进 searchRequest→searchRun→SearchOwnersVec；embedDims/status 报实存维度，rebuildIndex 零向量查询用 s.dimFor(l)（1024）；bge-large-zh 双布局 fork 版整目录保留并把上游 longestToken 有界扫描移植进 bge_legacy_en.go（防单 token 二次方卡死）；汉化面板零触碰（上游本轮 dashboard 无改动）；System1 不写 L1（上游的 addWithVector L1 mirror 剔除）；L7 dedup 0.80+硬顶 100、retryWorker、touch/patch、LLM 关思考补丁三方自动合并后 grep+单测复核存活。持久层换血：fork 的 1s debounce 合流器（HYATLAS_INDEX_FLUSH_SEC）退役，换上游 flushLoop（固定 1s 间隔 + dirty 标记 + Close 停机排空 + Flush() + POST /api/v1/flush），行为等价（1s=fork 默认）；fork persistIndex 保留为元数据补丁与重建守卫的同步落盘桥（markDirty+Flush）；usage 计数改 usageQueued CAS；fork closedFlag/usageWriteMu 由上游 pending.Wait+closeMu 等价替代。固定回填：上游新测试 NewMemoryStore 4 参补 dims=384（6 处）、textCountingEmbedder/countingEmbedder 补 Dim()、search_pipeline 的 SearchOwnersVec 补 includeExpired 位。质量：go build/go vet 全绿；go test 失败 12 项 vs 基线 11——旧基线 10 项里 9 项逐名保持（TestSetExtractedSurvivesRestart 被上游 extracted 持久化路径修复转 pass，3 次复跑稳定），新增 3 项各有归属：TestWritePathEmbedsEachTextOnce（断言上游 L1 mirror 行为，fork 刻意移除）、TestBulkDeleteNeedsAdmin（断言上游 handler 级 admin 闸与无 dry_run 即写，fork 为 guard 三道闸 + dry_run 默认开）、TestEpisodeLoadsOldStateWithoutNextTry（上游 TempDir RemoveAll 夹具竞争，与基线内 TestEpisodePersistsAcrossRestart 同款，单跑 6/6 过）。按「出现新失败即停」约定，本包**未推送**，等拍板。二进制 sha bb3376bab085b4a568c48ad9ce2bd15e1c69c96509cea66cac2bc371e5459ae3（go1.27.1，CGO_ENABLED=1，-trimpath，-buildvcs=false，GOAMD64=v1，16,873,936B；/vol2 与 /vol1 两份不同挂载重编逐字节一致；-buildvcs=false 与 4.9.1-1 出货件 buildinfo 形状一致——git 仓库内默认 VCS 戳会让两路径产物不一致）。现役 4.9.1-1 二进制留底 bin/hyatlas-go-linux-amd64.bak_20261020_4911（sha 1cb6d4cc…）。 【fork 补丁 · LLM 关思考】上游 llm.go 发请求时既不带 max_tokens 也不带任何关思考参数，而本机 octopus 三条别名 （compression/chat/default）的 pri=1 全是 reasoning-first 模型（neohorse-1-9b / deepseek-flash / glm-5.3-flash），于是「只回 JSON」的整理任务把整个输出预算烧在 reasoning_content 上、content 返回空且 finish_reason=length，单 cluster 稳定 ok=false in 9m55s/10m0s（= consolidateTimeout 被烧穿），4 轮下来 ClustersRun:2 而 ClustersPending 死卡 1399~1401、净进度≈0。同一 1,905-token 输入实测：原样 95.0s/6,000 token/17,502 字推理/正文 0；reasoning_effort:\"none\" 与 chat_template_kwargs 嵌套姿势都被渠道忽略；**顶层 enable_thinking:false 12.4s/732 token/0 推理/正文 1,837 字且可直接 json.loads（20 条 operations 齐全）**；4 路并发同 prompt 各 7.6s 全成功 ⇒ 不是排队。改动（llm.go + server.go）：LLMClient 增 DisableThinking/MaxTokens 两个字段，请求体在 chatOnce 里统一构造（主/兜底模型都生效），带顶层 enable_thinking=false（由 HYATLAS_LLM_DISABLE_THINKING 控制，**默认开**，=off 回上游姿势）；MaxTokens>0 才发 max_tokens（HYATLAS_LLM_MAX_TOKENS，默认 0 保持不截断）；**遇 HTTP 400 自动去掉该字段重试一次**（防个别渠道不认未知字段）；启动日志新增一行 `llm: enable_thinking=false on=…, max_tokens=…` 供装机后复核。新增 5 项单测（llm_thinking_fork_test.go）覆盖：默认带键且不发 max_tokens、设了才发、400 去键重试且第二次不带、未开该选项时不重试、空回复错误里点明 finish_reason。预期效果：单 cluster 由「10 分钟零产出」变「~12 秒有产出」，每轮可消化的 cluster 从 2 个变数十个，1,400 个积压才开始被吃掉，L5 知识与 L6 schema（ultra 独有 System2 产物）恢复增长。⚠ 明确不采用 HYATLAS_MODE=pro 止血：mode.go 里 Consolidates()==(mode==ultra)，pro 会连 L5/L6 一起关掉。",
+          "updated_at": "2026-10-20T08:45:00+08:00",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/hyatlas-5.0.0-1-x86.fpk",
+              "sha256": "a53e0d401a88181ecab59f1812f4a86e48a3de847fee0f42ce82719da25441de",
+              "size": 239669421
+            }
+          }
+        }
       }
-     }
+    },
+    "vikunja": {
+      "display_name": "待办",
+      "desc": "自托管待办管理面板 —— Vikunja v2.8.0，Go 单二进制静态链接，SQLite 存储，新增任务/项目回收站(30天)，19 个安全修复(含任意文件读取 GHSA-fppf-ghrf-8wp7)，桌面 3456 + 手机 /app/vikunja 双通道。上游项目：go-vikunja/vikunja（v2.8.0）。",
+      "platform": [
+        "x86"
+      ],
+      "categories": [
+        "办公工具",
+        "生活服务"
+      ],
+      "icon_url": "./vikunja/ICON.PNG",
+      "maintainer": "kolaente",
+      "maintainer_url": "https://github.com/go-vikunja/vikunja",
+      "distributor": "Mike",
+      "distributor_url": "https://github.com/Mike-hd123",
+      "run_as": "package",
+      "install_type": "volume",
+      "is_docker": false,
+      "service_port": "3456",
+      "releases": {
+        "2.8.0-1": {
+          "changelog": "2.8.0-1（2026-11-06）：同步上游 v2.8.0（340 commits：75 features / 140 fixes / 33 deps）。安全为重：19 个安全修复——高危 GHSA-fppf-ghrf-8wp7（v1 API XML 绕过只读字段→任意文件读取，0.14.0 起即有）、GHSA-pp3p-qw5m-rgm2（逾期 webhook 泄漏他人私有项目）、DoS 系列日历/导入/超宽图片/巨型表格、2FA 重放、SSO 抢号；新功能：任务/项目回收站（删除可撤销、30 天自动清）、OIDC 显式账号绑定、groups claim 建团队、登录失败 10 次锁定、Quick Add 自然语言日期（'两周后'）、时间跟踪显示记录人+任务页停表、色盲友好图标化逾期标记、升级时自动回订已退订任务。fork 定制六项逐条存活（fpk 解包实证）：systemd+override User=vikunja、share 两跳解析四脚本、WAL/-shm 迁移对（2.7.1 血泪坑）、卸载双选、tk_/Webhook/CalDAV、桌面 3456+手机 /app/vikunja。前端切 rolldown 构建链但 sidecar 锚点语义不变——净室运行时实测 8 项全过（HTML 前缀重写/API_URL 注入/JS·CSS·二级 chunk/favicon/PWA 全 200、v2 路由 401 通）。注意：v2.8.0 起 service.JWTSecret deprecated（改用 service.secret），现役配置仅日志 WARN 不断，功能不受影响，迁移另立项。二进制 sha256 e445714c…88e2607b（zip 内自带 .sha256 校验 + 包内与上游官方 cmp 逐字节一致）；fpk sha256 5cfa7656de1e17897529693f0034c38c5af12ab0e34a68cf7b79df380ab356b1（48,850,552B）。用户实测通过（2026-11-06）。",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/vikunja-2.8.0-1-x86.fpk",
+              "sha256": "8d928acfbc5c50f3fab4cce1d36436a7cbb569992e696fcb6ec53d0760c89fd1",
+              "size": 48853549
+            }
+          }
+        }
+      }
     }
-   }
   }
- }
 }
