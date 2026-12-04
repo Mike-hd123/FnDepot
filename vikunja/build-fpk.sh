@@ -154,10 +154,16 @@ fi
 # ── 4. fnpack build ──
 echo "[4/7] fnpack build ..."
 cd "$BUILD_DIR"
-fnpack build -d "$BUILD_DIR" > /tmp/vikunja-fnpack.log 2>&1 || { cat /tmp/vikunja-fnpack.log >&2; echo "FATAL: fnpack build 失败" >&2; exit 1; }
+# 签名：默认用已导入的开发者证书签名打包（`fnpack cert status`=ready；开发者中心上架必需，
+#       fnpack 自动生成 META-INF/signature.json + checksums.json + developer.crt）。
+#       本地调试才 LOCAL=1 ./build-fpk.sh 走 --nosign（无签名包不可上架，仅本机装）。
+SIGN_ARG=""
+[ "${LOCAL:-0}" = "1" ] && SIGN_ARG="--nosign"
+fnpack build $SIGN_ARG -d "$BUILD_DIR" > /tmp/vikunja-fnpack.log 2>&1 || { cat /tmp/vikunja-fnpack.log >&2; echo "FATAL: fnpack build 失败" >&2; exit 1; }
 grep -q 'Packing successfully' /tmp/vikunja-fnpack.log || { cat /tmp/vikunja-fnpack.log >&2; exit 1; }
 
-FPK_NAME="$(ls vikunja*.fpk 2>/dev/null | head -1)"
+# fnpack 按包名(appname)命名产物 → 改名后为 mike-hd123.vikunja.share.fpk
+FPK_NAME="$(ls mike-hd123.vikunja.share*.fpk 2>/dev/null | head -1)"
 [ -n "$FPK_NAME" ] || { echo "FATAL: fnpack 未产出 fpk"; exit 1; }
 mv "$FPK_NAME" "$OUT"
 
@@ -177,6 +183,15 @@ grep -qxF 'vikunja' <<<"$INNER_LIST" && echo "✅ app.tgz 内 vikunja ELF" || ec
 grep -qxF 'gateway/gateway_proxy.py' <<<"$INNER_LIST" && echo "✅ app.tgz 内 gateway/gateway_proxy.py" || echo "❌ app.tgz 缺 gateway_proxy.py"
 grep -qxF 'ui/config' <<<"$INNER_LIST" && echo "✅ app.tgz 内 ui/config" || echo "❌ app.tgz 缺 ui/config"
 grep -qE '^(appname|version) *=' <(tar -xOf "$OUT" manifest) | head -2
+
+# 签名结构校验（META-INF 三件套：signature.json / checksums.json / developer.crt）
+if [ "${LOCAL:-0}" != "1" ]; then
+  for m in META-INF/signature.json META-INF/checksums.json META-INF/developer.crt; do
+    grep -qxF "$m" <<<"$OUTER_LIST" && echo "✅ $m" || { echo "❌ 缺 $m（未签名包不可上架）" >&2; exit 1; }
+  done
+else
+  echo "ℹ️  LOCAL=1 跳过签名（--nosign 调试包，不可上架）"
+fi
 
 echo ""
 echo "完成。产物: $OUT"
