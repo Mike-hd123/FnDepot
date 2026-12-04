@@ -61,7 +61,7 @@ sed "s/<上游版本>-<本地版本号>/$VERSION/" manifest > .manifest.tmp && m
 
 # ---- 3. fnpack 打包（产物输出到 cwd）----
 echo "=== fnpack build ==="
-fnpack build -d "$HERE"   # 产物落在调用时 cwd（= $HERE）
+fnpack build --nosign -d "$HERE"   # 产物落在调用时 cwd（= $HERE）；--nosign: fnpack≥1.3.3 默认签名, 本地装无开发者证书, 跳过
 FPK="$(ls -t ${APP_NAME}-*.fpk 2>/dev/null | head -1)"
 [ -n "$FPK" ] || { echo "FATAL: fnpack 未产出 ${APP_NAME}-*.fpk" >&2; exit 1; }
 cp "$FPK" "$OUT"
