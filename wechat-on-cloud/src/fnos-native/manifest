@@ -1,5 +1,5 @@
 appname                    = mike-woc
-version                    = 1.7.1-2
+version                    = 1.7.1-4
 display_name               = 云微
 desc                       = 云微本地适配版：微信 Web 控制面板直接跑在 NAS 上（非 Docker 版），实例容器经 ipvlan 直连局域网。上游项目 Gloridust/WechatOnCloud。
 platform                   = x86
@@ -12,6 +12,7 @@ os_min_version             = 0.9.27
 micro_app                  = true
 ctl_stop                   = true
 checkport                  = false
+install_dep_apps           = nodejs_v24
 desktop_uidir              = ui
 desktop_applaunchname      = mike-woc.panel
 disable_authorization_path = false

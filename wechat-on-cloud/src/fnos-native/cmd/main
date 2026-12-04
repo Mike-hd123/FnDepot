@@ -10,7 +10,7 @@ LOG_FILE="${VAR_DIR}/panel.log"
 PID_FILE="${VAR_DIR}/panel.pid"
 PROXY_PID_FILE="${VAR_DIR}/proxy.pid"
 SYNC_PID_FILE="${VAR_DIR}/hosts-sync.pid"
-NODE_BIN="/vol1/@appcenter/nodejs_v24/bin/node"
+NODE_BIN="/var/apps/nodejs_v24/target/bin/node"
 TSX_LOADER_DIR="${APP_DIR}/server/node_modules/tsx/dist"
 
 die() {
@@ -97,7 +97,13 @@ sock_alive() {
 }
 
 panel_alive() {
-  is_running && sock_alive
+  # 判活以 sock_alive 为准：app.sock 有进程 LISTEN 且能连通 = 面板活着。
+  # 旧写法 is_running && sock_alive 在 run-as=package + 系统级 node runtime 下失效——
+  # 应用用户读 /proc/PID/exe（node 二进制属 root）被反权限限制返回空 → exe 永不等于
+  # NODE_BIN → is_running 恒 false → panel_alive 恒 false → fnOS 误判启动失败并反复拉起。
+  # sock_alive 是真连通探测（socket 无进程监听则 connect 失败/超时），僵尸 sock 也过不了，
+  # 单独作为判活依据既可靠又免受 /proc/exe 跨用户读权限影响。is_running 仅保留给 stop 清场用。
+  sock_alive
 }
 
 # 彻底清场：TERM → 最多等 3s → 残留 -9 → 再等 1s。返回 0=已无残留。
