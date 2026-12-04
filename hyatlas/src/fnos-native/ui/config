@@ -1,13 +1,13 @@
 {
   ".url": {
-    "mike-hd123.hyatlas.share.panel": {
+    "mike-hyatlas.panel": {
       "title": "混元记忆",
       "icon": "images/icon-{0}.png",
       "type": "iframe",
       "protocol": "",
-      "gatewayPrefix": "/app/mike-hd123.hyatlas.share",
+      "gatewayPrefix": "/app/mike-hyatlas",
       "gatewaySocket": "app.sock",
-      "url": "/app/mike-hd123.hyatlas.share",
+      "url": "/app/mike-hyatlas",
       "allUsers": true
     }
   }

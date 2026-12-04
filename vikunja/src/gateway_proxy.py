@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Vikunja gateway sidecar v9 — 剥前缀 HTTP 反代（octopus v8 模式适配）。
 
-手机端 /app/mike-hd123.vikunja.share/* → 127.0.0.1:<port>/*（剥前缀）。
+手机端 /app/mike-vikunja/* → 127.0.0.1:<port>/*（剥前缀）。
 桌面 iframe 直连 :3456 不经本进程（publicurl 注入的绝对 API_URL 原样有效）。
 
 体级改写（仅网关流量）：
-- HTML: 绝对 href/src="/..." → "/app/mike-hd123.vikunja.share/..."（assets/favicon/manifest/icons）
+- HTML: 绝对 href/src="/..." → "/app/mike-vikunja/..."（assets/favicon/manifest/icons）
 - HTML: window.API_URL = '<绝对URL>' → '/api/v1'（publicurl 注入撞网关根，改相对同源）
 - HTML: SW 自杀注入（网关路径下注销 PWA service worker，防缓存串味；octopus v7 教训）
 - JS:   backtick 内 `/api/v1`、`/api/v2/` 绝对引用 → 前缀化（config/fetcher chunk 实测仅 2 处）
@@ -22,20 +22,20 @@ import sys
 import threading
 import http.client
 
-APP_DIR = os.environ.get("TRIM_APPDEST", "/vol1/@appcenter/mike-hd123.vikunja.share")
+APP_DIR = os.environ.get("TRIM_APPDEST", "/vol1/@appcenter/mike-vikunja")
 SOCK_PATH = os.environ.get("GATEWAY_SOCK_PATH", os.path.join(APP_DIR, "app.sock"))
 BACKEND_PORT = int(os.environ.get("GATEWAY_BACKEND_PORT", "3456"))
 BACKEND_HOST = os.environ.get("GATEWAY_BACKEND_HOST", "127.0.0.1")
 PID_FILE = os.environ.get("GATEWAY_PID_FILE", "")
 
-_PREFIX = "/app/mike-hd123.vikunja.share"
+_PREFIX = "/app/mike-vikunja"
 IO_TIMEOUT = 600
 
 # HTML 绝对资源引用（src|href="/..."，不含已是 // 或相对）
 _HTML_ABS_RE = re.compile(rb'((?:src|href)=")/(?=[^/])')
 # HTML window.API_URL 注入行 → 重写为带网关前缀路径。
-# 关键：前端的「leading-slash 自动补 host」逻辑会把 '/app/mike-hd123.vikunja.share/api/v1' 拼成
-# 'http://<当前host>/app/mike-hd123.vikunja.share/api/v1'（远程 fnos.net 域名也自适应），v2 推导
+# 关键：前端的「leading-slash 自动补 host」逻辑会把 '/app/mike-vikunja/api/v1' 拼成
+# 'http://<当前host>/app/mike-vikunja/api/v1'（远程 fnos.net 域名也自适应），v2 推导
 # replace(/\/api\/v1\/$/,...) 只动尾部、前缀保留，Q() endsWith('/api/v1') 校验通过。
 # （勿改 JS chunk 常量：fetcher 的 v2 替换串若前缀化会产生双重前缀。）
 _API_URL_RE = re.compile(r"(window\.API_URL\s*=\s*)['\"][^'\"]*['\"]")
@@ -219,7 +219,7 @@ def handle(sock):
 
         fwd_path = _strip_prefix(path)
 
-        # sw.js 网关路径下打空：应用注册到的是 /app/mike-hd123.vikunja.share/sw.js，空实现 = 零拦截零缓存；
+        # sw.js 网关路径下打空：应用注册到的是 /app/mike-vikunja/sw.js，空实现 = 零拦截零缓存；
         # 配合 HTML 自杀脚本（注销旧注册）双保险，PWA 缓存在网关路径永不生效。
         if fwd_path == "/sw.js":
             no_sw = b"/* disabled behind gateway prefix */"
@@ -299,11 +299,11 @@ def handle(sock):
                     body_bytes = new_b
             # JS 改写（v9）：vue-router history 工厂 base 硬编码 `/`，网关路径下
             # 必须注入真实前缀，否则站内跳转产生裸路径 → 刷新掉回 fnOS 根页面。
-            # 仅网关流量（带 /app/mike-hd123.vikunja.share 前缀）改写：桌面直连形态（无前缀）原样透传。
+            # 仅网关流量（带 /app/mike-vikunja 前缀）改写：桌面直连形态（无前缀）原样透传。
             # 锚点唯一（router chunk 工厂调用处），上游重构建改名也能匹配（\w+ 容忍）。
             if "javascript" in ctype and path.startswith(_PREFIX):
                 body_bytes, n_sub = re.subn(rb"history:(\w+)\(`/`\)",
-                                            rb"history:\1(`/app/mike-hd123.vikunja.share/`)", body_bytes)
+                                            rb"history:\1(`/app/mike-vikunja/`)", body_bytes)
                 if n_sub:
                     print("router base patched x%d: %s" % (n_sub, fwd_path), flush=True)
                 # v10: vite preload-helper base hardcodes root abs `/assets` (dynamic-chunk URL loses prefix on gateway)

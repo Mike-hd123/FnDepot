@@ -1,11 +1,11 @@
 #!/bin/bash
 # cmd/main — HyAtlas v4 (Go) 进程管理（v4.1.1-3 降权版）
-# 应用监听 TCP 19528 (loopback)；gateway sidecar 监听 APPDEST/app.sock 转 TCP（手机端 /app/mike-hd123.hyatlas.share 路由）
+# 应用监听 TCP 19528 (loopback)；gateway sidecar 监听 APPDEST/app.sock 转 TCP（手机端 /app/mike-hyatlas 路由）
 # v4.1.1-3: 进程以专用用户运行（privilege username=hy-memory；installer 注入 TRIM_USERNAME）。
 #           root 调用时经 setpriv 降权拉起；以运行用户身份调用时直跑。数据/日志/pid 均落在该用户可写路径。
 set -u
 
-APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}"
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}"
 
 # ── share 根目录解析（4.7.3-2 合规修复）──────────────────────────────────────
 # ⚠️ 旧写法 APP_SHARE="$(dirname "${TRIM_DATA_SHARE_PATHS}")" 已被实测证伪：
@@ -16,8 +16,8 @@ APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}"
 # 正解（emby-in-one 1.4.4-9 已实测通过的两跳写法）：
 #    ① fnOS 自维护软链 /var/apps/<app>/shares/<name>（永远指向真实落卷位置）
 #    ② 退化用 TRIM_DATA_SHARE_PATHS 首段（${VAR%%:*}，不是 dirname），并显式跳过 /vol0/*。
-# 实测核对（2026-10-15 只读 ls/readlink）：本机 /var/apps/mike-hd123.hyatlas.share/shares -> /vol2/@appshare，
-#    故第①跳 /var/apps/mike-hd123.hyatlas.share/shares/hyatlas -> /vol2/@appshare/hyatlas，与现役数据实际
+# 实测核对（2026-10-15 只读 ls/readlink）：本机 /var/apps/mike-hyatlas/shares -> /vol2/@appshare，
+#    故第①跳 /var/apps/mike-hyatlas/shares/hyatlas -> /vol2/@appshare/hyatlas，与现役数据实际
 #    所在路径**完全同一处**（go-data 子目录），不会触发数据搬家。
 resolve_share_root() {
   local _app="$1" _name="$2" _paths="$3" _first _rp _vol _sz
@@ -59,14 +59,14 @@ _cov="${TRIM_SHARE_DIR:-}"
 if [ -n "${_cov}" ]; then
   SHARE_ROOT="${_cov%/}/hyatlas"
 else
-  SHARE_ROOT="$(resolve_share_root mike-hd123.hyatlas.share hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
+  SHARE_ROOT="$(resolve_share_root mike-hyatlas hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
 fi
-# 都拿不到时退回 fnOS 维护的软链路径（比裸 /var/apps/mike-hd123.hyatlas.share/shares 更精确）
-SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hd123.hyatlas.share/shares/hyatlas}"
+# 都拿不到时退回 fnOS 维护的软链路径（比裸 /var/apps/mike-hyatlas/shares 更精确）
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyatlas/shares/hyatlas}"
 APP_SHARE="$(dirname "${SHARE_ROOT}")"
 # 数据落在 SHARE_ROOT 之下；子目录名沿用现役布局 go-data，避免把已有库搬错位置
 DATA_DIR="${SHARE_ROOT}/go-data"
-VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}"
 LOG_FILE="${VAR_DIR}/panel.log"
 PID_FILE="${VAR_DIR}/panel.pid"
 GW_PID_FILE="${VAR_DIR}/gateway.pid"
@@ -201,7 +201,7 @@ case "${1:-}" in
           fi
         done
         if [ "${_alt_sz}" -gt 1000000 ] 2>/dev/null; then
-          _msg="FATAL: 数据目录 ${HYATLAS_GO_DATA} 是空壳（doc_index ${_live_sz}B），但 ${_alt} 有 ${_alt_sz}B 的真库。多半是 fnOS 把 /var/apps/mike-hd123.hyatlas.share/shares 重建成实体目录、路径解析被空目录骗过。修法：把该软链恢复成 -> /volN/@appshare（实体目录先 mv 留底，别删），或在 ${VAR_DIR}/env 里钉 HYATLAS_GO_DATA=<真库 go-data 路径>；确认要用空库启动则设 HYATLAS_ALLOW_EMPTY_START=on。"
+          _msg="FATAL: 数据目录 ${HYATLAS_GO_DATA} 是空壳（doc_index ${_live_sz}B），但 ${_alt} 有 ${_alt_sz}B 的真库。多半是 fnOS 把 /var/apps/mike-hyatlas/shares 重建成实体目录、路径解析被空目录骗过。修法：把该软链恢复成 -> /volN/@appshare（实体目录先 mv 留底，别删），或在 ${VAR_DIR}/env 里钉 HYATLAS_GO_DATA=<真库 go-data 路径>；确认要用空库启动则设 HYATLAS_ALLOW_EMPTY_START=on。"
           echo "${_msg}" >&2
           echo "$(date) ${_msg}" >> "${LOG_FILE}" 2>/dev/null || true
           [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "${_msg}" > "${TRIM_TEMP_LOGFILE}"

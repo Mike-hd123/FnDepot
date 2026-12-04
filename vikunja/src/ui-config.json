@@ -1,6 +1,6 @@
 {
   ".url": {
-    "mike-hd123.vikunja.share.panel": {
+    "mike-vikunja.panel": {
       "title": "待办",
       "icon": "images/icon-{0}.png",
       "type": "iframe",

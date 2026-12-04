@@ -162,8 +162,8 @@ SIGN_ARG=""
 fnpack build $SIGN_ARG -d "$BUILD_DIR" > /tmp/vikunja-fnpack.log 2>&1 || { cat /tmp/vikunja-fnpack.log >&2; echo "FATAL: fnpack build 失败" >&2; exit 1; }
 grep -q 'Packing successfully' /tmp/vikunja-fnpack.log || { cat /tmp/vikunja-fnpack.log >&2; exit 1; }
 
-# fnpack 按包名(appname)命名产物 → 改名后为 mike-hd123.vikunja.share.fpk
-FPK_NAME="$(ls mike-hd123.vikunja.share*.fpk 2>/dev/null | head -1)"
+# fnpack 按包名(appname)命名产物 → 改名后为 mike-vikunja.fpk
+FPK_NAME="$(ls mike-vikunja*.fpk 2>/dev/null | head -1)"
 [ -n "$FPK_NAME" ] || { echo "FATAL: fnpack 未产出 fpk"; exit 1; }
 mv "$FPK_NAME" "$OUT"
 

@@ -261,7 +261,7 @@ if [ "${LOCAL:-0}" = "1" ]; then
 else
   (cd "$STAGING" && fnpack build -d "$STAGING" > /tmp/hyatlas-fnpack.log 2>&1) || { cat /tmp/hyatlas-fnpack.log >&2; echo "FATAL: fnpack build 失败" >&2; exit 1; }
   grep -q 'Packing successfully' /tmp/hyatlas-fnpack.log || { cat /tmp/hyatlas-fnpack.log >&2; echo "FATAL: fnpack 未成功打包" >&2; exit 1; }
-  SIGNED="$(ls "$STAGING"/mike-hd123.hyatlas.share*.fpk 2>/dev/null | head -1)"
+  SIGNED="$(ls "$STAGING"/mike-hyatlas*.fpk 2>/dev/null | head -1)"
   [ -n "$SIGNED" ] || { echo "FATAL: fnpack 未产出签名 fpk" >&2; exit 1; }
   mv "$SIGNED" "$OUT"
   rm -f "$DET_OUT"
@@ -283,8 +283,8 @@ fi
 # 2) manifest 版本/appname
 GOT_VER=$(tar -xOf "$OUT" manifest | awk -F'= *' '$1 ~ /^version/ {print $2}' | tr -d ' ')
 GOT_APP=$(tar -xOf "$OUT" manifest | awk -F'= *' '$1 ~ /^appname/ {print $2}' | tr -d ' ')
-if [ "$GOT_VER" != "$VER" ] || [ "$GOT_APP" != "mike-hd123.hyatlas.share" ]; then
-  echo "FAIL: manifest appname=$GOT_APP version=$GOT_VER (expected mike-hd123.hyatlas.share $VER)" >&2; FAIL=1
+if [ "$GOT_VER" != "$VER" ] || [ "$GOT_APP" != "mike-hyatlas" ]; then
+  echo "FAIL: manifest appname=$GOT_APP version=$GOT_VER (expected mike-hyatlas $VER)" >&2; FAIL=1
 fi
 
 # 3) shares 校验/自愈回调在位（install/upgrade 双回调都含特征串）

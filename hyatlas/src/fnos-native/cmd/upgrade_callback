@@ -1,15 +1,15 @@
 #!/bin/bash
 # 升级后置（v4.7.3-2 合规修复版）：share 两跳解析 + 软链校验 + 幂等迁移 + 属主归还
-# 背景：fnOS 安装器在升级时可能把 /var/apps/mike-hd123.hyatlas.share/shares 重建为实体目录，
+# 背景：fnOS 安装器在升级时可能把 /var/apps/mike-hyatlas/shares 重建为实体目录，
 #       导致升级后读到空壳库、真库留在 appshare（v4 升级、4.1.1-4 改名装均已发生）。
 # 本轮把主路径解析改成官方两跳写法（优先读 /var/apps/<app>/shares/<name> 软链本身），
 # 因此软链状态校验成为必需闸门；迁移通道在本脚本里必须极端保守（只拷不删不 mv）。
 set -u
-LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/install.log"
-mkdir -p "${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}" 2>/dev/null || true
+LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/install.log"
+mkdir -p "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}" 2>/dev/null || true
 echo "===== upgrade_callback $(date) =====" >> "$LOG"
 
-APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}"
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}"
 
 # ── share 根目录：官方两跳解析（四个生命周期脚本各内联一份，禁止 source 兄弟文件）──
 resolve_share_root() {
@@ -57,9 +57,9 @@ _cov="${TRIM_SHARE_DIR:-}"
 if [ -n "${_cov}" ]; then
   SHARE_ROOT="${_cov%/}/hyatlas"
 else
-  SHARE_ROOT="$(resolve_share_root mike-hd123.hyatlas.share hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
+  SHARE_ROOT="$(resolve_share_root mike-hyatlas hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
 fi
-SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hd123.hyatlas.share/shares/hyatlas}"
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyatlas/shares/hyatlas}"
 APP_SHARE="$(dirname "${SHARE_ROOT}")"
 DATA_DIR="${SHARE_ROOT}/go-data"
 RUN_USER="${TRIM_USERNAME:-hy-memory}"
@@ -71,10 +71,10 @@ fi
 RUN_GRP="$(id -gn "$RUN_USER" 2>/dev/null || echo "$RUN_GROUP")"
 
 # ── shares 软链存在性校验（保留历史兜底；不破坏性：实体目录先 mv 留底，绝不 rm）──
-SHARES_LINK="/var/apps/mike-hd123.hyatlas.share/shares"
+SHARES_LINK="/var/apps/mike-hyatlas/shares"
 # SHARE_SRC 必须来自「加固后的解析结果」，不能用早先在实体目录上算出来的路径：
 # 旧写法 SHARE_SRC="${APP_SHARE}" 在 shares 被实体化时恰好等于 SHARES_LINK 自身，
-# 于是 ln -sfn 建出 shares -> /var/apps/mike-hd123.hyatlas.share/shares 的**自指软链**（4.9.0-1 实测）。
+# 于是 ln -sfn 建出 shares -> /var/apps/mike-hyatlas/shares 的**自指软链**（4.9.0-1 实测）。
 SHARE_SRC="$(dirname "${SHARE_ROOT}")"
 heal_shares_link() {
   local _src="$1"
@@ -128,13 +128,13 @@ mkdir -p "${DATA_DIR}" 2>/dev/null || true
 mkdir -p "${DATA_DIR}" || die "无法创建 share 数据目录 ${DATA_DIR}"
 
 # ── 幂等迁移（存量库进 share 的主通道）：只在目标为空时 cp -a，绝不 mv、绝不删源 ──
-MIG_LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/migrate.log"
+MIG_LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/migrate.log"
 if [ -z "$(ls -A "${DATA_DIR}" 2>/dev/null)" ]; then
   for OLD in \
-    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/go-data" \
-    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}/data" \
-    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}/go-data" \
-    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hd123.hyatlas.share}/data" ; do
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/go-data" \
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}/go-data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}/data" ; do
     if [ -d "$OLD" ] && [ -n "$(ls -A "$OLD" 2>/dev/null)" ]; then
       if cp -a "$OLD/." "${DATA_DIR}/" 2>/dev/null; then
         echo "$(date) migrated: $OLD -> ${DATA_DIR} (source kept)" >> "$MIG_LOG" 2>/dev/null || true
@@ -151,7 +151,7 @@ else
 fi
 
 # ── 数据/运行时属主归还（防 root 遗留卡住降权进程）──
-VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hd123.hyatlas.share}"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}"
 chown -R "${RUN_USER}:${RUN_GRP}" "${DATA_DIR}" 2>/dev/null || true
 chown -R "${RUN_USER}:${RUN_GRP}" "${VAR_DIR}" 2>/dev/null || true
 

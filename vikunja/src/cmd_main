@@ -19,18 +19,18 @@ die() {
 APP_DIR="${TRIM_APPDEST:-}"
 if [ -z "${APP_DIR}" ]; then
   for v in /vol1 /vol2 /vol3 /vol4; do
-    [ -f "${v}/@appcenter/mike-hd123.vikunja.share/vikunja" ] && APP_DIR="${v}/@appcenter/mike-hd123.vikunja.share" && break
+    [ -f "${v}/@appcenter/mike-vikunja/vikunja" ] && APP_DIR="${v}/@appcenter/mike-vikunja" && break
   done
-  [ -n "${APP_DIR}" ] || APP_DIR="/vol2/@appcenter/mike-hd123.vikunja.share"
+  [ -n "${APP_DIR}" ] || APP_DIR="/vol2/@appcenter/mike-vikunja"
 fi
 # ── 运行区（日志/PID/boot.log）：@appdata，卷探测兜底 ──
 VAR_DIR="${TRIM_PKGVAR:-}"
 if [ -z "${VAR_DIR}" ]; then
   APP_VOL="$(printf '%s' "${APP_DIR}" | sed -n 's#^\(/vol[^/]*\)/.*#\1#p')"
   if [ -n "${APP_VOL}" ]; then
-    VAR_DIR="${APP_VOL}/@appdata/mike-hd123.vikunja.share"
+    VAR_DIR="${APP_VOL}/@appdata/mike-vikunja"
   else
-    VAR_DIR="/var/apps/mike-hd123.vikunja.share/var"
+    VAR_DIR="/var/apps/mike-vikunja/var"
   fi
 fi
 
@@ -54,7 +54,7 @@ resolve_share_root() {
   return 1
 }
 
-SHARE_ROOT="$(resolve_share_root mike-hd123.vikunja.share vikunja "${TRIM_DATA_SHARE_PATHS:-}")" \
+SHARE_ROOT="$(resolve_share_root mike-vikunja vikunja "${TRIM_DATA_SHARE_PATHS:-}")" \
   || die "找不到 data-share 目录，请检查 config/resource 的 data-share 声明"
 DATA_DIR="${SHARE_ROOT}/data"
 PORT="${TRIM_SERVICE_PORT:-3456}"

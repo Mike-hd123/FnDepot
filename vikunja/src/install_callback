@@ -7,7 +7,7 @@ echo "==================== install_callback $(date '+%F %T') ===================
 echo "env: TRIM_APPDEST=${TRIM_APPDEST:-<unset>} TRIM_PKGVAR=${TRIM_PKGVAR:-<unset>} TRIM_SERVICE_PORT=${TRIM_SERVICE_PORT:-<unset>} TRIM_APPNAME=${TRIM_APPNAME:-<unset>} euid=$(id -u)"
 set -x
 set -e
-APP="mike-hd123.vikunja.share"
+APP="mike-vikunja"
 SERVICE="vikunja"
 SIDECAR="vikunja-sidecar"
 UNIT="/etc/systemd/system/${SERVICE}.service"
@@ -15,14 +15,14 @@ UNIT="/etc/systemd/system/${SERVICE}.service"
 APP_DIR="${TRIM_APPDEST:-}"
 if [ -z "${APP_DIR}" ]; then
   for v in /vol1 /vol2 /vol3 /vol4; do
-    [ -f "${v}/@appcenter/mike-hd123.vikunja.share/vikunja" ] && APP_DIR="${v}/@appcenter/mike-hd123.vikunja.share" && break
+    [ -f "${v}/@appcenter/mike-vikunja/vikunja" ] && APP_DIR="${v}/@appcenter/mike-vikunja" && break
   done
-  [ -n "${APP_DIR}" ] || APP_DIR="/vol2/@appcenter/mike-hd123.vikunja.share"
+  [ -n "${APP_DIR}" ] || APP_DIR="/vol2/@appcenter/mike-vikunja"
 fi
 APPDATA="${TRIM_PKGVAR:-}"
 if [ -z "${APPDATA}" ]; then
   APP_VOL="$(printf '%s' "${APP_DIR}" | sed -n 's#^\(/vol[^/]*\)/.*#\1#p')"
-  [ -n "${APP_VOL}" ] && APPDATA="${APP_VOL}/@appdata/mike-hd123.vikunja.share" || APPDATA="/var/apps/mike-hd123.vikunja.share/var"
+  [ -n "${APP_VOL}" ] && APPDATA="${APP_VOL}/@appdata/mike-vikunja" || APPDATA="/var/apps/mike-vikunja/var"
 fi
 PORT="${TRIM_SERVICE_PORT:-3456}"
 BIN="${APP_DIR}/vikunja"
@@ -65,7 +65,7 @@ resolve_share_root() {
 # ⚠️ 必须带 `|| true`：本脚本 set -e，resolve 非零会让整条赋值语句非零 → 立刻终止脚本，
 #    于是下面第 58 行的 die 兜底、systemd unit 生成、sidecar 单元、chown、
 #    ui/config 端口模式改写与 entry SQL 全被跳过 → 装了但没写 unit，重启后起不来。
-SHARE_ROOT="$(resolve_share_root mike-hd123.vikunja.share vikunja "${TRIM_DATA_SHARE_PATHS:-}")" || true
+SHARE_ROOT="$(resolve_share_root mike-vikunja vikunja "${TRIM_DATA_SHARE_PATHS:-}")" || true
 [ -n "${SHARE_ROOT}" ] || die "data-share 目录不可用（TRIM_DATA_SHARE_PATHS=${TRIM_DATA_SHARE_PATHS:-<unset>}），请检查 config/resource 的 data-share 声明"
 DATA_DIR="${SHARE_ROOT}/data"
 CFG_FILE="${SHARE_ROOT}/config.yml"
@@ -238,8 +238,8 @@ chown -R ${RUN_USER}:${RUN_GROUP} "${APPDATA}" 2>/dev/null || true
 #   d) 重启 trim_http_cgi + trim_open_gateway —— nginx 反代/网关缓存失效。
 #   e) 不主动 appcenter-cli start —— 让 appcenter 自己走完启动流程。
 #
-# 手机端 /app/mike-hd123.vikunja.share 反代依然可用（sidecar 保留 + gateway 按 app_name 路由），
-# 桌面图标从反代 /app/mike-hd123.vikunja.share 切到直连 :3456 端口。
+# 手机端 /app/mike-vikunja 反代依然可用（sidecar 保留 + gateway 按 app_name 路由），
+# 桌面图标从反代 /app/mike-vikunja 切到直连 :3456 端口。
 # 实际布局：app.tgz 解到 target/（软链到 @appcenter/<app>），ui/config 在 target 下
 UI_CONFIG="${APP_DIR}/target/ui/config"
 [ -f "${UI_CONFIG}" ] || UI_CONFIG="${APP_DIR}/ui/config"
@@ -249,7 +249,7 @@ if [ -f "${UI_CONFIG}" ]; then
   cat > "${UI_CONFIG}" <<JSONEOF
 {
   ".url": {
-    "mike-hd123.vikunja.share.panel": {
+    "mike-vikunja.panel": {
       "title": "待办",
       "icon": "images/icon-{0}.png",
       "type": "iframe",
@@ -269,7 +269,7 @@ fi
 _update_entry_url() {
   local port="$1"
   sudo -u postgres psql -d trim_sac -v ON_ERROR_STOP=1 -Atc \
-    "UPDATE entry SET url='{\"port\":\"${port}\",\"path\":\"/\"}', gateway_socket='', gateway_prefix='' WHERE app_name='mike-hd123.vikunja.share' AND service_name='vikunja.panel';" \
+    "UPDATE entry SET url='{\"port\":\"${port}\",\"path\":\"/\"}', gateway_socket='', gateway_prefix='' WHERE app_name='mike-vikunja' AND service_name='vikunja.panel';" \
     >/dev/null 2>&1
 }
 

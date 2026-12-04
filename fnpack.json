@@ -26,17 +26,6 @@
       "is_docker": false,
       "service_port": "8080",
       "releases": {
-        "1.7.1-4": {
-          "changelog": "1.7.1-4（2026-11-30）：真双网——实例容器同时挂 woc-lan(ipvlan 192.168.5.x 业务网，微信备份同广播域，默认路由走它出网) + woc-mgmt(独立 bridge 172.30.0.0/24 管理网，仅 VNC/3000 反代用)。面板 VNC 反代优先取容器 woc-mgmt IP(172.30.x)，宿主走 docker 桥可达，彻底摆脱 ipvlan/arp-fix 钉子；主网卡仍是 woc-lan、默认路由不变，微信出网不受影响，不挂默认 bridge(172.17.x)。ensureMgmtNet 幂等附加网卡(store.mgmtIP 持久化重建沿用)，cmd/main do_start 幂等建桥(与宿主 woc-mgmt.service 双保险)。【2026.12.3 重新发布】启用开发者签名打包（META-INF 三件套）+ 包名统一为 mike-hd123.woc.share（入口 ID 遵 fnpack 32 字符上限取缩写），fpk 走主 Release v2026.12.03。⚠️ 包名变更=新应用标识，旧安装需卸载重装；share 数据目录 wechat-on-cloud 不变、数据保留。③修 run-as=package 非 root 下 docker 权限——install/upgrade_callback 补幂等 usermod -aG docker（面板 dockerode 连 /var/run/docker.sock 属 root:docker，非 root 须在 docker 组，否则实例管理全废），加组后需重启面板生效。",
-          "updated_at": "2026-12-03T17:00:00+08:00",
-          "packages": {
-            "all": {
-              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/mike-hd123.woc.share.fpk",
-              "sha256": "dd91e46ecc3e880e44f84623834be9c8f82ceed3cabcfae0d7aaf4b9f6e47f73",
-              "size": 15822149
-            }
-          }
-        },
         "1.7.1-2": {
           "changelog": "1.7.1-2（2026-12-04）：ipvlan 网段通用化——woc-lan 段不再写死 192.168.5.0/24，改为=父网卡物理段自动探测（容器网关=真实路由器，能出网+微信同广播域），别人 NAS 装不再撞段；容器 IP 改高位避让（.254 往下，排除网关/NAS/ARP 存活设备），不再写死 .50（实测 .50/.51/.52 已被物理网设备占用）；废弃 ipvl0/.51（woc-lan=物理段后同段会 ARP 冲突，反代走 woc-mgmt 桥），装/升级/卸载幂等清理残留；保留双网卡 woc-lan(业务)+woc-mgmt(管理)。另含桌面端 VNC 工具栏修复（.ws-more 重复 display:none 致桌面顶栏空、手机正常）与 VNC 连不上 7 环修复（真根因=noVNC 拼 ws URL 的 path 带前导斜杠→//app 双斜杠→网关 404）。⚠️ 包名已统一为 mike-woc.fpk（旧 mike-hd123.woc.share.fpk 作废）。",
           "updated_at": "2026-12-04T13:25:00+08:00",
@@ -73,9 +62,9 @@
           "updated_at": "2026-10-20T08:45:00+08:00",
           "packages": {
             "x86": {
-              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/hyatlas-5.0.0-1-x86.fpk",
-              "sha256": "a53e0d401a88181ecab59f1812f4a86e48a3de847fee0f42ce82719da25441de",
-              "size": 239669421
+              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/mike-hyatlas.fpk",
+              "sha256": "dcee85c6e476f65883681902d0da258f068c7efaa2af8d0981df186a3e3a3f8e",
+              "size": 239668968
             }
           }
         }
@@ -105,9 +94,9 @@
           "changelog": "2.8.0-1（2026-11-06）：同步上游 v2.8.0（340 commits：75 features / 140 fixes / 33 deps）。安全为重：19 个安全修复——高危 GHSA-fppf-ghrf-8wp7（v1 API XML 绕过只读字段→任意文件读取，0.14.0 起即有）、GHSA-pp3p-qw5m-rgm2（逾期 webhook 泄漏他人私有项目）、DoS 系列日历/导入/超宽图片/巨型表格、2FA 重放、SSO 抢号；新功能：任务/项目回收站（删除可撤销、30 天自动清）、OIDC 显式账号绑定、groups claim 建团队、登录失败 10 次锁定、Quick Add 自然语言日期（'两周后'）、时间跟踪显示记录人+任务页停表、色盲友好图标化逾期标记、升级时自动回订已退订任务。fork 定制六项逐条存活（fpk 解包实证）：systemd+override User=vikunja、share 两跳解析四脚本、WAL/-shm 迁移对（2.7.1 血泪坑）、卸载双选、tk_/Webhook/CalDAV、桌面 3456+手机 /app/vikunja。前端切 rolldown 构建链但 sidecar 锚点语义不变——净室运行时实测 8 项全过（HTML 前缀重写/API_URL 注入/JS·CSS·二级 chunk/favicon/PWA 全 200、v2 路由 401 通）。注意：v2.8.0 起 service.JWTSecret deprecated（改用 service.secret），现役配置仅日志 WARN 不断，功能不受影响，迁移另立项。二进制 sha256 e445714c…88e2607b（zip 内自带 .sha256 校验 + 包内与上游官方 cmp 逐字节一致）；fpk sha256 5cfa7656de1e17897529693f0034c38c5af12ab0e34a68cf7b79df380ab356b1（48,850,552B）。用户实测通过（2026-11-06）。",
           "packages": {
             "x86": {
-              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/vikunja-2.8.0-1-x86.fpk",
-              "sha256": "8d928acfbc5c50f3fab4cce1d36436a7cbb569992e696fcb6ec53d0760c89fd1",
-              "size": 48853549
+              "download_url": "https://github.com/Mike-hd123/FnDepot/releases/download/v2026.12.03/mike-vikunja.fpk",
+              "sha256": "385b64f69180ffa17b58b1427e115b81023e0501723eb92ffe2e3cb88ad74991",
+              "size": 48853483
             }
           }
         }

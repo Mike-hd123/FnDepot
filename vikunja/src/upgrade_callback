@@ -13,9 +13,9 @@ die() {
 APP_DIR="${TRIM_APPDEST:-}"
 if [ -z "${APP_DIR}" ]; then
   for v in /vol1 /vol2 /vol3 /vol4; do
-    [ -f "${v}/@appcenter/mike-hd123.vikunja.share/vikunja" ] && APP_DIR="${v}/@appcenter/mike-hd123.vikunja.share" && break
+    [ -f "${v}/@appcenter/mike-vikunja/vikunja" ] && APP_DIR="${v}/@appcenter/mike-vikunja" && break
   done
-  [ -n "${APP_DIR}" ] || APP_DIR="/vol2/@appcenter/mike-hd123.vikunja.share"
+  [ -n "${APP_DIR}" ] || APP_DIR="/vol2/@appcenter/mike-vikunja"
 fi
 
 # ── 数据落点 = data-share（v2.7.0-2 本轮合规修复，升级是老数据进 share 的主通道）──
@@ -38,7 +38,7 @@ resolve_share_root() {
 # ⚠️ 必须带 `|| true`：本脚本 set -e，resolve 非零会让整条赋值语句非零 → 立刻终止脚本，
 #    于是下面第 39 行的 die 兜底、老数据迁移、config.yml publicurl 复位、
 #    ui/config 端口模式改写、entry SQL 与服务重启全被跳过 → 升级"成功"但数据没归位 share、入口回滚。
-SHARE_ROOT="$(resolve_share_root mike-hd123.vikunja.share vikunja "${TRIM_DATA_SHARE_PATHS:-}")" || true
+SHARE_ROOT="$(resolve_share_root mike-vikunja vikunja "${TRIM_DATA_SHARE_PATHS:-}")" || true
 [ -n "${SHARE_ROOT}" ] || die "data-share 目录不可用，请检查 config/resource 的 data-share 声明"
 DATA_DIR="${SHARE_ROOT}/data"
 CFG_FILE="${SHARE_ROOT}/config.yml"
@@ -47,7 +47,7 @@ mkdir -p "${DATA_DIR}" "${SHARE_ROOT}/files" "${SHARE_ROOT}/logs"
 APPDATA="${TRIM_PKGVAR:-}"
 if [ -z "${APPDATA}" ]; then
   APP_VOL="$(printf '%s' "${APP_DIR}" | sed -n 's#^\(/vol[^/]*\)/.*#\1#p')"
-  [ -n "${APP_VOL}" ] && APPDATA="${APP_VOL}/@appdata/mike-hd123.vikunja.share" || APPDATA="/var/apps/mike-hd123.vikunja.share/var"
+  [ -n "${APP_VOL}" ] && APPDATA="${APP_VOL}/@appdata/mike-vikunja" || APPDATA="/var/apps/mike-vikunja/var"
 fi
 
 # ── 幂等迁移：老 @appdata 有数据、且 share 目标为空，才 cp -a（源永不删、绝不 mv）──
@@ -172,7 +172,7 @@ if [ -f "${UI_CONFIG}" ]; then
   cat > "${UI_CONFIG}" <<JSONEOF
 {
   ".url": {
-    "mike-hd123.vikunja.share.panel": {
+    "mike-vikunja.panel": {
       "title": "待办",
       "icon": "images/icon-{0}.png",
       "type": "iframe",
@@ -191,7 +191,7 @@ fi
 _update_entry_url() {
   local port="$1"
   sudo -u postgres psql -d trim_sac -v ON_ERROR_STOP=1 -Atc \
-    "UPDATE entry SET url='{\"port\":\"${port}\",\"path\":\"/\"}', gateway_socket='', gateway_prefix='' WHERE app_name='mike-hd123.vikunja.share' AND service_name='vikunja.panel';" \
+    "UPDATE entry SET url='{\"port\":\"${port}\",\"path\":\"/\"}', gateway_socket='', gateway_prefix='' WHERE app_name='mike-vikunja' AND service_name='vikunja.panel';" \
     >/dev/null 2>&1
 }
 
