@@ -1,11 +1,11 @@
 #!/bin/bash
 set -u
 
-APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/wechat-on-cloud}"
+APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/mike-woc}"
 # 运行区(@appdata)：只放日志 / PID / 临时运行文件（TRIM_PKGVAR）。
 # ⚠️ 配置与数据不放这里：@appdata 是内部区，用户不可见，且 fnOS 官方 data-share 才是
 #    对用户可见、可跨重装复用的位置。
-VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/wechat-on-cloud}"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-woc}"
 LOG_FILE="${VAR_DIR}/panel.log"
 PID_FILE="${VAR_DIR}/panel.pid"
 PROXY_PID_FILE="${VAR_DIR}/proxy.pid"
@@ -45,7 +45,7 @@ if [ -n "${WOC_VAR_DIR:-}" ]; then
   SHARE_ROOT="${WOC_VAR_DIR}"
   echo "WOC_VAR_DIR 显式覆盖，面板数据落: ${SHARE_ROOT}" >&2
 else
-  SHARE_ROOT="$(resolve_share_root wechat-on-cloud wechat-on-cloud "${TRIM_DATA_SHARE_PATHS:-}")" \
+  SHARE_ROOT="$(resolve_share_root mike-woc wechat-on-cloud "${TRIM_DATA_SHARE_PATHS:-}")" \
     || die "找不到 data-share 目录，请检查 config/resource 的 data-share 声明"
 fi
 
@@ -56,12 +56,12 @@ mkdir -p "${VAR_DIR}" "${DATA_DIR}"
 
 # 活性判定改为 cmdline 模式扫描（不依赖 pid 文件——旧版 pid 文件只记 tsx wrapper，
 # 真实 server 是其子进程，wrapper 被杀后子进程孤儿化存活，pid 文件判定会失真）。
-# 模式用 "wechat-on-cloud/server/src/index.ts" 中段子串：兼容 TRIM_APPDEST 以
+# 模式用 "mike-woc/server/src/index.ts" 中段子串：兼容 TRIM_APPDEST 以
 # /vol2/@appcenter 或 /usr/local/apps/@appcenter symlink 形态出现的两种 cmdline。
 # 注：start 已改单进程直起（不再经 wrapper），PID_FILE 重新可信；本扫描仍是
 # 唯一判活依据（防 pid 复用与历史孤儿波）。
-PANEL_PATTERN="wechat-on-cloud/server/src/index.ts"
-PROXY_PATTERN="wechat-on-cloud/server/proxy.py"
+PANEL_PATTERN="mike-woc/server/src/index.ts"
+PROXY_PATTERN="mike-woc/server/proxy.py"
 
 # 判活 = cmdline 命中模式 且 可执行文件真身是 NODE_BIN。
 # 禁止用 /proc/PID/comm 过滤：node v24 主线程 comm 是 "MainThread" 不是 "node"
@@ -182,12 +182,16 @@ do_start() {
   export WOC_PANEL_PORT="${WOC_PANEL_PORT:-8080}"
   export HOST="${HOST:-0.0.0.0}"
   export SOCK_PATH="${SOCK_PATH:-${APP_DIR}/app.sock}"
+  # 方案 A 网关单入口：网关前缀必须与 ui/config 的 gatewayPrefix 一致（/app/<appname>）。
+  # appname=mike-woc 无点 → 前缀合法（官方要求公开路径避免点号）。后端 rewriteUrl 依赖此 env
+  # 剥掉网关保留的前缀，使经网关（带前缀）与本机探活（无前缀）两类请求命中同一路由。
+  export GATEWAY_PREFIX="${GATEWAY_PREFIX:-/app/mike-woc}"
   export PANEL_DATA="${PANEL_DATA:-${DATA_DIR}/accounts.json}"
   # 面板版本强制跟随 fnOS 包版本（TRIM_APPVER 去掉 -N 本地后缀），不继承 wizard 保存的旧值：
   # fnOS 升级/重装会保留旧安装写入的 WOC_VERSION 环境变量（如 1.5.2），若用「未设置才默认」的
   # :- 写法，旧值会覆盖，导致面板版本与实例镜像 tag 错配（1.7.1 面板 + 旧版镜像）。强制赋值
   # 后面板与实例镜像 tag 始终与包版本一致，wizard 的「镜像版本」字段仅作展示。
-  export WOC_VERSION="$(echo "${TRIM_APPVER:-1.7.1-4}" | sed -E 's/-[0-9]+$//')"
+  export WOC_VERSION="$(echo "${TRIM_APPVER:-1.7.1-1}" | sed -E 's/-[0-9]+$//')"
   export PANEL_ALLOWED_HOSTS="${PANEL_ALLOWED_HOSTS:-*.mike-hd123.fnos.net}"
   # docker 权限检测：非 root 运行时若无 docker 组，实例管理不可用
   if ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker 2>/dev/null; then

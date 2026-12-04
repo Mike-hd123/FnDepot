@@ -7,9 +7,9 @@
 #    是本应用 share 之外的用户数据，卸载一律不动（见下方注释与 ./wizard/uninstall 文案）。
 set -u
 
-APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/wechat-on-cloud}"
+APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/mike-woc}"
 # PID/日志在 @appdata（与 cmd/main 的 VAR_DIR 一致）
-VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/wechat-on-cloud}"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-woc}"
 PID_FILE="${VAR_DIR}/panel.pid"
 PROXY_PID_FILE="${VAR_DIR}/proxy.pid"
 SYNC_PID_FILE="${VAR_DIR}/hosts-sync.pid"
@@ -31,8 +31,8 @@ resolve_share_root() {
 if [ -n "${WOC_VAR_DIR:-}" ]; then
   SHARE_ROOT="${WOC_VAR_DIR}"
 else
-  SHARE_ROOT="$(resolve_share_root wechat-on-cloud wechat-on-cloud "${TRIM_DATA_SHARE_PATHS:-}")"
-  SHARE_ROOT="${SHARE_ROOT:-/var/apps/wechat-on-cloud/shares/wechat-on-cloud}"
+  SHARE_ROOT="$(resolve_share_root mike-woc wechat-on-cloud "${TRIM_DATA_SHARE_PATHS:-}")"
+  SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-woc/shares/wechat-on-cloud}"
 fi
 
 DATA="${wizard_delete_data:-false}"
@@ -103,4 +103,14 @@ case "$DATA" in
         echo "保留数据文件（share 数据、@appdata 日志、实例数据目录均不动，可随时重装恢复）"
         ;;
 esac
+# --- ipvl0 残留清理（1.7.1-2 起废弃 ipvl0；老版本可能装过，卸载时一并清）---
+systemctl stop woc-ipvl0.service 2>/dev/null || true
+systemctl disable woc-ipvl0.service 2>/dev/null || true
+rm -f /etc/systemd/system/woc-ipvl0.service 2>/dev/null || true
+rm -f /usr/local/bin/woc-ensure-ipvl0.sh 2>/dev/null || true
+if ip link show ipvl0 >/dev/null 2>&1; then
+  ip link del ipvl0 2>/dev/null || true
+fi
+systemctl daemon-reload 2>/dev/null || true
+
 exit 0

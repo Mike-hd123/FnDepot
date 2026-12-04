@@ -110,8 +110,31 @@ if ! ( cd "$WORK" && fnpack build --nosign -d . ); then
   echo "ERROR: fnpack build 结构校验失败, 中止" >&2
   exit 1
 fi
-[ -f "$WORK/wechat-on-cloud.fpk" ] || { echo "ERROR: fnpack 未产出 fpk" >&2; exit 1; }
+[ -n "$(ls "$WORK"/mike-woc*.fpk 2>/dev/null | head -1)" ] || { echo "ERROR: fnpack 未产出 fpk" >&2; exit 1; }
 echo "fnpack 结构校验通过 (fnpack 产物丢弃, 不发布)"
+
+# --- 2.5 fnpack 签名打包（上架必需；LOCAL=1 跳过走 step3 未签名确定性包）---
+# WORK 里 app.tgz/manifest 已是定档字节（step2 fnpack 校验的就是它），直接喂 fnpack 签名：
+# fnpack 保留裸 app.tgz 进包（内层 md5=checksum 不变）+ 自动生成 META-INF 三件套。
+if [ "${LOCAL:-0}" = "1" ]; then
+  echo "LOCAL=1：跳过签名，走 step3 未签名确定性包（不可上架）"
+else
+  echo "=== 2.5 fnpack 签名打包（上架包）==="
+  ( cd "$WORK" && fnpack build -d . > /tmp/woc-fnpack-sign.log 2>&1 ) || { cat /tmp/woc-fnpack-sign.log >&2; echo "FATAL: fnpack 签名失败" >&2; exit 1; }
+  grep -q "Packing successfully" /tmp/woc-fnpack-sign.log || { cat /tmp/woc-fnpack-sign.log >&2; echo "FATAL: fnpack 未成功" >&2; exit 1; }
+  SIGNED="$(ls "$WORK"/mike-woc*.fpk 2>/dev/null | head -1)"
+  [ -n "$SIGNED" ] || { echo "FATAL: fnpack 未产出签名 fpk" >&2; exit 1; }
+  mv -f "$SIGNED" "$PROJ_ROOT/mike-woc.fpk"
+  # 签名包自检：META-INF 三件套必须齐
+  for m in META-INF/signature.json META-INF/checksums.json META-INF/developer.crt; do
+    tar tzf "$PROJ_ROOT/mike-woc.fpk" | grep -q "^${m}$" || { echo "FATAL: 签名包缺 $m" >&2; exit 1; }
+  done
+  echo "built: $PROJ_ROOT/mike-woc.fpk"
+  echo "size: $(stat -c '%s' "$PROJ_ROOT/mike-woc.fpk")"
+  sha256sum "$PROJ_ROOT/mike-woc.fpk"
+  echo "app.tgz md5: $APP_MD5 (定档内层不变, 签名包经 fnpack 重打包)"
+  exit 0
+fi
 
 # --- 3. 确定性重拼最终 fpk ---
 # app.tgz 与 manifest 从 fnos-native/ 定档直取, 不经 fnpack 产物,

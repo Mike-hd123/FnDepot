@@ -343,6 +343,25 @@ body {
   opacity: 0.55;
   cursor: default;
 }
+/* 登录页次级按钮：通过 NAS 登录（免登）。弱化为描边款，与主登录按钮拉开层级 */
+.btn-ghost {
+  background: transparent;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
+  color: var(--text);
+  box-shadow: none;
+  font-size: 15px;
+}
+.btn-ghost:hover:not(:disabled) {
+  background: rgba(var(--green-rgb, 7 193 96) / 0.08);
+  border-color: var(--accent, #07c160);
+  color: var(--accent, #07c160);
+}
+.btn-ghost:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.nas-login-btn {
+  margin-top: 10px;
+}
 /* 文本按钮 + 图标（+ 新建 / 查看 ›）：图标与文字同色、垂直居中 */
 .btn-text-icon {
   display: inline-flex;
@@ -2847,9 +2866,11 @@ select.input {
 .pw-toggle {
   border-radius: 10px;
 }
-/* 「更多」菜单只在窄屏出现 */
+/* 「更多」菜单：操作按钮全收进下拉（本地重构后顶栏唯一入口），所有尺寸都显示。
+   历史注释写「只在窄屏出现」，但 ws-actions 整排按钮已删除，
+   桌面端沿用 display:none 会连唯一入口一起藏掉 → 顶栏空、工具栏"消失"。 */
 .ws-more {
-  display: none;
+  display: flex;
   flex: none;
 }
 @media (max-width: 767px) {

@@ -9,9 +9,26 @@ import { VncAudio } from '../vncAudio';
 
 // KasmVNC noVNC 页面；反代按实例隔离：/desktop/<id>/* → 对应容器，注入凭据。
 // ws 地址带上本页的查看者标识（noVNC 先解码 path 再拼进地址），面板据此做「同一实例只在一处显示」，转发前会去掉。
+// ⚠️ iframe src 用相对路径（desktop/<id>/...），靠后端注入的 <base href> 解析成 /app/mike-woc/desktop/...
+//    （网关模式）或 /desktop/...（直连），都能命中面板 desktopHandler。
+// ⚠️ 但 noVNC 的 path 参数（ws 地址）不能照搬相对路径：noVNC 拿它相对【当前文档 URL 的目录】解析、
+//    不吃 <base href>。文档在 .../desktop/<id>/vnc/，相对路径 desktop/<id>/websockify 会被解析成
+//    .../desktop/<id>/vnc/desktop/<id>/websockify（vnc 段重复）→ ws 连错地址→白屏。
+// ⚠️ noVNC 拼 ws URL 的方式是 `host + "/" + path`（见 KasmVNC ui-*.js 的 l+"/"+d），它自己会补一个
+//    前导斜杠。所以传给它的 path 参数【绝不能带前导斜杠】，否则 host + "/" + "/app/..." = //app/...（双斜杠），
+//    网关 prefix /app/mike-woc 匹配不上 → WebSocket 握手 404。
+//    gwBase() 返回不带前导斜杠的前缀（网关=app/mike-woc、直连=空串）。
+function gwBase(): string {
+  const b = document.querySelector('base')?.getAttribute('href') || '/';
+  // 规整成 app/mike-woc（无首尾斜杠）或 ''（根路径）
+  return ('/' + b).replace(/\/+/g, '/').replace(/^\//, '').replace(/\/$/, '');
+}
 function desktopUrl(id: string) {
+  const base = gwBase();
+  // base 无前导斜杠：网关时 path = app/mike-woc/desktop/<id>/websockify...，noVNC 拼成 /app/mike-woc/...（单斜杠）
+  const wsPath = base ? `${base}/desktop/${id}/websockify` : `desktop/${id}/websockify`;
   return (
-    `/desktop/${id}/vnc/index.html?autoconnect=1&path=desktop/${id}/websockify%3Fwoc_viewer%3D${VIEWER_ID}&resize=remote` +
+    `desktop/${id}/vnc/index.html?autoconnect=1&path=${wsPath}%3Fwoc_viewer%3D${VIEWER_ID}&resize=remote` +
     '&reconnect=true&reconnect_delay=2000&clipboard_up=true&clipboard_down=true&clipboard_seamless=true'
   );
 }
@@ -1960,7 +1977,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                     {bgList.map((name) => (
                       <div key={name} className={'bg-card' + (currentBg === name ? ' active' : '')} onClick={() => applyBg(name)} title="单击应用">
                         <div className="bg-thumb-wrap">
-                          <img className="bg-thumb" src={`/api/admin/instances/${id}/backgrounds/${encodeURIComponent(name)}/image`} alt={name} loading="lazy" />
+                          <img className="bg-thumb" src={`api/admin/instances/${id}/backgrounds/${encodeURIComponent(name)}/image`} alt={name} loading="lazy" />
                           {currentBg !== name && <div className="bg-hint">单击应用</div>}
                           {currentBg === name && <span className="bg-active-badge">✓ 使用中</span>}
                           <button className="bg-del" title="删除" onClick={(e) => { e.stopPropagation(); deleteBg(name); }}>✕</button>

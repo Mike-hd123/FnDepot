@@ -4,8 +4,10 @@ import fstatic from '@fastify/static';
 import httpProxy from 'http-proxy';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { BlockList, isIP } from 'node:net';
+import http from 'node:http';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import type { Socket } from 'node:net';
 import {
@@ -16,6 +18,7 @@ import {
   publicUser,
   listUsers,
   createSub,
+  ensureGatewayUser,
   setDisabled,
   resetPassword,
   renameUser,
@@ -152,7 +155,21 @@ function basicAuth(inst: Instance) {
 initStore();
 cleanSpoolDir(); // 上次异常退出时没收完 / 没处理完的上传暂存
 
-const app = Fastify({ logger: true, trustProxy: true });
+// 方案 A 网关单入口：飞牛统一网关保留 /app/<appname> 前缀转发（不剥前缀），
+// 面板路由却注册在无前缀路径（/api/*、/ 等）。这里用 rewriteUrl 把网关前缀剥掉，
+// 使带前缀（经网关）和无前缀（直连/健康检查）两种请求都能命中同一套路由。
+// 前缀与 ui/config 的 gatewayPrefix 一致：/app/<appname>。
+const GATEWAY_PREFIX = process.env.GATEWAY_PREFIX || '/app/mike-woc';
+const app = Fastify({
+  logger: true,
+  trustProxy: true,
+  rewriteUrl: (req) => {
+    const url = req.url || '/';
+    if (url === GATEWAY_PREFIX) return '/';
+    if (url.startsWith(GATEWAY_PREFIX + '/')) return url.slice(GATEWAY_PREFIX.length);
+    return url;
+  },
+});
 
 // 实例从不需要访问面板：来自实例专用网络的请求一律拒绝，被攻破的实例碰不到面板的登录与接口（见 docker.ts ensureNetwork）
 app.addHook('onRequest', async (req, reply) => {
@@ -192,6 +209,18 @@ app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, _body, done) => done
 
 // ---------- 鉴权辅助 ----------
 function currentUser(req: FastifyRequest): User | null {
+  // 方案 A 网关单入口：优先用飞牛统一网关注入的身份 Header（X-Trim-*）。
+  // 已移除 8080 直连面，唯一访问路径是网关，网关转发前已校验飞牛登录态，
+  // 故这些 Header 可信、不可被客户端伪造。按 NAS 身份自动建号 + 角色继承
+  // （NAS 管理员→WOC admin，非→sub，见 store.ensureGatewayUser）。
+  const gwName = req.headers['x-trim-username'];
+  if (typeof gwName === 'string' && gwName.trim()) {
+    const gwIsAdmin = req.headers['x-trim-isadmin'] === 'true';
+    const u = ensureGatewayUser(gwName.trim(), gwIsAdmin);
+    if (u.disabled) return null;
+    return u;
+  }
+  // 回退：无网关 Header 时走 woc_sess cookie 会话（兼容边缘路径）
   const token = req.cookies?.[COOKIE];
   const s = getSession(token);
   if (!s) return null;
@@ -346,6 +375,25 @@ app.post('/api/auth/logout', async (req, reply) => {
   destroySession(req.cookies?.[COOKIE]);
   reply.clearCookie(COOKIE, { path: '/' });
   return { ok: true };
+});
+
+// 通过 NAS 登录（登录页「通过 NAS 登录」按钮用）：复用飞牛统一网关注入的可信身份 Header
+// （X-Trim-Username/Isadmin，见 currentUser）确定性建面板会话并签 cookie，前端拿到即进面板。
+// 与「刷新页面赌免登」不同——这里显式读 Header 建会话，退出后也能一键回到面板，不依赖缓存。
+// 无 X-Trim-*（独立浏览器直连，已无此入口）时返回 401，前端提示走账号密码。
+app.post('/api/auth/nas', async (req, reply) => {
+  const u = currentUser(req);
+  if (!u) {
+    return reply.code(401).send({ error: '未检测到 NAS 登录态，请从飞牛桌面进入或在 fnOS 登录后重试' });
+  }
+  const token = createSession(u.id);
+  reply.setCookie(COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: Math.floor(SESSION_TTL_MS / 1000),
+  });
+  return { user: publicUser(u) };
 });
 
 app.get('/api/auth/me', async (req, reply) => {
@@ -1879,6 +1927,82 @@ app.post('/api/admin/instances/:id/fonts/default', async (req, reply) => {
 // ---------- 反向代理到内网 KasmVNC（按实例注入 Basic auth，会话 + 权限把守） ----------
 // 单个 proxy 实例，target 与凭据逐请求指定：凭据暂存在 req 上，proxyReq 时注入。
 const proxy = httpProxy.createProxyServer({ changeOrigin: true, ws: true });
+
+// 手动 WebSocket 升级管道（websockify 专用）。
+// 为什么不用 http-proxy 的 proxy.ws()：node-http-proxy 转发 ws 升级时会丢 Sec-WebSocket-Protocol 头，
+// 上游 KasmVNC 校验失败返回 404（「missing Sec-WebSocket-Protocol header」），noVNC 停在蓝屏连不上。
+// 在 proxyReqWs 里 setHeader 也无效（http-proxy 构造上游 upgrade 请求时未应用）。
+// 故这里用原始 socket 自己发 upgrade 请求、完整控制所有头（含 Sec-WebSocket-Protocol），再双向 pipe。
+// 返回 true=已接管该 socket（101 建立或已失败销毁）；false=未接管（如上游回非 101，调用方可兜底）。
+async function manualWsPipe(
+  target: string,
+  clientReq: IncomingMessage,
+  clientSocket: Socket,
+  head: Buffer,
+  extraHeaders: Record<string, string>,
+  instId: string,
+): Promise<void> {
+  const u = new URL(target);
+  // 规范化转发路径：noVNC 拿到的 ws path 带前导斜杠（gwBase()=/app/mike-woc + /desktop/...），
+  // KasmVNC websockify 客户端相对解析时又补一个前导斜杠 → 变成 //app/mike-woc/desktop/.../websockify（双斜杠）。
+  // 上游 nginx 的 location /websockify 匹配不上 //websockify → 返回 404「上游拒绝 ws 升级」。
+  // 这里把多个连续斜杠压成一个（保留开头一个），使 //app/... 归一成 /app/...，命中上游 location。
+  const rawPath = (clientReq.url || '/').startsWith('/') ? clientReq.url || '/' : '/' + (clientReq.url || '');
+  const path = rawPath.replace(/\/{2,}/g, '/');
+  // 透传对 VNC 有意义的头。关键是所有 Sec-WebSocket-* 头（KasmVNC 1.5.2 依次校验 Protocol/Origin/...，
+  // 缺任一即返回 404「missing Sec-WebSocket-xxx header」），故整组透传；host 改成上游；逐跳头交给 http 模块生成。
+  const fwd: Record<string, string> = {};
+  for (const [h, v] of Object.entries(clientReq.headers)) {
+    const hl = h.toLowerCase();
+    if (hl.startsWith('sec-')) { if (typeof v === 'string') fwd[hl] = v; continue; }
+    if (['cookie', 'user-agent', 'origin', 'x-forwarded-for', 'accept', 'accept-language'].includes(hl)) {
+      if (typeof v === 'string') fwd[hl] = v;
+    }
+  }
+  const reqOpts: http.RequestOptions = {
+    hostname: u.hostname,
+    port: Number(u.port) || 80,
+    path,
+    method: 'GET',
+    headers: { ...fwd, ...extraHeaders, host: u.host, connection: 'Upgrade', upgrade: 'websocket' },
+    setHost: false,
+  };
+  await new Promise<void>((resolve) => {
+    const upReq = http.request(reqOpts);
+    upReq.on('upgrade', (upRes, upSocket) => {
+      // 上游回 101：把它的握手响应原样回给客户端，再双向 pipe
+      let head1 = `HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage || 'Switching Protocols'}\r\n`;
+      for (const [k, v] of Object.entries(upRes.headers)) head1 += `${k}: ${v}\r\n`;
+      head1 += '\r\n';
+      clientSocket.write(head1);
+      if (head.length) upSocket.write(head);
+      upSocket.pipe(clientSocket);
+      clientSocket.pipe(upSocket);
+      appendInstanceLog(instId, '[vnc] 上游已接受(101) · 桌面连接建立（手动管道）');
+      const closeBoth = () => { try { clientSocket.destroy(); } catch { /* */ } try { upSocket.destroy(); } catch { /* */ } };
+      clientSocket.on('close', closeBoth);
+      upSocket.on('close', closeBoth);
+      resolve();
+    });
+    upReq.on('response', (res) => {
+      // 上游拒绝升级（如 401/404）：把状态回给客户端并销毁
+      let head1 = `HTTP/1.1 ${res.statusCode} ${res.statusMessage || ''}\r\n`;
+      for (const [k, v] of Object.entries(res.headers)) head1 += `${k}: ${v}\r\n`;
+      head1 += '\r\n';
+      try { clientSocket.write(head1); } catch { /* */ }
+      appendInstanceLog(instId, `[vnc] 上游拒绝 ws 升级：${res.statusCode}`);
+      try { clientSocket.destroy(); } catch { /* */ }
+      resolve();
+    });
+    upReq.on('error', (e: NodeJS.ErrnoException) => {
+      appendInstanceLog(instId, `[vnc] 连接失败：${e.message}`);
+      if (e.code === 'ECONNREFUSED') void onUpstreamDown(instId, '拒绝连接');
+      try { clientSocket.destroy(); } catch { /* */ }
+      resolve();
+    });
+    upReq.end();
+  });
+}
 // 控制权心跳只代表最近有键鼠操作，不能代表桌面是否仍在观看。Chrome 标签页进入后台后
 // 不再产生键鼠事件，但 VNC WebSocket 通常仍保持连接；soft watchdog 应把它视为活跃会话。
 const activeVncSockets = new Map<string, Set<Socket>>();
@@ -2014,6 +2138,12 @@ proxy.on('proxyReqWs', (proxyReq, req, socket) => {
   scrubUpstreamHeaders(proxyReq);
   const auth = (req as any)._wocAuth;
   if (auth) proxyReq.setHeader('authorization', auth);
+  // 透传 Sec-WebSocket-Protocol：noVNC 发起连接时带子协议协商头（KasmVNC 校验必需），
+  // 但 node-http-proxy 转发 ws 升级时会丢这个头 → 上游 KasmVNC 报
+  // 「missing Sec-WebSocket-Protocol header」并返回 404，桌面连不上（noVNC 停在蓝屏/连接中）。
+  // 这里显式把客户端的子协议头原样透传给上游。
+  const wsp = req.headers['sec-websocket-protocol'];
+  if (typeof wsp === 'string' && wsp.trim()) proxyReq.setHeader('sec-websocket-protocol', wsp.trim());
   // 上游（实例 nginx → KasmVNC websockify）回 101 = ws 接收器接受了连接，桌面真正连上。
   // 卡死时这条不会出现（接收器停止 accept），即可定位"卡在面板→实例之间还是实例内部"。
   const instId = (req as any)._wocInstId;
@@ -2113,7 +2243,14 @@ proxy.on('error', (_err, req, res) => {
 
 // /desktop/:id/rest → rest（剥掉前缀与实例段）。返回 null 表示 url 非法。
 function parseDesktopUrl(rawUrl: string): { id: string; rest: string } | null {
-  const m = rawUrl.match(/^\/desktop\/([0-9a-f]{6,})(\/.*|\?.*|)?$/);
+  // WebSocket 升级走 raw 'upgrade' 事件，Fastify 的 rewriteUrl 不作用于它，
+  // 故经网关的 ws 升级 URL 仍带网关前缀（/app/mike-woc/desktop/<id>/...）。
+  // 这里先剥掉网关前缀再匹配，使带前缀（经网关 ws）和无前缀（直连）都能解析。
+  // 见 issue：静态页经 rewriteUrl 剥前缀能加载，但 ws 升级被拒「URL 不是合法的实例桌面地址」。
+  let url = rawUrl || '';
+  if (GATEWAY_PREFIX && url.startsWith(GATEWAY_PREFIX + '/')) url = url.slice(GATEWAY_PREFIX.length);
+  else if (GATEWAY_PREFIX && url === GATEWAY_PREFIX) url = '/';
+  const m = url.match(/^\/desktop\/([0-9a-f]{6,})(\/.*|\?.*|)?$/);
   if (!m) return null;
   const id = m[1];
   let rest = m[2] || '/';
@@ -2152,7 +2289,54 @@ app.setNotFoundHandler((req, reply) => {
   if (url.startsWith('/api') || url.startsWith('/desktop')) {
     return reply.code(404).send({ error: 'not found' });
   }
-  return reply.sendFile('index.html');
+  // 网关子路径部署：不直接 sendFile（流式绕过 onSend，无法注入），改为读入 index.html、
+  // 注入 <base href> 后以字符串 send。前端资源用相对路径（Vite base:'./'），浏览器本会基于
+  // 「当前文档 URL」解析——经网关时文档在 /app/<appname>/ 下，但 BrowserRouter 子路由
+  // （如 /app/<appname>/settings）会把相对基准带偏。注入绝对 <base href="/app/<appname>/">
+  // 把所有相对 URL（资源 + fetch API）锚定到网关前缀，与子路由无关。
+  // 8080 直连时 GATEWAY_PREFIX 为空 → base 为 "/"，等于浏览器默认行为，不改直连语义。
+  const idxPath = join(STATIC_DIR, 'index.html');
+  let html = readFileSync(idxPath, 'utf8');
+  const baseHref = GATEWAY_PREFIX ? `${GATEWAY_PREFIX.replace(/\/+$/, '')}/` : '/';
+  if (!html.includes('<base ')) {
+    const headIdx = html.indexOf('<head>');
+    if (headIdx !== -1) {
+      html = html.slice(0, headIdx + 6) + `\n    <base href="${baseHref}">` + html.slice(headIdx + 6);
+    }
+  }
+  reply.type('text/html; charset=utf-8').send(html);
+});
+
+// <base href> 注入兜底（覆盖所有 HTML 响应）。上面的 notFound handler 只兜 SPA 回退路由；
+// 但访问 /（网关把 /app/<appname> 剥成 / 转发进来）时，@fastify/static 的 index:['index.html']
+// 直接命中静态文件、不经过 notFound → base 注入被跳过（实测 DOM base=NO_BASE，资源全 404 白屏）。
+// 这里用 onSend 兜住所有出口：@fastify/static 的 sendFile 走流式（payload 是 stream 不是 string），
+// 故先缓冲、按 content-type 认出 HTML、注入 <base> 再放行。已注入过（notFound 路径）则跳过。
+const BASE_HREF = GATEWAY_PREFIX ? `${GATEWAY_PREFIX.replace(/\/+$/, '')}/` : '/';
+function injectBase(html) {
+  if (html.includes('<base ')) return html;
+  const headIdx = html.indexOf('<head>');
+  if (headIdx === -1) return html;
+  return html.slice(0, headIdx + 6) + `\n    <base href="${BASE_HREF}">` + html.slice(headIdx + 6);
+}
+app.addHook('onSend', async (req, reply, payload) => {
+  const ctype = String(reply.getHeader('content-type') || '');
+  if (!ctype.includes('text/html')) return payload;
+  let html;
+  if (typeof payload === 'string') {
+    html = payload;
+  } else if (payload && typeof payload.pipe === 'function') {
+    // @fastify/static 流式响应：缓冲成字符串才能改写
+    const chunks = [];
+    for await (const c of payload) chunks.push(Buffer.from(c));
+    html = Buffer.concat(chunks).toString('utf8');
+  } else {
+    return payload;
+  }
+  if (!html.includes('<div id="root">')) return payload; // 非 SPA 入口页不碰
+  const injected = injectBase(html);
+  reply.header('content-length', Buffer.byteLength(injected));
+  return injected;
 });
 
 // ---------- 启动 + WebSocket 升级（同样校验会话） ----------
@@ -2219,20 +2403,35 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
     reject(`URL 不是合法的实例桌面地址（${req.url || '(空)'}）`);
     return;
   }
-  const cookies = parseCookies(req.headers.cookie);
-  const s = getSession(cookies[COOKIE]);
-  const u = s && findById(s.userId);
-  if (!u || u.disabled || !userCanAccess(u, parsed.id)) {
-    // 分清三种：根本没带 cookie（多为反代吞了 Cookie 头）/ 会话过期 / 有登录但无该实例权限
-    const why = !cookies[COOKIE]
-      ? '请求未携带会话 cookie（若用了反代，请确认它透传 Cookie 头且未改写路径）'
-      : !s
-        ? '会话已过期或无效，请重新登录'
-        : !u
-          ? '会话对应的用户已不存在'
-          : u.disabled
-            ? `用户「${(u as any).username}」已被禁用`
-            : `用户「${(u as any).username}」无权访问该实例`;
+  // ws 升级认证（方案 A 网关单入口）：与 HTTP 的 currentUser 一致，优先认飞牛网关注入的
+  // X-Trim-* 身份 Header（官方文档：通过网关建立的 WebSocket 连接也会获得同样身份上下文）。
+  // 之前这里只认 woc_sess cookie，但经网关时 cookie 未必随 ws 升级透传 → 一直「会话无效」被拒、VNC 连不上。
+  // 回退分支用 parseCookies 手动解析（此处 req 是原生 IncomingMessage，没有 Fastify 的 req.cookies）。
+  const wsGwName = req.headers['x-trim-username'];
+  let u: User | null = null;
+  if (typeof wsGwName === 'string' && wsGwName.trim()) {
+    const gw = ensureGatewayUser(wsGwName.trim(), req.headers['x-trim-isadmin'] === 'true');
+    if (!gw.disabled) u = gw;
+  } else {
+    const cookies = parseCookies(req.headers.cookie);
+    const s = getSession(cookies[COOKIE]);
+    if (s) {
+      const cu = findById(s.userId);
+      if (cu && !cu.disabled) u = cu;
+    }
+  }
+  if (!u || !userCanAccess(u, parsed.id)) {
+    // 分清三种：没网关身份也没带 cookie（多为反代吞了 Cookie 头）/ 会话过期 / 有登录但无该实例权限
+    const hasSess = typeof wsGwName === 'string' && wsGwName.trim()
+      ? '网关身份'
+      : (req.headers.cookie || '').includes(COOKIE) ? '有 woc_sess' : '无 woc_sess';
+    const why = u
+      ? `用户「${(u as any).username}」无权访问该实例`
+      : hasSess === '网关身份'
+        ? '网关身份对应的用户已被禁用'
+        : hasSess === '无 woc_sess'
+          ? '请求未携带会话 cookie（若用了反代，请确认它透传 Cookie 头且未改写路径）'
+          : '会话已过期或无效，请重新登录';
     reject(why);
     return;
   }
@@ -2275,11 +2474,19 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   socket.on('close', () => appendInstanceLog(inst.id, `[vnc] 连接关闭（持续 ${Math.round((Date.now() - t0) / 1000)}s）`));
   // 方案 A（本地定制，ipvlan 单网卡必需）：反代目标实时查 docker.sock 拿 woc-lan 容器 IP（2s 缓存），upgrade 回调同步 → 异步解析 target；
   // 上游 v1.7.1 改为同步容器名直连（单 bridge 假设），与 ipvlan 不兼容，故保留异步方案，并合入上游 ECONNREFUSED→onUpstreamDown 自愈计数。
-  instanceTarget(inst).then((target) => {
-    proxy.ws(req, socket, head, { target }, (err: any) => {
-      appendInstanceLog(inst.id, `[vnc] 连接失败：${err?.message || err}`);
-      if (err?.code === 'ECONNREFUSED' && (req.url || '').startsWith('/websockify')) void onUpstreamDown(inst.id, '拒绝连接');
-    });
+  instanceTarget(inst).then(async (target) => {
+    // 手动管道：完整控制上游 upgrade 请求的头（含 Sec-WebSocket-Protocol / authorization / cookie），
+    // 绕开 http-proxy proxy.ws() 丢 Sec-WebSocket-Protocol 头导致 KasmVNC 404 的问题。
+    const extra: Record<string, string> = {};
+    const auth = (req as any)._wocAuth;
+    if (auth) extra['authorization'] = auth;
+    const wsp = req.headers['sec-websocket-protocol'];
+    if (typeof wsp === 'string' && wsp.trim()) extra['sec-websocket-protocol'] = wsp.trim();
+    const ua = req.headers['user-agent'];
+    if (typeof ua === 'string') extra['user-agent'] = ua;
+    const ck = req.headers['cookie'];
+    if (typeof ck === 'string') extra['cookie'] = ck;
+    await manualWsPipe(target, req, socket, head, extra, inst.id);
   }).catch((e: any) => {
     appendInstanceLog(inst.id, `[vnc] 解析目标失败：${e?.message || e}`);
     socket.destroy();
@@ -2463,35 +2670,12 @@ if (SOCK_PATH) {
   await app.listen({ path: SOCK_PATH });
   console.log(`[panel] 监听 unix:${SOCK_PATH}`);
   appendPanelLog('INFO', `面板启动 · 监听 unix:${SOCK_PATH}`);
-} else {
-  await app.listen({ port: PORT, host: HOST });
 }
-// 另开 TCP 8080 端口，用 Node net 转发到 socket（Fastify 一个 app 只能 listen 一次）
-{
-  const { createServer } = await import('node:net');
-  const { connect } = await import('node:net');
-  const proxy = createServer(async (client) => {
-    const upstream = connect({ path: SOCK_PATH });
-    client.pipe(upstream);
-    upstream.pipe(client);
-    upstream.on('error', () => client.end());
-    client.on('error', () => upstream.end());
-  });
-  // 旧版 bind 失败只 WARN 继续跑 → 僵尸波"降级裸 unix sock"存活（网关连不上 TCP、
-  // 页面转圈的元凶之一）。TCP 端口是本部署的必备监听面，失败即整进程退出，
-  // 绝不带着残缺监听苟活。
-  try {
-    await new Promise<void>((resolve, reject) => {
-      proxy.listen(PORT, HOST, resolve);
-      proxy.on('error', reject);
-    });
-    console.log(`[panel] TCP 转发监听 http://${HOST}:${PORT}`);
-    appendPanelLog('INFO', `TCP 8080 转发监听 · ${HOST}:${PORT}`);
-  } catch (e: any) {
-    appendPanelLog('ERROR', `TCP ${HOST}:${PORT} 监听失败（${e?.code || e?.message}）→ 面板退出（禁止降级裸 unix sock）`);
-    process.exit(1);
-  }
-}
+// 方案 A 网关单入口：TCP 8080 直连转发器已移除。面板唯一监听面 = unix socket（app.sock），
+// 外部访问一律经飞牛统一网关（见 ui/config 的 gatewaySocket/gatewayPrefix）。不再暴露 TCP 端口，
+// 身份一律由网关注入的 X-Trim-* Header 提供（见 currentUser）。端口常量 PORT/HOST 保留仅作兼容，
+// 不再用于监听（cmd/main 仍 export 但面板不 bind）。撤兜底后 8080 直连 IP:8080 与手机反代老入口失效，
+// 桌面图标经 ui/config 的 gatewayPrefix=/app/mike-woc 走网关，登录页另有「通过 NAS 登录」按钮重新触发免登。
 startUpdateChecker(); // 后台检测新版（best-effort，失败静默）
 // 日志保留期清理：启动后跑一次 + 每 24h 一次，删除超过一年的日志行（unref 不阻止退出）。
 pruneOldLogs();

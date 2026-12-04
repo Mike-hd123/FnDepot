@@ -426,8 +426,6 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
   // 孤儿 bind 数据目录（E2.5）：删实例时目录永不删，这里显性化，可挂回现存实例或彻底删除。
   const [orphanBinds, setOrphanBinds] = useState<{ volume_name: string; base_dir: string; path: string; created_at?: string; size_bytes?: number }[]>([]);
   const [bindAttach, setBindAttach] = useState<Record<string, string>>({}); // path → 挂回目标实例 id
-  // 自定义扫描目录（settings.orphanScanDirs）；编辑态在弹窗里
-  const [orphanScanDirs, setOrphanScanDirs_] = useState<string[]>([]);
   const setAct = (id: string, label: string | null) =>
     setActing((a) => {
       const n = { ...a };
@@ -472,12 +470,6 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
     try {
       const { bindings } = await api.listOrphanBindings();
       setOrphanBinds(bindings);
-    } catch {
-      /* ignore */
-    }
-    try {
-      const { dirs } = await api.getOrphanScanDirs();
-      setOrphanScanDirs_(dirs);
     } catch {
       /* ignore */
     }
@@ -1007,66 +999,15 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
               </div>
             )}
             <div className="section-row" style={{ marginTop: 22 }}>
-              <span className="section-title">扫描目录设置</span>
-              <span className="muted small">除面板默认数据目录外，额外扫描哪些父目录下的 woc-data-* 子目录。</span>
+              <span className="section-title">扫描目录</span>
+              <span className="muted small">孤儿数据目录的扫描范围，自动跟随授权目录，无需手动维护。</span>
             </div>
-            {orphanScanDirs.length > 0 ? (
-              <div className="chip-row" style={{ marginBottom: 8 }}>
-                {orphanScanDirs.map((d) => (
-                  <span key={d} className="chip chip-static" style={{ fontFamily: 'monospace', fontSize: 12 }}>{d}</span>
-                ))}
-              </div>
-            ) : (
-              <p className="s-foot">未配置额外扫描目录（仅扫面板默认数据目录）。</p>
-            )}
-            <div className="inst-admin-links">
-              <button
-                className="btn-text"
-                onClick={async () => {
-                  const r = await pickSharedFolder();
-                  if (!r.ok || !r.paths[0]) {
-                    if (!r.cancelled) toast(r.error || '未选择目录', 'error');
-                    return;
-                  }
-                  const p = r.paths[0].replace(/\/+$/, '');
-                  if (orphanScanDirs.includes(p)) {
-                    toast('该目录已在列表中', 'error');
-                    return;
-                  }
-                  try {
-                    const { dirs } = await api.setOrphanScanDirs([...orphanScanDirs, p]);
-                    setOrphanScanDirs_(dirs);
-                    toast('已添加扫描目录', 'ok');
-                    load();
-                  } catch (e: any) {
-                    toast(e.message || '保存失败', 'error');
-                  }
-                }}
-              >
-                + 添加扫描目录
-              </button>
-              {orphanScanDirs.length > 0 && (
-                <button
-                  className="btn-text danger"
-                  onClick={async () => {
-                    const okc = await confirm({ title: '清空全部额外扫描目录？', body: '之后只扫描面板默认数据目录。不会删除任何数据。', danger: true, confirmText: '清空' });
-                    if (!okc) return;
-                    try {
-                      const { dirs } = await api.setOrphanScanDirs([]);
-                      setOrphanScanDirs_(dirs);
-                      toast('已清空', 'ok');
-                      load();
-                    } catch (e: any) {
-                      toast(e.message || '保存失败', 'error');
-                    }
-                  }}
-                >
-                  清空
-                </button>
-              )}
-            </div>
-          </>
-        )}
+            <p className="s-foot">
+              面板默认数据目录 + 全部<b>授权目录</b>（上方「一键授权目录」授权给本应用的目录）会自动纳入孤儿数据扫描——授权即扫描。
+              历史手动添加的额外扫描目录仍生效（向后兼容），但无需再手动维护。
+            </p>
+           </>
+         )}
 
         {/* 账号：所有人（含子账号）都能在此改密。管理员放「用户」Tab，子账号无 Tab 直接显示 */}
         {(!isAdmin || tab === 'users') && (

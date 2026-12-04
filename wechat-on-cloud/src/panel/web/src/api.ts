@@ -187,7 +187,7 @@ export function pasteImageHttpError(status: number, size: number): string {
 async function rawUpload(url: string, file: Blob, onProgress?: UploadProgress): Promise<any> {
   // 先发个普通请求探路：登录已失效、或反代身份网关要重新认证（apiFetch 会整页重载去认证）时，在这里就拦下，
   // 不至于几个 GB 传完才发现被挡在门外
-  const probe = await apiFetch('/api/auth/me', { credentials: 'same-origin' });
+  const probe = await apiFetch('api/auth/me', { credentials: 'same-origin' });
   if (probe.status === 401) {
     location.assign('/login');
     throw new Error('登录已失效，请重新登录');
@@ -227,7 +227,7 @@ async function waitVolumeJob(id: string, job: string, onStage?: (stage: string) 
     await new Promise((r) => setTimeout(r, 1000));
     let st: { state: 'running' | 'done' | 'error'; stage: string; error: string | null };
     try {
-      st = await req(`/api/admin/instances/${id}/volume/jobs/${job}`);
+      st = await req(`api/admin/instances/${id}/volume/jobs/${job}`);
       misses = 0;
     } catch (e: any) {
       const msg = e?.message || '';
@@ -257,7 +257,7 @@ async function req<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     // 会话过期：除登录/探测接口外，任意接口收到 401 都说明 cookie 失效，直接回登录页（避免页面卡在错误态）
-    const isAuthProbe = path.includes('/api/auth/login') || path.includes('/api/auth/me');
+    const isAuthProbe = path.includes('api/auth/login') || path.includes('api/auth/me');
     if (res.status === 401 && !isAuthProbe && location.pathname !== '/login') {
       location.assign('/login');
     }
@@ -283,112 +283,114 @@ function pasteError(message: string, extra: Partial<PasteError>): PasteError {
 }
 
 export const api = {
-  me: () => req<{ user: PanelUser }>('/api/auth/me'),
+  me: () => req<{ user: PanelUser }>('api/auth/me'),
   login: (username: string, password: string) =>
-    req<{ user: PanelUser }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
-  logout: () => req('/api/auth/logout', { method: 'POST' }),
+    req<{ user: PanelUser }>('api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  // 通过 NAS 登录：后端读网关注入的 X-Trim-* 可信头建会话（免密）。退出后一键回面板用。
+  nas: () => req<{ user: PanelUser }>('api/auth/nas', { method: 'POST' }),
+  logout: () => req('api/auth/logout', { method: 'POST' }),
   changePassword: (oldPassword: string, newPassword: string) =>
-    req('/api/account/password', { method: 'POST', body: JSON.stringify({ oldPassword, newPassword }) }),
+    req('api/account/password', { method: 'POST', body: JSON.stringify({ oldPassword, newPassword }) }),
 
   // 版本与更新检测
-  getVersion: () => req<VersionInfo>('/api/version'),
-  checkUpdate: () => req<VersionInfo>('/api/admin/version/check', { method: 'POST' }),
+  getVersion: () => req<VersionInfo>('api/version'),
+  checkUpdate: () => req<VersionInfo>('api/admin/version/check', { method: 'POST' }),
   // 一键更新面板自身：拉新镜像 + 派生 helper 容器重建 woc-panel（带回滚）。返回后面板会重启。
-  selfUpdatePanel: () => req<{ ok: boolean; target: string; message: string }>('/api/admin/version/self-update', { method: 'POST' }),
+  selfUpdatePanel: () => req<{ ok: boolean; target: string; message: string }>('api/admin/version/self-update', { method: 'POST' }),
 
   // 实例桌面深色（与面板主题统一的那个开关）：读取当前态 + 设置（管理员，实时切换运行中实例）。
-  getDesktopTheme: () => req<{ dark: boolean }>('/api/desktop-theme'),
+  getDesktopTheme: () => req<{ dark: boolean }>('api/desktop-theme'),
   setDesktopTheme: (dark: boolean) =>
-    req<{ ok: boolean; dark: boolean; applied: number; failed: number }>('/api/admin/desktop-theme', {
+    req<{ ok: boolean; dark: boolean; applied: number; failed: number }>('api/admin/desktop-theme', {
       method: 'POST',
       body: JSON.stringify({ dark }),
     }),
 
   // 子账号
-  listUsers: () => req<{ users: PanelUser[] }>('/api/admin/users'),
+  listUsers: () => req<{ users: PanelUser[] }>('api/admin/users'),
   createUser: (username: string, password: string, allowedInstances: string[] = []) =>
-    req<{ user: PanelUser }>('/api/admin/users', {
+    req<{ user: PanelUser }>('api/admin/users', {
       method: 'POST',
       body: JSON.stringify({ username, password, allowedInstances }),
     }),
   setDisabled: (id: string, disabled: boolean) =>
-    req<{ user: PanelUser }>(`/api/admin/users/${id}/disable`, { method: 'POST', body: JSON.stringify({ disabled }) }),
+    req<{ user: PanelUser }>(`api/admin/users/${id}/disable`, { method: 'POST', body: JSON.stringify({ disabled }) }),
   resetUser: (id: string, newPassword: string) =>
-    req<{ user: PanelUser }>(`/api/admin/users/${id}/reset`, { method: 'POST', body: JSON.stringify({ newPassword }) }),
+    req<{ user: PanelUser }>(`api/admin/users/${id}/reset`, { method: 'POST', body: JSON.stringify({ newPassword }) }),
   renameUser: (id: string, username: string) =>
-    req<{ user: PanelUser }>(`/api/admin/users/${id}/rename`, { method: 'POST', body: JSON.stringify({ username }) }),
-  deleteUser: (id: string) => req(`/api/admin/users/${id}`, { method: 'DELETE' }),
+    req<{ user: PanelUser }>(`api/admin/users/${id}/rename`, { method: 'POST', body: JSON.stringify({ username }) }),
+  deleteUser: (id: string) => req(`api/admin/users/${id}`, { method: 'DELETE' }),
   setUserInstances: (id: string, instanceIds: string[]) =>
-    req<{ user: PanelUser }>(`/api/admin/users/${id}/instances`, { method: 'POST', body: JSON.stringify({ instanceIds }) }),
+    req<{ user: PanelUser }>(`api/admin/users/${id}/instances`, { method: 'POST', body: JSON.stringify({ instanceIds }) }),
 
   // 微信实例
-  listInstances: () => req<{ instances: InstanceWithStatus[] }>('/api/instances'),
+  listInstances: () => req<{ instances: InstanceWithStatus[] }>('api/instances'),
   createInstance: (name: string, allowedUserIds: string[] = [], reuseVolume?: string, appType: AppType = 'wechat', dataDir?: string) =>
-    req<{ instance: PanelInstance; started?: boolean }>('/api/admin/instances', {
+    req<{ instance: PanelInstance; started?: boolean }>('api/admin/instances', {
       method: 'POST',
       body: JSON.stringify({ name, allowedUserIds, reuseVolume: reuseVolume || undefined, appType, dataDir: dataDir || undefined }),
     }),
   regenMachineId: (id: string) =>
-    req(`/api/admin/instances/${id}/regen-machine-id`, { method: 'POST' }),
+    req(`api/admin/instances/${id}/regen-machine-id`, { method: 'POST' }),
   getInstanceMemLimits: (id: string) =>
-    req<MemLimits>(`/api/admin/instances/${id}/mem-limits`),
+    req<MemLimits>(`api/admin/instances/${id}/mem-limits`),
   setInstanceMemLimits: (id: string, soft: number | null | undefined, hard: number | null | undefined) =>
-    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/mem-limits`, {
+    req<{ instance: PanelInstance }>(`api/admin/instances/${id}/mem-limits`, {
       method: 'PUT',
       body: JSON.stringify({ soft, hard }),
     }),
   listOrphanVolumes: () =>
-    req<{ volumes: { name: string; createdAt?: string; sizeBytes?: number }[] }>('/api/admin/orphan-volumes'),
+    req<{ volumes: { name: string; createdAt?: string; sizeBytes?: number }[] }>('api/admin/orphan-volumes'),
   // 孤儿 bind 数据目录（1.4.9-5 新增）：删实例时数据目录永不删除，这里把它们显性化。
   listOrphanBindings: () =>
     req<{ bindings: { volume_name: string; base_dir: string; path: string; created_at?: string; size_bytes?: number }[] }>(
-      '/api/admin/orphan-bindings',
+      'api/admin/orphan-bindings',
     ),
   deleteOrphanBinding: (path: string, name: string) =>
-    req<{ ok: boolean }>('/api/admin/orphan-bindings/delete', { method: 'POST', body: JSON.stringify({ path, name }) }),
+    req<{ ok: boolean }>('api/admin/orphan-bindings/delete', { method: 'POST', body: JSON.stringify({ path, name }) }),
   // 孤儿目录挂到现存实例（不重建容器；下次重启生效）
   attachBinding: (instId: string, path: string) =>
-    req<{ ok: boolean; instance: PanelInstance; note: string }>(`/api/admin/instances/${instId}/attach-data`, {
+    req<{ ok: boolean; instance: PanelInstance; note: string }>(`api/admin/instances/${instId}/attach-data`, {
       method: 'POST',
       body: JSON.stringify({ path }),
     }),
-  getOrphanScanDirs: () => req<{ dirs: string[] }>('/api/admin/orphan-scan-dirs'),
+  getOrphanScanDirs: () => req<{ dirs: string[] }>('api/admin/orphan-scan-dirs'),
   setOrphanScanDirs: (dirs: string[]) =>
-    req<{ ok: boolean; dirs: string[] }>('/api/admin/orphan-scan-dirs', { method: 'PUT', body: JSON.stringify({ dirs }) }),
+    req<{ ok: boolean; dirs: string[] }>('api/admin/orphan-scan-dirs', { method: 'PUT', body: JSON.stringify({ dirs }) }),
   deleteOrphanVolume: (name: string) =>
-    req(`/api/admin/orphan-volumes/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    req(`api/admin/orphan-volumes/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   listOrphanContainers: () =>
-    req<{ containers: { id: string; name: string; status: string; volumeName?: string }[] }>('/api/admin/orphan-containers'),
+    req<{ containers: { id: string; name: string; status: string; volumeName?: string }[] }>('api/admin/orphan-containers'),
   // 飞牛共享授权目录（应用开放 API）：授权过的目录作为实例数据父目录候选。
   listFnosSharedFolders: () =>
-    req<{ available: boolean; folders: string[]; reason?: string }>('/api/admin/fnos-shared-folders'),
+    req<{ available: boolean; folders: string[]; reason?: string }>('api/admin/fnos-shared-folders'),
   deleteFnosSharedFolder: (path: string) =>
-    req<{ ok: boolean }>(`/api/admin/fnos-shared-folders?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
+    req<{ ok: boolean }>(`api/admin/fnos-shared-folders?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
   deleteOrphanContainer: (idOrName: string) =>
-    req(`/api/admin/orphan-containers/${encodeURIComponent(idOrName)}`, { method: 'DELETE' }),
+    req(`api/admin/orphan-containers/${encodeURIComponent(idOrName)}`, { method: 'DELETE' }),
   setInstanceIcon: (id: string, icon: string | null) =>
-    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/icon`, { method: 'POST', body: JSON.stringify({ icon }) }),
+    req<{ instance: PanelInstance }>(`api/admin/instances/${id}/icon`, { method: 'POST', body: JSON.stringify({ icon }) }),
   renameInstance: (id: string, name: string) =>
-    req<{ instance: PanelInstance }>(`/api/admin/instances/${id}/rename`, { method: 'POST', body: JSON.stringify({ name }) }),
+    req<{ instance: PanelInstance }>(`api/admin/instances/${id}/rename`, { method: 'POST', body: JSON.stringify({ name }) }),
   deleteInstance: (id: string, purge = false) =>
-    req(`/api/admin/instances/${id}${purge ? '?purge=1' : ''}`, { method: 'DELETE' }),
+    req(`api/admin/instances/${id}${purge ? '?purge=1' : ''}`, { method: 'DELETE' }),
   setInstanceUsers: (id: string, userIds: string[]) =>
-    req(`/api/admin/instances/${id}/users`, { method: 'POST', body: JSON.stringify({ userIds }) }),
-  instanceWechatStatus: (id: string) => req<{ status: WechatStatus }>(`/api/instances/${id}/wechat/status`),
+    req(`api/admin/instances/${id}/users`, { method: 'POST', body: JSON.stringify({ userIds }) }),
+  instanceWechatStatus: (id: string) => req<{ status: WechatStatus }>(`api/instances/${id}/wechat/status`),
   // 卡死自愈：VNC 多次重连仍连不上时，重启该实例恢复（限频；需对实例有访问权）。
-  healInstance: (id: string) => req<{ ok: boolean; restarted: boolean }>(`/api/instances/${id}/heal`, { method: 'POST' }),
+  healInstance: (id: string) => req<{ ok: boolean; restarted: boolean }>(`api/instances/${id}/heal`, { method: 'POST' }),
   // 客户端连接日志：把前端的 VNC 连接态/动作回传服务端，记进实例日志（[client] 前缀），便于排查。Fire-and-forget。
   clientLog: (id: string, msg: string) => {
-    req(`/api/instances/${id}/clientlog`, { method: 'POST', body: JSON.stringify({ msg }) }).catch(() => {});
+    req(`api/instances/${id}/clientlog`, { method: 'POST', body: JSON.stringify({ msg }) }).catch(() => {});
   },
-  instanceWechatInstall: (id: string) => req(`/api/admin/instances/${id}/wechat/install`, { method: 'POST' }),
-  instanceWechatUpdate: (id: string) => req(`/api/admin/instances/${id}/wechat/update`, { method: 'POST' }),
+  instanceWechatInstall: (id: string) => req(`api/admin/instances/${id}/wechat/install`, { method: 'POST' }),
+  instanceWechatUpdate: (id: string) => req(`api/admin/instances/${id}/wechat/update`, { method: 'POST' }),
   // started=true：容器不存在，已转为后台重新创建（进度看 provision），不是「已启动」
-  instanceStart: (id: string) => req<{ ok: boolean; started?: boolean }>(`/api/admin/instances/${id}/start`, { method: 'POST' }),
-  instanceStop: (id: string) => req(`/api/admin/instances/${id}/stop`, { method: 'POST' }),
-  instanceRestart: (id: string) => req(`/api/admin/instances/${id}/restart`, { method: 'POST' }),
+  instanceStart: (id: string) => req<{ ok: boolean; started?: boolean }>(`api/admin/instances/${id}/start`, { method: 'POST' }),
+  instanceStop: (id: string) => req(`api/admin/instances/${id}/stop`, { method: 'POST' }),
+  instanceRestart: (id: string) => req(`api/admin/instances/${id}/restart`, { method: 'POST' }),
   // 单实例升级：异步（后端登记后立即返回），轮询 upgradeStatus().upgradingIds 直到该 id 移出。
-  instanceUpgrade: (id: string) => req<{ ok: boolean; started: boolean }>(`/api/admin/instances/${id}/upgrade`, { method: 'POST' }),
+  instanceUpgrade: (id: string) => req<{ ok: boolean; started: boolean }>(`api/admin/instances/${id}/upgrade`, { method: 'POST' }),
   // 实例镜像升级状态（哪些实例落后于本地最新镜像、远端是否有新版、单个/批量升级进度）。
   upgradeStatus: () =>
     req<{
@@ -399,20 +401,20 @@ export const api = {
       remoteNewer: boolean | null;
       upgradeAll: { running: boolean; total: number; done: number; failed: number; phase: string };
       upgradingIds: string[];
-    }>('/api/admin/instances/upgrade-status'),
+    }>('api/admin/instances/upgrade-status'),
   // 一键升级全部（异步，立即返回；先拉镜像再判定落后，进度看 upgradeStatus().upgradeAll）。
   upgradeAllInstances: () =>
-    req<{ ok: boolean; started: boolean }>('/api/admin/instances/upgrade-all', { method: 'POST' }),
-  instanceLogsUrl: (id: string) => `/api/admin/instances/${id}/logs`,
+    req<{ ok: boolean; started: boolean }>('api/admin/instances/upgrade-all', { method: 'POST' }),
+  instanceLogsUrl: (id: string) => `api/admin/instances/${id}/logs`,
   // 全局日志 / 诊断包（范围 24h/7d/30d/1y）
-  diagnosticsUrl: (range: string) => `/api/admin/diagnostics?range=${encodeURIComponent(range)}`,
-  panelLogUrl: (range: string) => `/api/admin/panel-log?range=${encodeURIComponent(range)}`,
+  diagnosticsUrl: (range: string) => `api/admin/diagnostics?range=${encodeURIComponent(range)}`,
+  panelLogUrl: (range: string) => `api/admin/panel-log?range=${encodeURIComponent(range)}`,
 
   // 文件中转
-  listFiles: (id: string) => req<{ files: { name: string; size: number; mtime?: number }[] }>(`/api/instances/${id}/files`),
+  listFiles: (id: string) => req<{ files: { name: string; size: number; mtime?: number }[] }>(`api/instances/${id}/files`),
   uploadFile: async (id: string, file: File, onProgress?: UploadProgress) => {
     assertUploadSize(file, UPLOAD_LIMITS.transfer);
-    return rawUpload(`/api/instances/${id}/upload?name=${encodeURIComponent(file.name)}`, file, onProgress);
+    return rawUpload(`api/instances/${id}/upload?name=${encodeURIComponent(file.name)}`, file, onProgress);
   },
   // 本机剪贴板图片 → 容器 X 剪贴板 → Ctrl+V（issue #91）。调用方先用 fitPasteImage 把图压到 1MB 以内（#165）。
   // 每条失败路径都要落到一个能看懂、能照着做的错误上，且有超时：此前反代回 413 时只报「粘贴图片失败」，
@@ -423,7 +425,7 @@ export const api = {
     const timer = setTimeout(() => ctl.abort(), ms);
     let res: Response;
     try {
-      res = await apiFetch(`/api/instances/${id}/paste-image?type=${encodeURIComponent(file.type)}`, {
+      res = await apiFetch(`api/instances/${id}/paste-image?type=${encodeURIComponent(file.type)}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/octet-stream', ...viewerHeader },
@@ -447,30 +449,30 @@ export const api = {
   },
   // 应用里复制的图片（容器剪贴板 image/png）→ 本机
   clipboardImage: async (id: string): Promise<Blob> => {
-    const res = await apiFetch(`/api/instances/${id}/clipboard-image`, { credentials: 'same-origin', cache: 'no-store' });
+    const res = await apiFetch(`api/instances/${id}/clipboard-image`, { credentials: 'same-origin', cache: 'no-store' });
     if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as any).error || '读取应用剪贴板图片失败');
     if (!res.headers.get('content-type')?.startsWith('image/png')) throw new Error('图片响应无效，请刷新页面后重试');
     return res.blob();
   },
-  downloadFileUrl: (id: string, name: string) => `/api/instances/${id}/download?name=${encodeURIComponent(name)}`,
-  deleteFile: (id: string, name: string) => req(`/api/instances/${id}/files?name=${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  downloadFileUrl: (id: string, name: string) => `api/instances/${id}/download?name=${encodeURIComponent(name)}`,
+  deleteFile: (id: string, name: string) => req(`api/instances/${id}/files?name=${encodeURIComponent(name)}`, { method: 'DELETE' }),
 
   // 数据卷管理（仅管理员）
   volumeList: (id: string, path = '') =>
-    req<{ path: string; entries: VolEntry[] }>(`/api/admin/instances/${id}/volume?path=${encodeURIComponent(path)}`),
+    req<{ path: string; entries: VolEntry[] }>(`api/admin/instances/${id}/volume?path=${encodeURIComponent(path)}`),
   volumeMkdir: (id: string, path: string) =>
-    req(`/api/admin/instances/${id}/volume/mkdir`, { method: 'POST', body: JSON.stringify({ path }) }),
+    req(`api/admin/instances/${id}/volume/mkdir`, { method: 'POST', body: JSON.stringify({ path }) }),
   volumeMove: (id: string, from: string, to: string) =>
-    req(`/api/admin/instances/${id}/volume/move`, { method: 'POST', body: JSON.stringify({ from, to }) }),
+    req(`api/admin/instances/${id}/volume/move`, { method: 'POST', body: JSON.stringify({ from, to }) }),
   volumeDelete: (id: string, path: string) =>
-    req(`/api/admin/instances/${id}/volume?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
+    req(`api/admin/instances/${id}/volume?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
   volumeDownloadUrl: (id: string, path: string) =>
-    `/api/admin/instances/${id}/volume/download?path=${encodeURIComponent(path)}`,
-  volumeBackupUrl: (id: string) => `/api/admin/instances/${id}/volume/backup`,
+    `api/admin/instances/${id}/volume/download?path=${encodeURIComponent(path)}`,
+  volumeBackupUrl: (id: string) => `api/admin/instances/${id}/volume/backup`,
   volumeUpload: async (id: string, path: string, file: File, onProgress?: UploadProgress) => {
     assertUploadSize(file, UPLOAD_LIMITS.volumeFile);
     return rawUpload(
-      `/api/admin/instances/${id}/volume/upload?path=${encodeURIComponent(path)}&name=${encodeURIComponent(file.name)}`,
+      `api/admin/instances/${id}/volume/upload?path=${encodeURIComponent(path)}&name=${encodeURIComponent(file.name)}`,
       file,
       onProgress,
     );
@@ -478,34 +480,34 @@ export const api = {
   // 上传（带进度）→ 服务端校验、写入（后台任务，onStage 报告阶段）
   volumeExtract: async (id: string, path: string, file: File, onProgress?: UploadProgress, onStage?: (s: string) => void) => {
     assertUploadSize(file, UPLOAD_LIMITS.archive);
-    const { job } = await rawUpload(`/api/admin/instances/${id}/volume/extract?path=${encodeURIComponent(path)}`, file, onProgress);
+    const { job } = await rawUpload(`api/admin/instances/${id}/volume/extract?path=${encodeURIComponent(path)}`, file, onProgress);
     await waitVolumeJob(id, job, onStage);
   },
   volumeRestore: async (id: string, file: File, onProgress?: UploadProgress, onStage?: (s: string) => void) => {
     assertUploadSize(file, UPLOAD_LIMITS.archive);
-    const { job } = await rawUpload(`/api/admin/instances/${id}/volume/restore`, file, onProgress);
+    const { job } = await rawUpload(`api/admin/instances/${id}/volume/restore`, file, onProgress);
     await waitVolumeJob(id, job, onStage);
   },
 
   // 操作控制权；superseded 非空 = 本页面已被别处打开的页面接管（同一实例同一时间只在一处显示）
   controlStatus: (id: string) =>
-    req<{ free: boolean; mine: boolean; holder: string | null; superseded?: Superseded | null }>(`/api/instances/${id}/control`, {
+    req<{ free: boolean; mine: boolean; holder: string | null; superseded?: Superseded | null }>(`api/instances/${id}/control`, {
       headers: viewerHeader,
     }),
-  controlBeat: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/beat`, { method: 'POST', headers: viewerHeader }),
-  controlTake: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/take`, { method: 'POST', headers: viewerHeader }),
+  controlBeat: (id: string) => req<{ mine: boolean; holder: string }>(`api/instances/${id}/control/beat`, { method: 'POST', headers: viewerHeader }),
+  controlTake: (id: string) => req<{ mine: boolean; holder: string }>(`api/instances/${id}/control/take`, { method: 'POST', headers: viewerHeader }),
   typeInInstance: (id: string, text: string) =>
-    req(`/api/instances/${id}/type`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),
+    req(`api/instances/${id}/type`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),
   // 本机剪贴板文字粘进应用（粘贴桥判断本机比容器新时用；贴完留在容器剪贴板）
   pasteText: (id: string, text: string) =>
-    req(`/api/instances/${id}/paste-text`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),
+    req(`api/instances/${id}/paste-text`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),
   keyInInstance: (id: string, key: string) =>
-    req(`/api/instances/${id}/key`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ key }) }),
+    req(`api/instances/${id}/key`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ key }) }),
 
   // 桌面壁纸
-  listBackgrounds: (id: string) => req<{ backgrounds: string[] }>(`/api/admin/instances/${id}/backgrounds`),
+  listBackgrounds: (id: string) => req<{ backgrounds: string[] }>(`api/admin/instances/${id}/backgrounds`),
   uploadBackground: async (id: string, name: string, file: File) => {
-    const res = await apiFetch(`/api/admin/instances/${id}/backgrounds?name=${encodeURIComponent(name)}`, {
+    const res = await apiFetch(`api/admin/instances/${id}/backgrounds?name=${encodeURIComponent(name)}`, {
       method: 'POST', credentials: 'same-origin',
       headers: { 'content-type': 'application/octet-stream' }, body: file,
     });
@@ -513,16 +515,16 @@ export const api = {
     return res.json();
   },
   applyBackground: (id: string, name: string) =>
-    req(`/api/admin/instances/${id}/backgrounds/${encodeURIComponent(name)}/apply`, { method: 'POST' }),
+    req(`api/admin/instances/${id}/backgrounds/${encodeURIComponent(name)}/apply`, { method: 'POST' }),
   deleteBackground: (id: string, name: string) =>
-    req(`/api/admin/instances/${id}/backgrounds/${encodeURIComponent(name)}`, { method: 'DELETE' }),
-  getCurrentBackground: (id: string) => req<{ background: string }>(`/api/admin/instances/${id}/backgrounds/current`),
-  clearBackground: (id: string) => req(`/api/admin/instances/${id}/backgrounds/clear`, { method: 'POST' }),
+    req(`api/admin/instances/${id}/backgrounds/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  getCurrentBackground: (id: string) => req<{ background: string }>(`api/admin/instances/${id}/backgrounds/current`),
+  clearBackground: (id: string) => req(`api/admin/instances/${id}/backgrounds/clear`, { method: 'POST' }),
 
   // 字体管理
-  listFonts: (id: string) => req<{ fonts: string[] }>(`/api/admin/instances/${id}/fonts`),
+  listFonts: (id: string) => req<{ fonts: string[] }>(`api/admin/instances/${id}/fonts`),
   uploadFont: async (id: string, name: string, file: File) => {
-    const res = await apiFetch(`/api/admin/instances/${id}/fonts?name=${encodeURIComponent(name)}`, {
+    const res = await apiFetch(`api/admin/instances/${id}/fonts?name=${encodeURIComponent(name)}`, {
       method: 'POST', credentials: 'same-origin',
       headers: { 'content-type': 'application/octet-stream' }, body: file,
     });
@@ -530,10 +532,10 @@ export const api = {
     return res.json();
   },
   deleteFont: (id: string, name: string) =>
-    req(`/api/admin/instances/${id}/fonts/${encodeURIComponent(name)}`, { method: 'DELETE' }),
-  getCurrentFont: (id: string) => req<{ fontFile: string }>(`/api/admin/instances/${id}/fonts/current`),
+    req(`api/admin/instances/${id}/fonts/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  getCurrentFont: (id: string) => req<{ fontFile: string }>(`api/admin/instances/${id}/fonts/current`),
   applyFont: (id: string, name: string) =>
-    req(`/api/admin/instances/${id}/fonts/${encodeURIComponent(name)}/apply`, { method: 'POST' }),
+    req(`api/admin/instances/${id}/fonts/${encodeURIComponent(name)}/apply`, { method: 'POST' }),
   resetFontDefault: (id: string) =>
-    req(`/api/admin/instances/${id}/fonts/default`, { method: 'POST' }),
+    req(`api/admin/instances/${id}/fonts/default`, { method: 'POST' }),
 };

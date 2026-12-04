@@ -1,17 +1,26 @@
 #!/bin/bash
-# 云微 NAS 定制安装脚本（run-as: root —— 建 ipvl0 + 写 systemd 单元）
+# 云微 NAS 定制安装脚本（run-as: root —— 建 woc-lan ipvlan 业务网 + 清理老版 ipvl0 残留）
 #
 # 1. woc-lan: ipvlan 业务网段（微信备份同广播域, 手机<->容器）。
-#    parent 动态取默认路由物理网卡(别硬编码 eno1——换机即崩)
-# 2. 宿主 ipvl0 虚接口(.51, slave) 持久化：面板等宿主进程经它访问容器实接口 .50。
-#    系统重启后 ipvl0 会丢，systemd 单元开机重建
-# 3. v1.5.0 纯 ipvlan 单网卡：不再创建 woc-net bridge（用户要求删桥）
-#    面板反代走 docker.sock 实时查容器 IP（实例只有 woc-lan 网卡）
+#    段=父网卡物理段（自动探测，容器网关=真实路由器，能出网），parent 动态取默认路由物理网卡。
+# 2. v1.7.1-2 网段通用化：段不再写死 192.168.5.0/24——source 共享库 woc-net-lib.sh 推导
+#    （显式 env > 沿用已有 woc-lan > 父网卡物理段），别人 NAS 装不再撞段/容器不出网。
+# 3. ipvl0 已废弃：面板反代走 woc-mgmt 管理桥(172.30.x, 宿主直达)，不再需要宿主 ipvl0；
+#    这里幂等清理老版本残留（systemd 单元 / woc-ensure-ipvl0.sh / ipvl0 接口）。
 
 NET_NAME=woc-lan
-SUBNET=192.168.5.0/24
-GATEWAY=192.168.5.1
-IPVL0_IP=192.168.5.51
+# 共享库与 cmd/main 同目录（fnpack 会把 cmd/ 整个带上）；找不到退回老默认段
+LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+if [ -f "${LIB_DIR}/woc-net-lib.sh" ]; then
+  # shellcheck source=/dev/null
+  source "${LIB_DIR}/woc-net-lib.sh"
+  woc_net_derive     # 设 SUBNET/GATEWAY/PARENT（显式 env > 沿用已有 woc-lan > 父网卡物理段）
+  woc_net_persist    # 写 /etc/woc/ipvlan.env 供面板 docker.ts 读同一段
+  echo "woc-lan 网段推导: SUBNET=$SUBNET GATEWAY=$GATEWAY PARENT=$PARENT"
+else
+  echo "WARN: 找不到 woc-net-lib.sh，退回默认网段 192.168.5.0/24"
+  SUBNET=192.168.5.0/24; GATEWAY=192.168.5.1; PARENT=""
+fi
 
 # 迁移日志落 @appdata（TRIM_PKGVAR）；拿不到就退到 /tmp，避免日志写进死路径
 PKGVAR="${TRIM_PKGVAR:-/tmp}"
@@ -30,65 +39,22 @@ if ! docker network inspect "$NET_NAME" >/dev/null 2>&1; then
   done
   [ -z "$IFACE" ] && { echo "ERROR: 无可用物理网卡(UP+默认路由)，woc-lan 不创建，待下次安装/升级重试"; }
   if [ -n "$IFACE" ]; then
-    docker network create -d ipvlan --subnet=$SUBNET --gateway=$GATEWAY \
+    docker network create -d ipvlan --subnet="$SUBNET" --gateway="$GATEWAY" \
       -o parent="$IFACE" -o ipvlan_mode=l2 "$NET_NAME" 2>/dev/null || echo "WARN: woc-lan 创建失败/已存在"
   fi
 fi
 
-# --- 宿主 ipvl0：独立脚本 + systemd 单元双保险（开机动态取 iface） ---
-cat > /usr/local/bin/woc-ensure-ipvl0.sh <<'SH'
-#!/bin/bash
-# 确保宿主 ipvl0 虚接口存在（.51, ipvlan l2, parent=默认路由网卡）。
-# 幂等：已存在则不动。被 systemd 开机调用；也可手动执行。
-# IFACE 选取：UP 状态 + 有默认路由的物理网卡。找不到不硬造（exit 0 等 systemd 重试），
-# 坑：boot 抢跑时默认路由未起 + 兜底 eno1 不存在 → 曾导致服务 failed。
-set -u
-IPVL0_IP=192.168.5.51
+# --- ipvl0 已废弃（1.7.1-2）---
+# 老版本靠宿主 ipvl0 虚接口(.51)让面板访问容器；现 woc-lan 段=物理段后，ipvl0 与物理网卡同段会 ARP 冲突，
+# 且面板反代走 woc-mgmt 管理桥（172.30.x，宿主直达）已不需要 ipvl0。这里只清理老版本残留（幂等）。
+systemctl stop woc-ipvl0.service 2>/dev/null || true
+systemctl disable woc-ipvl0.service 2>/dev/null || true
+rm -f /etc/systemd/system/woc-ipvl0.service 2>/dev/null || true
+rm -f /usr/local/bin/woc-ensure-ipvl0.sh 2>/dev/null || true
 if ip link show ipvl0 >/dev/null 2>&1; then
-  # 已存在：确保 IP 配上（异常半残状态补全）
-  ip addr show ipvl0 | grep -q "$IPVL0_IP/" || ip addr add "$IPVL0_IP/24" dev ipvl0 2>/dev/null
-  ip link set ipvl0 up 2>/dev/null
-  exit 0
+  ip link del ipvl0 2>/dev/null || true
 fi
-IFACE=""
-for IF in $(ls /sys/class/net | grep -vE '^(lo|docker0|br-|veth|ipvl|tun|wg)'); do
-  ip link show "$IF" 2>/dev/null | grep -q 'state UP' || continue
-  awk -v i="$IF" '$1==i && $2=="00000000"' /proc/net/route | grep -q . || continue
-  IFACE="$IF"; break
-done
-[ -z "$IFACE" ] && { echo "no usable iface(UP+default route), skip; systemd will retry"; exit 0; }
-ip link add ipvl0 link "$IFACE" type ipvlan mode l2 || exit 1
-ip link set ipvl0 up || true
-ip addr add "$IPVL0_IP/24" dev ipvl0 || true
-SH
-chmod 755 /usr/local/bin/woc-ensure-ipvl0.sh
-chown root:root /usr/local/bin/woc-ensure-ipvl0.sh
-
-cat > /etc/systemd/system/woc-ipvl0.service <<'UNIT'
-[Unit]
-Description=woc ipvl0 slave interface for wechat-on-cloud (192.168.5.51)
-# 等 network-online：boot 抢跑时默认路由未起，曾致脚本失败
-After=network.target network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/bin/woc-ensure-ipvl0.sh
-ExecStop=/bin/sh -c 'ip link show ipvl0 >/dev/null 2>&1 && ip link del ipvl0 2>/dev/null || true'
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl daemon-reload
-systemctl enable woc-ipvl0.service 2>/dev/null
-
-# 立即生效（本机首次安装/升级当场建，不等重启）
-WOC_IPVL0_OK=1
-/usr/local/bin/woc-ensure-ipvl0.sh || WOC_IPVL0_OK=0
-if [ "$WOC_IPVL0_OK" != "1" ]; then
-  echo "WARN: ipvl0 现场创建失败（systemd 开机会自动重试）"
-fi
+systemctl daemon-reload 2>/dev/null || true
 
 # 数据目录需要宿主侧存在（docker.ts Binds bind mount 形态：${WOC_DATA_DIR}/woc-data-<id>）
 # 面板创建实例时会自建目录，这里只确保根目录在且可写（mike uid=1000）
@@ -129,7 +95,7 @@ if [ -n "${WOC_VAR_DIR:-}" ]; then
     || die "无法创建 WOC_VAR_DIR 数据目录 ${SHARE_ROOT}/data"
   echo "WOC_VAR_DIR 显式覆盖，面板数据落: ${SHARE_ROOT}"
 else
-  SHARE_ROOT="$(resolve_share_root wechat-on-cloud wechat-on-cloud "${TRIM_DATA_SHARE_PATHS:-}")" \
+  SHARE_ROOT="$(resolve_share_root mike-woc wechat-on-cloud "${TRIM_DATA_SHARE_PATHS:-}")" \
     || die "找不到 data-share 目录，请检查 config/resource 的 data-share 声明"
   # 目录由 fnOS 创建，这里只校验 + 必要的属主修正（不用 777；a+rX 够读够进）
   [ -d "${SHARE_ROOT}" ] || die "data-share 目录不存在: ${SHARE_ROOT}"
@@ -174,6 +140,22 @@ if getent group TrimApiUsers >/dev/null 2>&1; then
   fi
 else
   echo "WARN: 系统无 TrimApiUsers 组（fnOS 版本过低？），跳过加组"
+fi
+
+# --- Docker 权限：面板运行用户加入 docker 组（run-as=package 非 root 必需）---
+# 面板用 dockerode 连 /var/run/docker.sock（属主 root:docker, 0660）。非 root 用户
+# 必须在 docker 组才能 rw 该 socket，否则实例管理（创建/启停/删除容器）全不可用。
+# 根因：本应用 run-as=package，面板进程以 wechat-on-cloud 身份跑，root 才能无视
+# socket 权限。此段幂等——已在 docker 组则跳过 usermod（组由 Docker 安装时创建）。
+if getent group docker >/dev/null 2>&1; then
+  if id -nG wechat-on-cloud 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+    echo "docker: wechat-on-cloud 已在组，跳过"
+  else
+    usermod -aG docker wechat-on-cloud && echo "已把 wechat-on-cloud 加入 docker 组" \
+      || echo "WARN: usermod 加 docker 组失败（实例管理将不可用）"
+  fi
+else
+  echo "WARN: 系统无 docker 组（宿主未装 Docker？），跳过加组"
 fi
 
 exit 0

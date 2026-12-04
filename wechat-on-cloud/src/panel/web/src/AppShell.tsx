@@ -185,7 +185,7 @@ function Sidebar({ collapsed, onToggleCollapsed }: { collapsed: boolean; onToggl
     <aside className="sidebar">
       <div className="sb-top">
         <div className="sb-brand">
-          <img src="/favicon.svg" className="sb-logo" alt="" />
+          <img src="favicon.svg" className="sb-logo" alt="" />
           {!collapsed && <span className="sb-name">云微</span>}
         </div>
         <button className="sb-collapse" title="折叠侧栏 (⌘B)" onClick={onToggleCollapsed}>
@@ -392,7 +392,7 @@ function HomeView({ onOpenMenu, onChangePassword }: { onOpenMenu: () => void; on
         {loaded && instances.length === 0 ? (
           <div className="empty-state">
             <div className="empty-blob">
-              <img src="/favicon.svg" alt="" />
+              <img src="favicon.svg" alt="" />
             </div>
             <div className="empty-title">还没有实例</div>
             <div className="empty-sub">{isAdmin ? '去「管理」新建一个实例' : '请联系管理员为你分配实例'}</div>

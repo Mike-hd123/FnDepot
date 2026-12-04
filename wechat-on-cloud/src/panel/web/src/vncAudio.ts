@@ -24,7 +24,7 @@ function loadIo(id: string): Promise<any> {
   if (existing && (existing as any)._wocPromise) return (existing as any)._wocPromise;
   const s = document.createElement('script');
   s.id = 'woc-socketio';
-  s.src = `/desktop/${encodeURIComponent(id)}/audio/socket.io/socket.io.js`;
+  s.src = `desktop/${encodeURIComponent(id)}/audio/socket.io/socket.io.js`;
   const p = new Promise<any>((resolve, reject) => {
     s.onload = () => (w.io ? resolve(w.io) : reject(new Error('io 未就绪')));
     s.onerror = () => {
@@ -150,7 +150,7 @@ export class VncAudio {
     const io = await loadIo(this.id);
     if (this.destroyed) return;
     this.socket = io(window.location.origin, {
-      path: `/desktop/${this.id}/audio/socket.io`,
+      path: `desktop/${this.id}/audio/socket.io`,
       transports: ['websocket', 'polling'],
       withCredentials: true,
       reconnection: true,

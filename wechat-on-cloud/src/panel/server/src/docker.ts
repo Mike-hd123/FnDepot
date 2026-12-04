@@ -1,8 +1,9 @@
 import { hostname } from 'node:os';
+import * as nodeNet from 'node:net';
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, mkdirSync, chownSync } from 'node:fs';
 import { dirname } from 'node:path';
 import fsp from 'node:fs/promises';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { appendInstanceLog, deleteInstanceLog, appendPanelLog, readInstanceLog, readPanelLog, filterSince } from './logs.js';
 import http from 'node:http';
@@ -13,6 +14,7 @@ import Docker from 'dockerode';
 import { tarArchive, tarEntry, tarFileStream, tarSingleFile, openTarStream, scanArchive, sniffArchive } from './tar.js';
 import { instanceAppType, getDesktopDark, getOrphanScanDirs, listInstances, setInstanceLanIP, setInstanceMgmtIP, type Instance } from './store.js';
 import { describeHostCpu, describeHostMemPolicy, summarizeMinidump } from './crash-diag.js';
+import { getSharedAccessibleFolders } from './trim-api.js';
 
 // 实例镜像引用。版本耦合（架构守则 R1）：面板与实例镜像同一 release 同步出包、按同版本号
 // 互相验证——正式版面板把 :latest 改写为与自身相同的版本 tag（如 1.4.1），保证
@@ -228,13 +230,119 @@ function defaultRouteIface(): string | null {
   }
 }
 
-// 为实例分配 woc-lan 固定 IP：优先沿用已持久化的 lanIP（重建沿用）；否则从
-// WOC_LAN_IP_BASE 起递增，跳过「实例记录已占用」+「docker 网络在网容器实际占用」
-// （老实例无 lanIP 字段但容器真实占着 IP，必须排除）。分配后持久化。
-// ⚠️ .51 是宿主 ipvl0 虚接口地址（面板经它访问实例），不可分给容器。
+// ============ woc-lan 网段通用化（1.7.1-2） ============
+// 老版本写死 192.168.5.0/24——只在「物理网恰好是这段」时才通，别人 NAS 装即撞段/容器出不了网。
+// 根因：ipvlan 段必须=父网卡物理段，容器网关才是真实路由器（能出网 + 微信同广播域）。
+// 现改为三级探测：/etc/woc/ipvlan.env（install_callback 写）> 沿用已有 woc-lan > 父网卡物理段。
+const WOC_NET_ENV_FILE = '/etc/woc/ipvlan.env';
+const WOC_LAN_FALLBACK_SUBNET = '192.168.5.0/24';
+
+// 从 /etc/woc/ipvlan.env 读 SUBNET/GATEWAY（install_callback 由 woc-net-lib.sh 持久化）
+function readNetEnv(): { subnet?: string; gateway?: string } {
+  try {
+    if (!existsSync(WOC_NET_ENV_FILE)) return {};
+    const out: { subnet?: string; gateway?: string } = {};
+    for (const line of readFileSync(WOC_NET_ENV_FILE, 'utf8').split('\n')) {
+      const m = /^\s*([A-Z_]+)\s*=\s*(.+?)\s*$/.exec(line);
+      if (!m) continue;
+      if (m[1] === 'SUBNET') out.subnet = m[2];
+      else if (m[1] === 'GATEWAY') out.gateway = m[2];
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+// 默认路由网关（/proc/net/route 第 3 列，小端十六进制）
+function detectGateway(): string | null {
+  try {
+    // 用 ip route 取默认网关（/proc/net/route 的网关字段是小端十六进制，hexToIp 大端解析会字节序反转）
+    const out = execFileSync('ip', ['route'], { encoding: 'utf8', timeout: 3000 });
+    const m = /^default\s+via\s+(\d{1,3}(?:\.\d{1,3}){3})/m.exec(out);
+    if (m) return m[1];
+  } catch { /* ip 不可用 */ }
+  return null;
+}
+
+// 父网卡物理段 CIDR（/proc/net/route 的掩码字段；IP & mask 算网络基址，适配任意前缀）
+// 父网卡物理段 CIDR：用 ip 命令取 ip/前缀，按八位组 & 掩码算网络基址（适配任意前缀）。
+// ⚠️ 不解析 /proc/net/route 的十六进制地址——那字段是小端，大端解析会字节序反转（曾把 192.168.5.2 读成 .0）。
+function detectSubnet(iface: string): string | null {
+  try {
+    const out = execFileSync('ip', ['-4', 'addr', 'show', iface], { encoding: 'utf8', timeout: 3000 });
+    const m = /inet\s+(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})/.exec(out);
+    if (!m) return null;
+    const ip = m[1];
+    const prefix = parseInt(m[2], 10);
+    // 掩码整字节部分直接抄，尾字节 & 尾掩码——绕开 JS 32 位有符号移位
+    const mo = [0, 0, 0, 0];
+    for (let i = 0; i < 4; i++) {
+      const bits = Math.max(0, Math.min(8, prefix - i * 8));
+      mo[i] = bits === 0 ? 0 : (256 - Math.pow(2, 8 - bits)) & 255;
+    }
+    const base = ip.split('.').map((o, idx) => Number(o) & mo[idx]).join('.');
+    return `${base}/${prefix}`;
+  } catch { /* ip 不可用/iface 不存在 */ }
+  return null;
+}
+
+// woc-lan 段：env 文件 > 沿用已有 woc-lan > 父网卡物理段 > 兜底老默认
+function wocLanSubnet(): string {
+  const env = readNetEnv();
+  if (env.subnet) return env.subnet;
+  try {
+    // execFileSync 同步取已有 woc-lan 段（升级幂等，不掉段）——放 try 里，docker 不可用即跳过
+    const out = execFileSync('docker', ['network', 'inspect', WOC_LAN_NET, '--format', '{{(index .IPAM.Config 0).Subnet}}'], { encoding: 'utf8', timeout: 3000 }).trim();
+    if (out) return out;
+  } catch { /* 网络不存在/docker 不可用 */ }
+  const iface = defaultRouteIface();
+  if (iface) {
+    const sub = detectSubnet(iface);
+    if (sub) return sub;
+  }
+  return WOC_LAN_FALLBACK_SUBNET;
+}
+
+// woc-lan 网关：env 文件 > 默认路由网关 > 段 .1
+function wocLanGateway(subnet: string): string {
+  const env = readNetEnv();
+  if (env.gateway) return env.gateway;
+  const gw = detectGateway();
+  if (gw) return gw;
+  return subnet.replace(/\.0\/\d+$/, '').replace(/\.\d+$/, '') + '.1';
+}
+
+// 探测物理段某 IP 是否已被存活设备占用（TCP 连 KasmVNC 3000，快速失败=空闲）。
+// 用途：容器 IP 高位分配时二次确认，避免撞物理网 DHCP 已发地址（ ARP 表可能滞后）。
+function hostAlive(ip: string, port = 3000, timeoutMs = 250): boolean {
+  return new Promise((resolve) => {
+    const sock = new nodeNet.Socket();
+    let done = false;
+    const finish = (alive: boolean) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(alive);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));   // 连上=有设备/服务 → 视为占用
+    sock.once('timeout', () => finish(false));  // 超时=无响应 → 空闲
+    sock.once('error', () => finish(false));    // ECONNREFUSED 等也按空闲处理
+    try { sock.connect(port, ip); } catch { finish(false); }
+  });
+}
+
+// 为实例分配 woc-lan 固定 IP：优先沿用已持久化的 lanIP（重建沿用）；否则在 woc-lan 段内
+// 从【高位 .254 往下】分配，跳过「网关 / 已持久化实例 / docker 在网容器 / 宿主本机 IP / ARP 存活设备」。
+// ⚠️ 段=父网卡物理段（wocLanSubnet），高位分配天然避开物理网 DHCP 低位池；ARP 探测再避开存活设备。
 async function instanceLanIP(inst: Instance): Promise<string> {
   if (inst.lanIP) return inst.lanIP;
+  const subnet = wocLanSubnet();
+  const prefix = subnet.split('/')[0].split('.').slice(0, 3).join('.'); // a.b.c
+  const gateway = wocLanGateway(subnet);
   const used = new Set<string>();
+  used.add(gateway); // 网关不可分给容器
   for (const i of listInstances()) if (i.lanIP) used.add(i.lanIP);
   try {
     const net: any = await docker.getNetwork(WOC_LAN_NET).inspect();
@@ -245,14 +353,27 @@ async function instanceLanIP(inst: Instance): Promise<string> {
   } catch {
     /* 网络不存在则无在网容器 */
   }
-  const baseMatch = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(WOC_LAN_IP_BASE);
-  if (!baseMatch) return WOC_LAN_IP_BASE;
-  const [a, b, c, start] = baseMatch.slice(1).map(Number);
-  let ip = `${a}.${b}.${c}.${start}`;
-  for (let i = start; i <= 254; i++) {
-    if (i === 51) continue; // 宿主 ipvl0 虚接口地址，跳过
-    const candidate = `${a}.${b}.${c}.${i}`;
-    if (!used.has(candidate)) { ip = candidate; break; }
+  // 宿主本机所有 IP + ARP 表存活设备（物理段内真实占用的设备，必避开）
+  try {
+    for (const line of readFileSync('/proc/net/fib_trie', 'utf8').split('\n')) {
+      const m = /(?:\d{1,3}\.){3}\d{1,3}/.exec(line);
+      if (m) used.add(m[0]);
+    }
+  } catch { /* ignore */ }
+  try {
+    for (const line of readFileSync('/proc/net/arp', 'utf8').split('\n').slice(1)) {
+      const ip = line.trim().split(/\s+/)[0];
+      if (ip && /^\d+\.\d+\.\d+\.\d+$/.test(ip)) used.add(ip);
+    }
+  } catch { /* ignore */ }
+  // 从 .254 往下找第一个未占用且 ARP 不存活的地址
+  let ip = `${prefix}.254`;
+  for (let i = 254; i >= 2; i--) {
+    const candidate = `${prefix}.${i}`;
+    if (used.has(candidate)) continue;
+    if (await hostAlive(candidate)) continue; // ARP/ping 探测：活着的不碰
+    ip = candidate;
+    break;
   }
   // 分配后持久化，避免不同实例拿到同一 IP
   try { setInstanceLanIP(inst.id, ip); } catch { /* 持久化失败不阻塞启动 */ }
@@ -267,11 +388,14 @@ export async function ensureWocLan(inst: Instance): Promise<void> {
   try {
     await docker.getNetwork(WOC_LAN_NET).inspect();
   } catch {
-    // 网络不存在 → 创建（parent 动态取默认路由物理网卡，别硬编码 eno1）
+    // 网络不存在 → 创建（parent 动态取默认路由物理网卡；段=父网卡物理段，网关=物理路由器）
+    // 1.7.1-2 通用化：不再写死 192.168.5.0/24，谁装都对（容器网关=真实路由器，能出网+微信同广播域）
+    const subnet = wocLanSubnet();
+    const gateway = wocLanGateway(subnet);
     const parent = defaultRouteIface() || 'eno1';
     appendPanelLog(
       'INFO',
-      `woc-lan 网络不存在，自动创建（ipvlan l2, parent=${parent}, subnet 192.168.5.0/24）`,
+      `woc-lan 网络不存在，自动创建（ipvlan l2, parent=${parent}, subnet=${subnet}, gw=${gateway}）`,
     );
     try {
       await docker.createNetwork({
@@ -280,7 +404,7 @@ export async function ensureWocLan(inst: Instance): Promise<void> {
         Options: { parent, ipvlan_mode: 'l2' },
         IPAM: {
           Driver: 'default',
-          Config: [{ Subnet: '192.168.5.0/24', Gateway: '192.168.5.1' }],
+          Config: [{ Subnet: subnet, Gateway: gateway }],
         },
       } as any);
     } catch (e: any) {
@@ -1516,8 +1640,18 @@ async function duBytes(path: string): Promise<number | undefined> {
 
 async function scanOrphanBindingsOnce(extraDirs?: string[]): Promise<OrphanBinding[]> {
   const envBase = process.env.WOC_DATA_DIR || '/vol2/1000/weixin';
-  // env 默认父目录 ∪ 额外配置 ∪ 现存实例 dataDir ∪ 调用方追加（被删实例的父目录，保证「删了就可见」）
-  const bases = new Set<string>([envBase, ...getOrphanScanDirs(), ...listInstances().map((i) => i.dataDir || ''), ...(extraDirs || [])]);
+  // 授权目录自动纳入扫描（授权即扫描）：飞牛共享授权目录（trim.file.sharedAccess）是用户在
+  // fnOS 应用设置/面板「一键授权」里授权给本应用的目录，实例数据本就可能落在其中。这里主动
+  // 拉一次并入 bases，管理员无需再手动维护扫描目录。授权 API 不可用（非飞牛桌面/独立浏览器）
+  // 时静默降级为空数组，不影响默认目录扫描。
+  let sharedDirs: string[] = [];
+  try {
+    sharedDirs = (await getSharedAccessibleFolders()).map((d) => String(d).replace(/\/+$/, ''));
+  } catch {
+    sharedDirs = [];
+  }
+  // env 默认父目录 ∪ 授权目录 ∪ 兼容旧手动配置 ∪ 现存实例 dataDir ∪ 调用方追加（被删实例的父目录，保证「删了就可见」）
+  const bases = new Set<string>([envBase, ...sharedDirs, ...getOrphanScanDirs(), ...listInstances().map((i) => i.dataDir || ''), ...(extraDirs || [])]);
   // 现存实例占用集合：按 volumeName 基名（bindBase 语义）——复用卷的实例卷名可能≠自身 id
   const known = new Set(listInstances().map((i) => bindBase(i)));
   const out: OrphanBinding[] = [];

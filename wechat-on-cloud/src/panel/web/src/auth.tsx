@@ -36,6 +36,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = async () => {
+    // 退出前记住用户名，下次进登录页预填（见 pages/Login.tsx readLastUser）
+    if (user?.username) {
+      try {
+        localStorage.setItem('woc_last_username', user.username);
+      } catch {
+        /* 隐私模式：忽略 */
+      }
+    }
     await api.logout().catch(() => {});
     setUser(null);
   };

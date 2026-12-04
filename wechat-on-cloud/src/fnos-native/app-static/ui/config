@@ -1,12 +1,13 @@
 {
   ".url": {
-    "wechat-on-cloud.panel": {
+    "mike-woc.panel": {
       "title": "云微",
       "icon": "images/icon-{0}.png",
       "type": "iframe",
       "protocol": "",
-      "port": "8080",
-      "url": "/",
+      "gatewayPrefix": "/app/mike-woc",
+      "gatewaySocket": "app.sock",
+      "url": "/app/mike-woc",
       "allUsers": true
     }
   }

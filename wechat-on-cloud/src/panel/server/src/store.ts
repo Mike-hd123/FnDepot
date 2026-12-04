@@ -126,20 +126,13 @@ export function initStore() {
   for (const u of data.users) {
     if (!Array.isArray(u.allowedInstances)) u.allowedInstances = [];
   }
-  if (!data.users.some((u) => u.role === 'admin')) {
-    const username = process.env.PANEL_ADMIN_USER || 'admin';
-    const password = process.env.PANEL_ADMIN_PASSWORD || DEFAULT_ADMIN_PASSWORD;
-    const admin = makeUser(username, password, 'admin');
-    // 用默认密码初始化时标记，提醒尽快改密
-    if (password === DEFAULT_ADMIN_PASSWORD) admin.mustChangePassword = true;
-    data.users.push(admin);
-    console.log(`[store] 已初始化管理员账号 '${username}'`);
-  } else {
-    // 兼容旧账号文件：管理员若仍能用默认密码登录，补打"需改密"标记
-    for (const u of data.users) {
-      if (u.role === 'admin' && u.mustChangePassword === undefined) {
-        u.mustChangePassword = bcrypt.compareSync(DEFAULT_ADMIN_PASSWORD, u.passwordHash);
-      }
+  // 方案 A 网关单入口：不再自动建默认 admin/wechat 后门。账号唯一来源 = 经网关的 NAS 身份
+  // （见 ensureGatewayUser）。全新安装 accounts.json 为空，首个经网关进来的 NAS 用户自动建号，
+  // 角色继承 NAS。默认密码 'wechat' 后门彻底移除。
+  // 兼容旧账号文件：管理员若仍能用默认密码登录，补打"需改密"标记。
+  for (const u of data.users) {
+    if (u.role === 'admin' && u.mustChangePassword === undefined) {
+      u.mustChangePassword = bcrypt.compareSync(DEFAULT_ADMIN_PASSWORD, u.passwordHash);
     }
   }
   // 离线密码找回：忘记超管密码时，停掉面板 → 在 accounts.json 给该用户加 "resetPassword": true
@@ -222,6 +215,26 @@ export function createSub(username: string, password: string, allowedInstances: 
   data.users.push(u);
   persist();
   return publicUser(u);
+}
+
+// 方案 A 网关单入口：经飞牛统一网关访问时按 NAS 身份自动建号 / 同步角色。
+// 角色严格继承 NAS（Isadmin→admin，否则 sub），每次经网关请求都对齐——NAS 侧升降权即时生效。
+// 密码随机不可猜：用户靠 NAS 身份经网关登录，不需要知道 WOC 侧密码（也无从泄露）。
+// 网关单入口前提：已移除 8080 直连，唯一访问路径是网关，故此处身份可信。
+export function ensureGatewayUser(username: string, isAdmin: boolean): User {
+  const role: Role = isAdmin ? 'admin' : 'sub';
+  const existing = findByUsername(username);
+  if (existing) {
+    let changed = false;
+    if (existing.role !== role) { existing.role = role; changed = true; }
+    if (existing.disabled) { existing.disabled = false; changed = true; } // NAS 还在用即视为启用
+    if (changed) persist();
+    return existing;
+  }
+  const u = makeUser(username, randomBytes(24).toString('base64url'), role);
+  data.users.push(u);
+  persist();
+  return u;
 }
 
 export function setDisabled(id: string, disabled: boolean) {

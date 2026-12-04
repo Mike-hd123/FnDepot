@@ -1,20 +1,19 @@
-appname                    = wechat-on-cloud
-version                    = 1.7.1-4
+appname                    = mike-woc
+version                    = 1.7.1-2
 display_name               = 云微
-desc                       = WeChatOnCloud 官方 Linux 微信面板（原生部署）
-platform                   = all
+desc                       = 云微本地适配版：微信 Web 控制面板直接跑在 NAS 上（非 Docker 版），实例容器经 ipvlan 直连局域网。上游项目 Gloridust/WechatOnCloud。
+platform                   = x86
 source                     = thirdparty
 maintainer                 = Gloridust
-maintainer_url             = https://github.com/Gloridust/WechatOnCloud
+maintainer_url             = https://github.com/Mike-hd123/FnDepot
 distributor                = Mike
 distributor_url            = https://github.com/Mike-hd123
 os_min_version             = 0.9.27
 micro_app                  = true
 ctl_stop                   = true
 checkport                  = false
-service_port               = 8080
 desktop_uidir              = ui
-desktop_applaunchname      = wechat-on-cloud.panel
+desktop_applaunchname      = mike-woc.panel
 disable_authorization_path = false
 ; 1.6.0-2 合并上游 v1.6.0（14 commits / 17 files：KasmVNC 换官方 1.5.2 发布包、>1MB 大图粘贴卡死 #165/#159、同实例单处独占、创建实例失败可视化 + 后台创建 #129、无感输入提速 #155、crash-diag 内置浏览器崩溃诊断 #166、store 增 createError 三字段）；随上游删除 docker/woc-ime.pl（1.6.0 的 KasmVNC web 客户端从 webpack dist/*.bundle.js 换成 Vite assets/ui-*.js，旧补丁特征串不存在了；同等且更全的补丁内联进新 docker/woc-www-patch.sh：enable_ime 默认开 + _handleCompositionUpdate/_handleInput 合成守卫 + KasmVNC#373 剪贴板 getType() 兜错，四处命中数==1 否则构建失败；成品中文仍由面板 installSeamlessIme 走 xclip/xdotool 送进容器 → 中文输入不退化）；Dockerfile/woc-www-patch.sh/AppShell.tsx 本地零定制故取上游原文；3-way 冲突 7 处全部「上游接入 + 定制保留」：docker.ts imports 并行、index.ts 删实例时 viewer 清理与孤儿 bind 重扫并存、api.ts createInstance 同时保留 dataDir 入参与 started 返回、Admin.tsx imports 合并 provisionProgressText 且不重复声明 useUI、Admin.tsx 提交保留手选目录校验并接上游后台创建 toast、Desktop.tsx 切实例重置并存 setMoreOpen+setSuperseded；本地 7 项定制逐项 grep 核对存活；面板 WOC_VERSION 强制跟 fnOS 包版本（TRIM_APPVER 去 -N → 1.6.0，cmd/main，修升级残留旧 env 卡镜像 tag），fnOS 包版本 1.6.0-2 的 -2 不进代码
 ; 1.5.2-2 share 合规修复：config/resource 补 data-share 声明（保留 api-scope 不动）→ 面板数据由 fnOS 官方共享目录接管（自动建目录 + 自动授 Windows ACL），不再脚本 mkdir+chmod 777 硬建；四个生命周期脚本各内联 resolve_share_root 两跳解析（/var/apps/<app>/shares/<name> → TRIM_DATA_SHARE_PATHS 首段）；老路径数据幂等迁移（目标为空才 cp -a，源不删，写 migrate.log）；新增 wizard/uninstall 卸载保留/清除双选；清除分支只清 share 内容+@appdata，微信实例数据目录（用户自选）不在清理范围
@@ -22,8 +21,8 @@ disable_authorization_path = false
 ; 1.5.1 上游实例网络隔离（本包仍走 ipvlan 显式网络，不受影响）
 ; 1.5.0 纯 ipvlan 单网卡 + 数据卷 bind 主机目录
 ; 1.4.9 跟随上游版本号；本地改动含创建实例可选数据目录 + 多实例IP自增
-changelog                  = 1.7.1-4（2026-11-30）：真双网——实例容器同时挂 woc-lan(ipvlan 192.168.5.x 业务网，微信备份同广播域，默认路由走它出网) + woc-mgmt(独立 bridge 172.30.0.0/24 管理网，仅 VNC/3000 反代用)。面板 VNC 反代改为优先取容器 woc-mgmt IP(172.30.x)，宿主走 docker 桥可达，彻底摆脱 ipvlan/arp-fix 钉子；主网卡仍是 woc-lan、默认路由不变，微信出网不受影响，不挂默认 bridge(172.17.x)。ensureMgmtNet 幂等附加网卡(store.mgmtIP 持久化重建沿用)、cmd/main do_start 幂等建桥(与宿主 woc-mgmt.service 双保险)。上游稳定性修复与本地 7 项定制全保留。
+changelog                  = 1.7.1-1（2026-12-03）：mike-woc 重命名后首版 + NAS 账号打通。①启用开发者签名打包（fnpack cert import 后 build 自动生成 META-INF signature.json/checksums.json/developer.crt 三件套，可开发者中心验签分发）。②包名统一为 mike-woc（入口 ID 遵 fnpack 32 字符上限取此缩写），run-as 由 root 改为 package（最小权限）。③NAS 账号打通（方案 A 网关单入口）：移除 8080 直连面，面板仅经飞牛统一网关访问；后端读网关注入的 X-Trim-Username/Isadmin，按 NAS 身份自动建同名账号、角色严格继承 NAS（NAS 管理员→WOC 管理员，非→sub），首次经网关进来即免登；移除默认 admin/wechat 后门，账号唯一来源=NAS 身份。④docker 组自动加入：run-as=package 非 root 下 install/upgrade_callback 补幂等 usermod -aG docker，保证面板 dockerode 连 /var/run/docker.sock 管理实例容器（否则实例管理全废）。⚠️行为变化：①包名变更=新应用标识，旧 wechat-on-cloud 安装需卸载重装（微信实例数据在宿主 /vol2/1000/weixin/woc-data-*，卸载不动、重装复用）。②移除 8080 直连，面板只能经飞牛桌面/客户端经网关访问，直连 IP:8080 与手机反代老入口失效。③面板默认无账号，靠 NAS 登录建号。上游 v1.7.1 基础 + 本地 7 项定制（ipvlan woc-lan 单网卡、WOC_DATA_DIR 主机 bind、真双网 woc-lan+woc-mgmt、移动端不抢焦点、电源下拉、host-guard、data-share 合规）全保留。
 ; 1.7.1-2: 修打包层 WOC_DOCKER_NETWORK 写死 woc-lan 导致 v1.7.1 双网隔离失效（EXPLICIT_NETWORK 非空 → woc-instances 永不建立 → 实例退回 ipvlan 单网、宿主→容器 No route to host → VNC 502；重建实例也无效因面板 env 仍带该值）。改为留空走上游自动建网；woc-lan 业务网卡仍由 ensureWocLan 无条件挂载（微信备份同广播域），双网并存。版本号 1.7.1-1→1.7.1-2，其余 7 项定制不动。
 ; 1.7.1-1: 合上游 v1.7.1（34 commits：停止实例先正常退出防 Chromium/微信崩溃、重启升级前正常停容器、断电清残留 X 锁、桌面卡死识别、转发去 Cookie、小程序窗口不强制最大化、应用内复制图片取回本机、面板 UI 改版稿纸风等），本地 7 项定制全保留；面板自报 1.7.1（TRIM_APPVER 去 -N），fnOS 包版本 1.7.1-1。
 ; 1.6.0-2: 合并上游 v1.6.0（14 commits / 17 files），本地 7 项定制全保留（ipvlan woc-lan 单网卡 / WOC_DATA_DIR 主机 bind / 移动端不自动抢焦点 / 电源下拉重启+关机 / PANEL_ALLOWED_HOSTS host-guard+图标+wizard / WOC_VERSION 强制跟 fnOS 包版本（TRIM_APPVER 去 -N） / data-share 合规）。① 实例镜像 KasmVNC 换官方 1.5.2 发布包（base 镜像里的自编译版停在 2024-12）：断线后 lastActiveAt 报错只能整页刷新已修、网络抖动自动重连、编码更省 CPU；面板侧同步修幽灵会话（浏览器断开后两段连接一起断）。② >1MB 大图粘贴卡死根治（#165、#159）：KasmVNC 读超大 PNG 剪贴板走不完 INCR 导致剪贴板永久卡住、QQ Ctrl+V 黑屏，升级实例镜像后从根上不再卡；另修「按住粘贴键稍久粘出两三张图」；代价是应用内复制的图片不再自动同步到本机剪贴板。③ 创建实例改后台进行 + 失败可视化（#129）：卡片显示「创建中」并带镜像拉取进度，失败写明哪一步/为什么/怎么办并可一键重试，拉取停滞 2 分钟判失败，面板启动不再被拉镜像拖住。④ 无感输入提速（#155）：松开修饰键不再逐个白等 12ms，回到 1.5.0 手感。⑤ 新增诊断包能力（#166）：内置浏览器 SIGILL 崩溃可定位（宿主 CPU 指令集、实际运行参数、crashpad 转储摘要），本版只诊断未修根因。⑥ 行为变化：同一实例同一时间只在一处显示，换设备/标签页打开即接管，原页面提示后点「在这里继续使用」才接回、不自动抢（KasmVNC 多连接泄漏内存 kasmtech/KasmVNC#371）。⑦ docker/woc-ime.pl 随上游删除，中文输入补丁改由上游新 woc-www-patch.sh 内联完成并按 Vite 产物重写，中文输入不退化。⑧ 回滚：把面板运行环境里的 WOC_VERSION 设回 1.5.2（原生部署改 cmd/main 默认值或应用 env），重启应用后在面板「一键升级全部实例」；回滚前先删「创建失败」的实例卡片（1.5.2 面板不认该标记会反复拉镜像）。⑨ 修安装向导里 WOC_VERSION 的默认值（1.5.1 → 1.6.0）：该默认值此前落后两个版本没跟上，向导填的值会作为 env 覆盖 cmd/main 默认，导致新装/重装的面板自报版本和实例镜像 tag 都钉在旧版本（版本耦合失效）。升级后请在应用「设置/重装向导」确认这项为 1.6.0。⑩ 升级保留旧 env 卡 WOC_VERSION：fnOS 升级/重装会保留旧安装写入的 WOC_VERSION（如 1.5.2），cmd/main 原「未设置才默认」写法让旧值覆盖 → 面板自报版本与实例镜像 tag 错配（1.6.0 面板 + 1.5.2 镜像，实测踩中）；已改为强制从 TRIM_APPVER 派生（去 -N 本地后缀），面板与实例镜像 tag 始终跟包版本一致。应用体由 panel 源码全量重建（build-app.sh），manifest checksum=md5(app.tgz)
-checksum                    = c969b475ace32e1127ea5b0ab6200f92
+checksum                    = c9b0cf3350c8d5bf82baf9f1857fe99f
