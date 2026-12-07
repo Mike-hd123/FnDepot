@@ -201,16 +201,81 @@ else
   echo "WARN: models/ missing in APPDEST (B2 内置引擎将无法加载)" >> "$LOG"
 fi
 
-# 5) env 文件首建（v4.3.0 配置化）：从包内模板生成，已存在不动（升级保留用户配置）
+# 5) env 文件首建（v5.0.0-2 安装向导版）：从包内模板生成，再按安装向导的选择覆写。
+#    已存在不动（升级保留用户配置，与历史行为一致）。
+#    向导字段（fnOS 以环境变量同名注入本脚本）：
+#      HYATLAS_MODE        lite/pro/ultra（radio，必选，默认 ultra）
+#      HYATLAS_LLM_*       BASE/MODEL/KEY —— pro/ultra 必填；lite 留空（不调 LLM）
+#      HYATLAS_EMBED_*     BASE/MODEL/KEY —— 可选；留空 = 包内内置 bge-large-zh 本地向量
+#    语义：
+#      • lite        → MODE=lite，LLM 三项显式留空（BASE/MODEL/KEY 全空 = llm unconfigured，
+#                      记忆不出机器；同时不写 8081/flash 这类本机兜底默认，避免外机误配）。
+#      • pro/ultra   → MODE + LLM 三项按向导值写死；三项任一缺失不阻断安装（fnOS 向导
+#                      校验有限），启动后 status 报 llm=unconfigured，用户可改 env 补全。
+#      • EMBED_BASE 留空 → 不写 EMBED_* 行（让 cmd/main 与 Go 侧回退到内置 "bge"）；
+#                      填了 → 写死三项（BASE 必填，MODEL/KEY 可空，按用户输入）。
 ENV_F="${VAR_DIR}/env"
 TPL="${APP_DIR}/env.example"
+wiz_set_env() {
+  # wiz_set_env <KEY> <VALUE> <描述>：值非空才写入 env（sed 精确替换该键的首个赋值行）
+  local _k="$1" _v="$2" _d="$3"
+  [ -n "${_v}" ] || { echo "wizard: ${_k} 留空，跳过 (${_d})" >> "$LOG"; return 0; }
+  # 值里不该有换行；有 | 等字符时用备用分隔符，双保险替换
+  if grep -qE "^${_k}=" "$ENV_F"; then
+    sed -i "s|^${_k}=.*|${_k}=${_v}|" "$ENV_F" \
+      || echo "WARN: wizard 覆写 ${_k} 失败" >> "$LOG"
+    echo "wizard: ${_k}=${_v} (${_d})" >> "$LOG"
+  else
+    printf '%s=%s\n' "${_k}" "${_v}" >> "$ENV_F"
+    echo "wizard: ${_k} 追加=${_v} (${_d})" >> "$LOG"
+  fi
+}
+wiz_clear_env() {
+  # wiz_clear_env <KEY> <描述>：把该键的值清空（写成 KEY= 空值，行保留便于用户后补）
+  local _k="$1" _d="$2"
+  if grep -qE "^${_k}=" "$ENV_F"; then
+    sed -i "s|^${_k}=.*|${_k}=|" "$ENV_F"
+    echo "wizard: ${_k} 置空 (${_d})" >> "$LOG"
+  fi
+}
 if [ ! -f "$ENV_F" ] && [ -f "$TPL" ]; then
   cp "$TPL" "$ENV_F"
   chown "${RUN_USER}:${RUN_GRP}" "$ENV_F" 2>/dev/null || true
   chmod 600 "$ENV_F" 2>/dev/null || true
-  echo "env created from template: $ENV_F" >> "$LOG"
+  # ── 模式（radio 必选；兜底 ultra 与模板一致）──
+  WIZ_MODE="${HYATLAS_MODE:-ultra}"
+  case "${WIZ_MODE}" in
+    lite|pro|ultra) : ;;
+    *) WIZ_MODE="ultra"; echo "WARN: HYATLAS_MODE 向导值非法(${HYATLAS_MODE:-空})，回退 ultra" >> "$LOG" ;;
+  esac
+  wiz_set_env "HYATLAS_MODE" "${WIZ_MODE}" "抽取模式"
+  if [ "${WIZ_MODE}" = "lite" ]; then
+    # lite：LLM 三项显式清空——不调 LLM、不继承模板里 127.0.0.1:8081/flash 的本机兜底
+    wiz_clear_env "HYATLAS_LLM_BASE"  "lite 模式 LLM Base"
+    wiz_clear_env "HYATLAS_LLM_MODEL" "lite 模式 LLM Model"
+    wiz_clear_env "HYATLAS_LLM_KEY"   "lite 模式 LLM Key"
+    # lite 也不动 EMBED_*（模板默认 18080 对 lite 同样是外机雷区）：
+    # 清空 BASE/MODEL，让 cmd/main 与 Go 侧回退到包内内置 "bge"（本地 ONNX，不外发）。
+    wiz_clear_env "HYATLAS_EMBED_BASE"  "lite 模式 Embedding Base"
+    wiz_clear_env "HYATLAS_EMBED_MODEL" "lite 模式 Embedding Model"
+  else
+    # pro/ultra：LLM 三项按向导值写死（空值跳过；三项不齐由 status 报 unconfigured 提示补全）
+    wiz_set_env "HYATLAS_LLM_BASE"  "${HYATLAS_LLM_BASE:-}"  "LLM Base URL"
+    wiz_set_env "HYATLAS_LLM_MODEL" "${HYATLAS_LLM_MODEL:-}" "LLM Model"
+    wiz_set_env "HYATLAS_LLM_KEY"   "${HYATLAS_LLM_KEY:-}"   "LLM Key"
+    # Embedding：向导留空 = 内置本地向量（清空 BASE/MODEL 让其回退 "bge"）；填了 BASE 才写三项
+    if [ -n "${HYATLAS_EMBED_BASE:-}" ]; then
+      wiz_set_env "HYATLAS_EMBED_BASE"  "${HYATLAS_EMBED_BASE}"  "Embedding Base URL"
+      wiz_set_env "HYATLAS_EMBED_MODEL" "${HYATLAS_EMBED_MODEL:-}" "Embedding Model"
+      wiz_set_env "HYATLAS_EMBED_KEY"   "${HYATLAS_EMBED_KEY:-}"   "Embedding Key"
+    else
+      wiz_clear_env "HYATLAS_EMBED_BASE"  "Embedding 未填 → 内置本地向量"
+      wiz_clear_env "HYATLAS_EMBED_MODEL" "Embedding 未填 → 内置本地向量"
+    fi
+  fi
+  echo "env created from template + wizard: $ENV_F (mode=${WIZ_MODE})" >> "$LOG"
 else
-  [ -f "$ENV_F" ] && echo "env exists, untouched: $ENV_F" >> "$LOG"
+  [ -f "$ENV_F" ] && echo "env exists, untouched: $ENV_F (升级不覆盖)" >> "$LOG"
 fi
 
 echo "===== done (run-as ${RUN_USER}) =====" >> "$LOG"

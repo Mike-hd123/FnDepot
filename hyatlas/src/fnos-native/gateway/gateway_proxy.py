@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """HyAtlas v4 (Go) fnOS gateway sidecar — 剥前缀 HTTP 反代。
 
-手机端 /app/hyatlas 必须经 socket 型入口（trim_sac 只收录自注册 unix socket）。应用监听
+手机端 /app/mike-hyatlas 必须经 socket 型入口（trim_sac 只收录自注册 unix socket）。应用监听
 TCP 19528 (loopback)，本 sidecar 把 APPDEST/app.sock → 127.0.0.1:19528。
 
-v4 特有改写（照搬自 octopus v8 验证逻辑，参数化到 /app/hyatlas）:
-- 剥前缀: /app/hyatlas/<x> → /<x>; 无尾斜杠精确 /app/hyatlas → 301 带斜杠
+v4 特有改写（照搬自 octopus v8 验证逻辑，参数化到 /app/mike-hyatlas）:
+- 剥前缀: /app/mike-hyatlas/<x> → /<x>; 无尾斜杠精确 /app/mike-hyatlas → 301 带斜杠
 - Origin → http://127.0.0.1:19528 (模块脚本 crossorigin CORS 校验)
 - 转发请求剥 Accept-Encoding (强制后端返明文 + CL)
-- JS 响应体: `/api/ 绝对路径 → /app/hyatlas/api/ (fnOS 网关根会被 SPA fallback 吞)
+- JS 响应体: `/api/ 绝对路径 → /app/mike-hyatlas/api/ (fnOS 网关根会被 SPA fallback 吞)
 - dashboard 引用相对 assets(/dashboard/assets/...)，反代后无需改前缀；HTML/JS 一律 no-cache
 - SSE 流式: event-stream 走原始 socket 增量泵
 """
@@ -27,7 +27,7 @@ BACKEND_PORT = int(os.environ.get("GATEWAY_BACKEND_PORT", "19528"))
 BACKEND_HOST = os.environ.get("GATEWAY_BACKEND_HOST", "127.0.0.1")
 PID_FILE = os.environ.get("GATEWAY_PID_FILE", "")
 
-_PREFIX = os.environ.get("GATEWAY_PREFIX", "/app/hyatlas")
+_PREFIX = os.environ.get("GATEWAY_PREFIX", "/app/mike-hyatlas")
 IO_TIMEOUT = 600
 
 _JS_API_RE = re.compile(rb"['\"`](/api/[A-Za-z0-9_/?=&.:-]+)")
@@ -186,7 +186,7 @@ def handle(sock):
         fwd_path = _strip_prefix(path)
         # v4 Go 后端把 dashboard 挂在 /dashboard/，根路径 / 是 404 page not found，
         # 且 dashboard HTML 用相对引用 (app.js/js/l5.js) —— 必须让浏览器停在
-        # /app/hyatlas/dashboard/ 相对路径才解析正确（内部改写会把 app.js 打到根 404）。
+        # /app/mike-hyatlas/dashboard/ 相对路径才解析正确（内部改写会把 app.js 打到根 404）。
         # 走客户端 302：Location 交给下方 Location 回写逻辑补前缀。
         root_redirect = fwd_path == "/"
 
@@ -251,7 +251,7 @@ def handle(sock):
                 if backend_base in v:
                     v = v.replace(backend_base, _PREFIX)
                 # 后端绝对路径 Location（如 GET /dashboard 307 → Location: /dashboard/）：
-                # 不回写前缀时浏览器会跳到网关根，被 fnOS SPA 吞掉。统一收回 /app/hyatlas 内。
+                # 不回写前缀时浏览器会跳到网关根，被 fnOS SPA 吞掉。统一收回 /app/mike-hyatlas 内。
                 elif v.startswith("/"):
                     v = _PREFIX + v
             out.append("%s: %s" % (k0, v))
@@ -272,7 +272,7 @@ def handle(sock):
                 body_bytes = resp.read()
             modified = False
             if "javascript" in ctype:
-                # API 绝对路径 → /app/hyatlas 前缀（fnOS 网关根 SPA fallback 吞 /api/*）
+                # API 绝对路径 → /app/mike-hyatlas 前缀（fnOS 网关根 SPA fallback 吞 /api/*）
                 n = len(_JS_API_RE.findall(body_bytes))
                 if n:
                     body_bytes = _JS_API_RE.sub(_api_repl, body_bytes)

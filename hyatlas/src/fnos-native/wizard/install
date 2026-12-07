@@ -1,11 +1,90 @@
 [
   {
-    "stepTitle": "HyAtlas v4.7.3-2 安装说明",
+    "stepTitle": "选择抽取模式",
     "items": [
       {
         "type": "tips",
         "label": "",
-        "helpText": "HyAtlas v4.7.3-2 (Go)\nupstream: tuancookiez-hub/HyAtlas-Memory (Apache-2.0)\n\n• 服务以专用用户 hy-memory 运行；数据落在共享目录 hyatlas 里（文件管理器可见），升级/重装不丢。\n• share 路径用官方两跳写法解析（优先 fnOS 维护的 /var/apps/mike-hyatlas/shares 软链）；安装/升级会校验该软链，异常时留底修复。\n• v4 监听 127.0.0.1:19528，桌面图标经 fnOS 网关 /app/mike-hyatlas 打开面板。\n• 配置集中在 @appdata/mike-hyatlas/env（安装自动生成 600 权限，升级只补新键不覆盖你的修改）。\n• 抽取模式 HYATLAS_MODE（默认 ultra）：lite=完全不调 LLM 数据不出机器；pro=每轮抽取；ultra=另加定期慢路径整合（L5 知识/L6 schema/跨会话脉络）。\n• LLM 需 BASE/MODEL/KEY 三项齐全才启用（默认指向本机 Octopus 8081 + flash；key 自动从 v3 配置或 Octopus master_key 兜底）。留空则只存原始记忆+本地向量，状态报 unconfigured。\n• Embedding 默认本机 wrapper(18080, bge-large-zh 1024d)；可切 bge 走包内进程内 ORT int8。\n• 数据目录 <share>/hyatlas/go-data 独立持久；升级不清数据；L2 raw 默认永不删除。\n• 卸载时可选「保留数据」或「清除数据」，默认保留——这个库是本机长期记忆正源，清除不可恢复。"
+        "helpText": "HyAtlas 混元记忆 —— 安装前请选择抽取模式。\n\n模式决定什么内容会被送往 LLM 抽取成结构化记忆：\n• lite：完全不调 LLM，只存原始记忆 + 本地向量，记忆文本不出机器（零配置，隐私优先）。\n• pro：每次写入调用 LLM 抽取（产出事实/摘要/意图等 5 层记忆），需要配置 LLM。\n• ultra：pro 的全部能力 + 定期慢路径整合（L5 知识图谱 / L6 schema / 跨会话脉络，共 7 层），需要配置 LLM。"
+      },
+      {
+        "type": "radio",
+        "field": "HYATLAS_MODE",
+        "label": "抽取模式",
+        "initValue": "ultra",
+        "options": [
+          { "label": "lite — 本地模式：不调 LLM，记忆不出机器（零配置）", "value": "lite" },
+          { "label": "pro — 每次写入抽取（需配置 LLM）", "value": "pro" },
+          { "label": "ultra — 抽取 + 慢路径整合 L5/L6（需配置 LLM，推荐）", "value": "ultra" }
+        ]
+      },
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "选择 lite 请直接下一步（LLM 配置页可全部留空）；选择 pro / ultra 请在下一步填写 OpenAI 兼容的 LLM 端点与模型。"
+      }
+    ]
+  },
+  {
+    "stepTitle": "LLM 与向量模型配置",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "以下为 LLM 抽取端点（pro / ultra 必填三项：Base / Model / Key；lite 模式可全部留空）。\n端点需兼容 OpenAI Chat Completions API（如 OpenAI / DeepSeek / 硅基流动 / 本机网关）。\n\n向量模型（Embedding）默认使用包内内置的 bge-large-zh（本地推理，不外发、零配置）；如需改用外部 OpenAI 兼容 Embedding 服务，可修改下方 Embedding 三项。"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_LLM_BASE",
+        "label": "LLM Base URL（OpenAI 兼容，pro/ultra 必填）",
+        "options": [],
+        "helpText": "如 https://api.openai.com/v1 或 http://127.0.0.1:8081/v1",
+        "initValue": ""
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_LLM_MODEL",
+        "label": "LLM 模型名（pro/ultra 必填）",
+        "options": [],
+        "helpText": "如 gpt-4o-mini / deepseek-chat / glm-4-flash",
+        "initValue": ""
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_LLM_KEY",
+        "label": "LLM API Key（pro/ultra 必填）",
+        "options": [],
+        "helpText": "对应端点的 API Key；lite 模式留空即可",
+        "initValue": ""
+      },
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "以下为 Embedding 配置（可选）。留空 = 使用包内内置 bge-large-zh 本地向量（推荐，不外发）。"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_EMBED_BASE",
+        "label": "Embedding Base URL（可选，留空用内置本地向量）",
+        "options": [],
+        "helpText": "OpenAI 兼容 embeddings 端点；填 bge 强制走包内内置模型",
+        "initValue": ""
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_EMBED_MODEL",
+        "label": "Embedding 模型名（可选）",
+        "options": [],
+        "helpText": "如 BAAI/bge-m3；使用内置向量时留空",
+        "initValue": ""
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_EMBED_KEY",
+        "label": "Embedding API Key（可选）",
+        "options": [],
+        "helpText": "外部 Embedding 服务的 Key；内置向量留空",
+        "initValue": ""
       }
     ]
   }
