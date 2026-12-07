@@ -11,7 +11,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VERSION="${1:-2.8.0-1}"
-OUT="${2:-/vol2/1000/download/vikunja-${VERSION}-x86.fpk}"
+OUT="${2:-/vol2/1000/download/mike-vikunja-${VERSION}-x86.fpk}"
 ARCH="x86"
 UPSTREAM="v2.8.0"   # 上游 tag（与本地 VERSION 解耦，方便测试）
 
