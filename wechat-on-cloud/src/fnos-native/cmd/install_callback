@@ -37,10 +37,14 @@ if ! docker network inspect "$NET_NAME" >/dev/null 2>&1; then
     awk -v i="$IF" '$1==i && $2=="00000000"' /proc/net/route | grep -q . || continue
     IFACE="$IF"; break
   done
-  [ -z "$IFACE" ] && { echo "ERROR: 无可用物理网卡(UP+默认路由)，woc-lan 不创建，待下次安装/升级重试"; }
+  # woc-lan 建不起来不影响微信本体（实例落 woc-mgmt 管理网，桌面/VNC 照常），但
+  # 「微信备份到局域网共享目录」依赖 woc-lan 与 NAS 同广播域——建不起来时该功能不可用。
+  # 这里显式提示影响，别静默装成功让用户以为一切正常。
+  [ -z "$IFACE" ] && { echo "WARN: 无可用物理网卡(UP+默认路由)，woc-lan 未创建——微信可用，但备份到局域网共享可能不可用；待下次安装/升级重试"; }
   if [ -n "$IFACE" ]; then
     docker network create -d ipvlan --subnet="$SUBNET" --gateway="$GATEWAY" \
-      -o parent="$IFACE" -o ipvlan_mode=l2 "$NET_NAME" 2>/dev/null || echo "WARN: woc-lan 创建失败/已存在"
+      -o parent="$IFACE" -o ipvlan_mode=l2 "$NET_NAME" 2>/dev/null \
+      || echo "WARN: woc-lan 创建失败——微信可用，但备份到局域网共享可能不可用（依赖 woc-lan 与 NAS 同广播域）"
   fi
 fi
 

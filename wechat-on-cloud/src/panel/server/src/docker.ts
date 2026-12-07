@@ -392,10 +392,16 @@ export async function ensureWocLan(inst: Instance): Promise<void> {
     // 1.7.1-2 通用化：不再写死 192.168.5.0/24，谁装都对（容器网关=真实路由器，能出网+微信同广播域）
     const subnet = wocLanSubnet();
     const gateway = wocLanGateway(subnet);
-    const parent = defaultRouteIface() || 'eno1';
+    // parent 探测失败时的兜底网卡可配（WOC_IPVLAN_PARENT）。默认 eno1 只是历史兜底——
+    // 别人的 NAS 网卡名未必是 eno1（eth0/eno1/enp2s0/...），探测失败又没配这个 env 时
+    // 用错网卡名会导致 docker network create -o parent=<不存在的网卡> 失败 → woc-lan 建不起来 →
+    // 启动实例时报「实例要接入的 Docker 网络不存在」。探测到默认路由网卡时优先用它，谁装都对。
+    const fallbackParent = (process.env.WOC_IPVLAN_PARENT || '').trim() || 'eno1';
+    const parent = defaultRouteIface() || fallbackParent;
     appendPanelLog(
       'INFO',
-      `woc-lan 网络不存在，自动创建（ipvlan l2, parent=${parent}, subnet=${subnet}, gw=${gateway}）`,
+      `woc-lan 网络不存在，自动创建（ipvlan l2, parent=${parent}, subnet=${subnet}, gw=${gateway}` +
+        `${defaultRouteIface() ? '' : `，未探测到默认路由网卡，用了兜底 ${parent}${(process.env.WOC_IPVLAN_PARENT || '').trim() ? '（WOC_IPVLAN_PARENT）' : '（默认，可在 .env 设 WOC_IPVLAN_PARENT 改）'}`}）`,
     );
     try {
       await docker.createNetwork({
@@ -408,7 +414,15 @@ export async function ensureWocLan(inst: Instance): Promise<void> {
         },
       } as any);
     } catch (e: any) {
-      appendPanelLog('WARN', `woc-lan 创建失败：${e?.message || e}`);
+      // woc-lan 建不起来：实例仍会创建（落到 woc-mgmt 管理网），微信能跑、桌面能连，
+      // 但「微信备份到局域网共享目录」依赖 woc-lan 与 NAS 同广播域——建不起来时该功能不可用。
+      // 这里把影响说清楚，别让用户只看到一句干巴巴的创建失败。
+      appendPanelLog(
+        'WARN',
+        `woc-lan 创建失败：${e?.message || e}。微信仍可正常使用，但「备份到局域网共享」可能受影响` +
+          `（woc-lan 是与 NAS 同广播域的业务网卡，备份功能依赖它）。常见原因：parent 网卡名不对` +
+          `（可在 .env 设 WOC_IPVLAN_PARENT=<宿主默认路由网卡名> 后重建面板），或宿主不支持 ipvlan。`,
+      );
       return;
     }
   }
@@ -968,8 +982,15 @@ function provisionError(stage: ProvisionStage, e: any, image = WECHAT_IMAGE): Pr
     reason = '指定的设备在宿主上不存在';
     advice = `检查 .env 里的 WOC_VIDEO_DEVICES / WOC_DRI_DEVICES，改正或留空后 docker compose up -d 重建面板，${retry}。`;
   } else if (/network .*not found/.test(m)) {
-    reason = '实例要接入的 Docker 网络不存在';
-    advice = `检查 .env 里的 WOC_DOCKER_NETWORK（留空即由面板自动处理），docker compose up -d 重建面板后点「重试创建」。`;
+    // 业务网 woc-lan 没建成（不是 WOC_DOCKER_NETWORK 的事）。典型原因：
+    // ① 自动探测父网卡失败、又没配 WOC_IPVLAN_PARENT，兜底 eno1 在这台宿主上不存在；
+    // ② 宿主内核/模块不支持 ipvlan。这俩都会让 woc-lan 建不起来 → 建实例时 network not found。
+    reason = '实例要接入的业务网络 woc-lan 不存在';
+    advice =
+      `woc-lan 没建起来（微信可用，但备份到局域网共享会不可用）。看面板日志里 woc-lan 的创建记录：` +
+      `若提示「未探测到默认路由网卡」，在 .env 设 WOC_IPVLAN_PARENT=<宿主默认路由网卡名，如 eth0/eno1/enp2s0，` +
+      `NAS 界面「网络」里能查到> 后 docker compose up -d 重建面板，${retry}；` +
+      `若提示 ipvlan 不支持，需宿主内核加载 ipvlan 模块。`;
   }
   if (!advice) advice = '点卡片上的「重试创建」再试一次；仍然失败请在「管理 → 系统」导出诊断包，附在 issue 里反馈。';
   const summary = reason ? `${STAGE_LABEL[stage]}（${reason}）` : STAGE_LABEL[stage];
