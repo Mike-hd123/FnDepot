@@ -205,12 +205,21 @@ do_start() {
       echo "警告：当前用户无 docker 权限，实例管理（创建/启停/删除容器）不可用。请将 wechat-on-cloud 加入 docker 组：sudo usermod -aG docker wechat-on-cloud" >&2
     fi
   fi
+  # 运行配置（应用设置页 wizard/config → settings.conf 持久化 → 每次启动自读）。
+  # 用户可在应用中心「设置 → 运行配置」改镜像地址/代理网络，保存后经 config_callback 重启生效，
+  # 无需重打包。settings.conf 读取放最后（系统会重写该文件，仅在进程 env 未注入时补位）。
+  if [ -f "${TRIM_PKGETC}/settings.conf" ]; then
+    # shellcheck source=/dev/null
+    . "${TRIM_PKGETC}/settings.conf"
+  fi
+  # 自读后仍留 :- 兜底链：env(显式) > settings.conf > 默认。WOC_VERSION 例外——仍强制跟随包版本。
   export WOC_WECHAT_IMAGE="${WOC_WECHAT_IMAGE:-ghcr.nju.edu.cn/gloridust/wechat-on-cloud:latest}"
-  # 实例反代网络：留空 → 面板自动建 woc-instances 隔离网并把自己接入（v1.7.1 上游语义）。
-  # 注意：此前曾写死默认 woc-lan，导致 EXPLICIT_NETWORK 非空、woc-instances 永不建立，
-  # 实例退回 ipvlan 单网、宿主→容器 No route to host → VNC 502（1.7.1-2 修复）。
-  # woc-lan 业务网卡不受影响：docker.ts 的 ensureWocLan 无条件调用，照挂（微信备份同广播域）。
   export WOC_DOCKER_NETWORK="${WOC_DOCKER_NETWORK:-}"
+  # 实例网络模式（1.7.1-6）：bridge=单网卡（只挂 woc-mgmt，经宿主 NAT 出网，不挑网段，默认）；
+  # dual=双网卡（woc-mgmt + woc-lan ipvlan，保留微信备份同广播域）。
+  # 空值时由面板 netMode() 跟随应用配置判定（已存在 woc-lan 视为 dual，全新部署视为 bridge），
+  # 所以这里默认留空，交由面板探测，避免误把存量双网卡降级成单网卡。
+  export WOC_NET_MODE="${WOC_NET_MODE:-}"
   # 1.7.1-4 双网：幂等确保管理网桥 woc-mgmt（172.30.0.0/24）存在。
   # 独立隔离段，与 woc-lan(192.168.5.x)、默认 bridge(172.17.x) 均不重叠。
   # 宿主 systemd woc-mgmt.service 也会建，这里双保险（升级/重装/无 systemd 场景兜底）。

@@ -163,6 +163,11 @@ const EXPLICIT_NETWORK = (process.env.WOC_DOCKER_NETWORK || '').trim() || null;
 const INSTANCE_NETWORK = (process.env.WOC_INSTANCE_NETWORK || '').trim() || 'woc-instances';
 let networkName: string | null = null;
 
+// 实例网络模式（1.7.1-6 可配置）：'bridge' = 单网卡（容器只挂 woc-mgmt，经宿主 NAT 出网，不挑网段）；
+// 'dual' = 双网卡（woc-mgmt + woc-lan ipvlan，保留微信备份同广播域能力）。
+// 原始值可为空——空值时由 netMode() 动态判定（跟随应用配置：已存在 woc-lan 视为 dual，否则 bridge）。
+const NET_MODE_RAW = (process.env.WOC_NET_MODE || '').trim().toLowerCase();
+
 // ============ NAS 单网卡固化（2026-08-29, task t_5183cce1） ============
 // v1.5.0：删 woc-net bridge，容器只挂 woc-lan（ipvlan l2）单网卡。
 //   - 实例容器 IP = 192.168.5.50（WOC_LAN_IP env，默认 .50），微信备份同广播域。
@@ -679,6 +684,37 @@ export function watchInstanceNetwork(): void {
 // 新建/重建的实例接到哪个网络。优先实例专用网络；WOC_DOCKER_NETWORK 显式指定时用指定的；
 // 都不行时退回面板自身所在的网络。失败不致命：返回 null（实例落到 docker 默认 bridge，反代按名访问不到）。
 let ensuring: Promise<string | null> | null = null;
+
+// 解析实例网络模式：'bridge'（单网卡）/ 'dual'（双网卡）。
+// 优先级：WOC_NET_MODE 显式值（bridge/dual）> 跟随应用配置（探测 woc-lan 是否已存在）。
+//   - 显式 'bridge' → 单网卡；显式 'dual' → 双网卡。
+//   - 空值/其它 → 存量友好：宿主上已存在 woc-lan（老版本装好、在跑双网卡的实例）视为 'dual'，
+//     全新部署（无 woc-lan）视为 'bridge'（默认单网卡，不挑网段）。这样存量实例将来「重建」也不会
+//     被悄悄降级成单网卡（容器跟随应用配置），而新机器默认走通用性最好的 bridge。
+let netModeCache: 'bridge' | 'dual' | null = null;
+async function netMode(): Promise<'bridge' | 'dual'> {
+  if (netModeCache) return netModeCache;
+  if (NET_MODE_RAW === 'bridge' || NET_MODE_RAW === 'dual') {
+    netModeCache = NET_MODE_RAW;
+    return netModeCache;
+  }
+  // 未显式配置 → 探测 woc-lan 是否已存在（只探测一次并缓存，避免每次建实例都打 docker）
+  let lanExists = false;
+  try {
+    await docker.getNetwork(WOC_LAN_NET).inspect();
+    lanExists = true;
+  } catch {
+    lanExists = false;
+  }
+  netModeCache = lanExists ? 'dual' : 'bridge';
+  appendPanelLog(
+    'INFO',
+    `实例网络模式：${netModeCache === 'dual' ? '双网卡（woc-mgmt + woc-lan ipvlan）' : '单网卡（woc-mgmt bridge）'}`
+      + `（WOC_NET_MODE 未显式设置，按${lanExists ? '已存在 woc-lan' : '全新部署'}自动判定）`,
+  );
+  return netModeCache;
+}
+
 export function ensureNetwork(): Promise<string | null> {
   if (networkName) return Promise.resolve(networkName);
   if (!ensuring) ensuring = resolveNetwork().finally(() => (ensuring = null));
@@ -1177,7 +1213,11 @@ export function runInstance(inst: Instance, opts?: { keepImage?: boolean }): Pro
   return withLifecycle(inst.id, () => runInstanceNow(inst, opts));
 }
 async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): Promise<void> {
-  const net = await ensureNetwork();
+  // 网络模式（1.7.1-6）：bridge=单网卡（主网 woc-mgmt，跳过 woc-lan）；dual=双网卡（woc-lan 主网 + woc-mgmt）。
+  // 见 netMode()：显式 WOC_NET_MODE 优先，空值时跟随应用配置（已存在 woc-lan → dual，否则 bridge）。
+  const mode = await netMode();
+  const dual = mode === 'dual';
+  const net = dual ? await ensureNetwork() : WOC_MGMT_NET;
   // WOC_DATA_DIR 模式下预建主机目录（mike uid=1000，与容器内 abc 兼容）。
   // 已存在则校验属主；目录权限由容器 /config chown 兜底。
   const dataDir = dataDirFor(inst);
@@ -1273,7 +1313,8 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
   if (net) {
     const ep: any = {} as any;
     if (net !== WOC_LAN_NET) ep.MacAddress = mac;
-    if (net === WOC_LAN_NET) ep.IPAMConfig = { IPv4Address: await instanceLanIP(inst) };
+    // 固定 lan IP 仅双网卡（woc-lan 主网）有意义；bridge 单网卡主网是 woc-mgmt，IP 由 ensureMgmtNet 分配。
+    if (dual && net === WOC_LAN_NET) ep.IPAMConfig = { IPv4Address: await instanceLanIP(inst) };
     createOpts.NetworkingConfig = { EndpointsConfig: { [net]: ep } };
   } else {
     (createOpts as any).MacAddress = mac;
@@ -1286,11 +1327,10 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
       throw provisionError('start', e);
     });
     appendInstanceLog(inst.id, '容器已启动');
-    // 主网 woc-lan（ipvlan，创建时 NetworkMode 指定，默认路由走它，微信出网正常）。
-    // v1.5.0 起实例只挂此网（woc-net bridge 已删）。网络不存在则自动创建。
-    await ensureWocLan(inst);
-    // 1.7.1-4 双网：附加管理网 woc-mgmt（172.30.x，仅 VNC 反代用，不改 NetworkMode/默认路由）。
-    // 容器主网卡仍是 woc-lan（默认路由 192.168.5.1 不变），woc-mgmt 为第二张网卡。
+    // 双网卡模式：主网 woc-lan（ipvlan，创建时 NetworkMode 指定，默认路由走它，微信出网正常），
+    // 再附加管理网 woc-mgmt。bridge 单网卡模式跳过 woc-lan（容器只挂 woc-mgmt，经宿主 NAT 出网）。
+    if (dual) await ensureWocLan(inst);
+    // 管理网 woc-mgmt（172.30.x，VNC 反代用）：双模式都挂（bridge 模式它就是唯一/主网）。
     await ensureMgmtNet(inst);
     // 容器重建后恢复持久化的字体配置 / xsettingsd
     restoreFontFromVolume(inst).catch(() => {});

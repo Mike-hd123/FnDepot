@@ -15,5 +15,30 @@
         "initValue": "ghcr.nju.edu.cn/gloridust/wechat-on-cloud:latest"
       }
     ]
+  },
+  {
+    "stepTitle": "网络模式",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "单网卡（推荐）：实例只挂管理网桥 woc-mgmt（172.30.x），经宿主 NAT 出网，不挑物理网段，换机即用。微信聊天/登录不受影响，但「微信备份到局域网共享」不可用。\n双网卡：额外再挂 woc-lan（ipvlan，与 NAS 同网段），保留微信备份到局域网的直连能力，但要求正确探测到物理网段（探测不到可在高级配置手动指定 WOC_IPVLAN_PARENT/WOC_IPVLAN_SUBNET）。\n已安装的旧实例不受影响：探测到已存在 woc-lan 时会自动沿用双网卡。"
+      },
+      {
+        "type": "radio",
+        "field": "WOC_NET_MODE",
+        "label": "实例网络模式",
+        "initValue": "bridge",
+        "options": [
+          {
+            "label": "单网卡 bridge（推荐）",
+            "value": "bridge"
+          },
+          {
+            "label": "双网卡 bridge + ipvlan",
+            "value": "dual"
+          }
+        ]
+      }
+    ]
   }
 ]

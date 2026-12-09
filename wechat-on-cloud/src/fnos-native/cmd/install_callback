@@ -9,6 +9,10 @@
 #    这里幂等清理老版本残留（systemd 单元 / woc-ensure-ipvl0.sh / ipvl0 接口）。
 
 NET_NAME=woc-lan
+# 实例网络模式（1.7.1-6 可配置）：bridge=单网卡（只挂 woc-mgmt，默认）；dual=双网卡（woc-mgmt + woc-lan）。
+# 安装向导 wizard_WOC_NET_MODE 注入（radio，默认 bridge）；已装环境升级时 env/settings 未设则视为 bridge，
+# 但面板 netMode() 会跟随已存在的 woc-lan 自动沿用 dual，故这里 bridge 模式只是「不主动新建 woc-lan」，不删已有。
+NET_MODE="${wizard_WOC_NET_MODE:-${WOC_NET_MODE:-bridge}}"
 # 共享库与 cmd/main 同目录（fnpack 会把 cmd/ 整个带上）；找不到退回老默认段
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 if [ -f "${LIB_DIR}/woc-net-lib.sh" ]; then
@@ -30,22 +34,29 @@ MIGRATE_LOG="${PKGVAR}/migrate.log"
 # --- woc-lan ipvlan 网络 ---
 # IFACE 选取：只挑真正可用的网卡——UP 状态 + 有默认路由。
 # 坑：曾抓到 DOWN 的 enp4s0(NO-CARRIER) 当 parent，ipvlan 挂死网卡上容器失联。
-if ! docker network inspect "$NET_NAME" >/dev/null 2>&1; then
-  IFACE=""
-  for IF in $(ls /sys/class/net | grep -vE '^(lo|docker0|br-|veth|ipvl|tun|wg)'); do
-    ip link show "$IF" 2>/dev/null | grep -q 'state UP' || continue
-    awk -v i="$IF" '$1==i && $2=="00000000"' /proc/net/route | grep -q . || continue
-    IFACE="$IF"; break
-  done
-  # woc-lan 建不起来不影响微信本体（实例落 woc-mgmt 管理网，桌面/VNC 照常），但
-  # 「微信备份到局域网共享目录」依赖 woc-lan 与 NAS 同广播域——建不起来时该功能不可用。
-  # 这里显式提示影响，别静默装成功让用户以为一切正常。
-  [ -z "$IFACE" ] && { echo "WARN: 无可用物理网卡(UP+默认路由)，woc-lan 未创建——微信可用，但备份到局域网共享可能不可用；待下次安装/升级重试"; }
-  if [ -n "$IFACE" ]; then
-    docker network create -d ipvlan --subnet="$SUBNET" --gateway="$GATEWAY" \
-      -o parent="$IFACE" -o ipvlan_mode=l2 "$NET_NAME" 2>/dev/null \
-      || echo "WARN: woc-lan 创建失败——微信可用，但备份到局域网共享可能不可用（依赖 woc-lan 与 NAS 同广播域）"
+# 1.7.1-6 网络模式门控：仅 dual（双网卡）才建 woc-lan；bridge（单网卡，默认）跳过——
+# 容器只挂 woc-mgmt(bridge)，经宿主 NAT 出网，不挑网段。仍执行上面 woc_net_persist 写
+# /etc/woc/ipvlan.env，用户日后在设置页切 dual 时面板能直接读到网段，免重装。
+if [ "$NET_MODE" = "dual" ]; then
+  if ! docker network inspect "$NET_NAME" >/dev/null 2>&1; then
+    IFACE=""
+    for IF in $(ls /sys/class/net | grep -vE '^(lo|docker0|br-|veth|ipvl|tun|wg)'); do
+      ip link show "$IF" 2>/dev/null | grep -q 'state UP' || continue
+      awk -v i="$IF" '$1==i && $2=="00000000"' /proc/net/route | grep -q . || continue
+      IFACE="$IF"; break
+    done
+    # woc-lan 建不起来不影响微信本体（实例落 woc-mgmt 管理网，桌面/VNC 照常），但
+    # 「微信备份到局域网共享目录」依赖 woc-lan 与 NAS 同广播域——建不起来时该功能不可用。
+    # 这里显式提示影响，别静默装成功让用户以为一切正常。
+    [ -z "$IFACE" ] && { echo "WARN: 无可用物理网卡(UP+默认路由)，woc-lan 未创建——微信可用，但备份到局域网共享可能不可用；待下次安装/升级重试"; }
+    if [ -n "$IFACE" ]; then
+      docker network create -d ipvlan --subnet="$SUBNET" --gateway="$GATEWAY" \
+        -o parent="$IFACE" -o ipvlan_mode=l2 "$NET_NAME" 2>/dev/null \
+        || echo "WARN: woc-lan 创建失败——微信可用，但备份到局域网共享可能不可用（依赖 woc-lan 与 NAS 同广播域）"
+    fi
   fi
+else
+  echo "网络模式=$NET_MODE（单网卡）：跳过 woc-lan 创建（实例只挂 woc-mgmt 管理网）"
 fi
 
 # --- ipvl0 已废弃（1.7.1-2）---
@@ -110,6 +121,19 @@ mkdir -p "${DATA_DIR}" 2>/dev/null || die "无法创建数据目录 ${DATA_DIR}�
 chown -R wechat-on-cloud:wechat-on-cloud "${SHARE_ROOT}" 2>/dev/null \
   || chmod -R a+rX "${SHARE_ROOT}" 2>/dev/null || true
 chmod -R a+rX "${SHARE_ROOT}" 2>/dev/null || true
+
+# --- 把网络模式落 settings.conf，供 cmd/main 每次启动自读（与 config_callback 同口径）---
+# 幂等 upsert：已存在该 KEY 就更新，否则追加。仅管理 WOC_NET_MODE，不动其它字段。
+PKGETC="${TRIM_PKGETC:-/vol1/@appconf/mike-woc}"
+SETTINGS="${PKGETC}/settings.conf"
+if [ -n "${PKGETC}" ] && mkdir -p "${PKGETC}" 2>/dev/null; then
+  if [ -f "${SETTINGS}" ] && grep -qE "^WOC_NET_MODE=" "${SETTINGS}"; then
+    sed -i "s|^WOC_NET_MODE=.*$|WOC_NET_MODE=${NET_MODE}|" "${SETTINGS}"
+  else
+    echo "WOC_NET_MODE=${NET_MODE}" >> "${SETTINGS}"
+  fi
+  echo "网络模式已落 settings.conf: WOC_NET_MODE=${NET_MODE}"
+fi
 
 # 幂等迁移（配方 C）：老布局面板数据在 @appshare/wechat-on-cloud；只在老位置有数据且
 # 新位置为空时 cp -a，源保留不删。失败只记日志不阻断安装。

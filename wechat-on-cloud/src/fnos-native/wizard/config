@@ -1,0 +1,42 @@
+[
+  {
+    "stepTitle": "运行配置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "修改后保存会自动重启应用生效。微信实例镜像地址支持任意 Registry（如 ghcr.io、ghcr.nju.edu.cn 镜像源、docker.io、自建 Harbor）；tag 留 latest 则跟随面板版本自动锁版，显式写了其他 tag 则完全尊重。"
+      },
+      {
+        "type": "text",
+        "field": "WOC_WECHAT_IMAGE",
+        "label": "微信实例镜像地址",
+        "initValue": "ghcr.nju.edu.cn/gloridust/wechat-on-cloud:latest",
+        "rules": [
+          { "required": true, "message": "镜像地址不能为空" }
+        ]
+      },
+      {
+        "type": "radio",
+        "field": "WOC_NET_MODE",
+        "label": "实例网络模式",
+        "initValue": "bridge",
+        "options": [
+          {
+            "label": "单网卡 bridge（推荐）",
+            "value": "bridge"
+          },
+          {
+            "label": "双网卡 bridge + ipvlan",
+            "value": "dual"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "WOC_DOCKER_NETWORK",
+        "label": "高级：强制主网名（留空=按网络模式自动，勿动）",
+        "initValue": ""
+      }
+    ]
+  }
+]

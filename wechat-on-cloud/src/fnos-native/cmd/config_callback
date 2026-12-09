@@ -1,2 +1,54 @@
 #!/bin/bash
+# 运行配置变更回调：把 wizard/config 收集的运行参数持久化到 settings.conf，
+# 供 cmd/main 每次启动自读（应用设置页改镜像地址 → 重启生效，无需重打包）。
+# 注意：系统会把 wizard_ 前缀变量注入本脚本；settings.conf 后续会被系统重写覆盖
+# 系统级字段（授权目录等），我们只追加/更新自己的 KEY，不动系统字段。
+
+set -u
+
+PKGETC="${TRIM_PKGETC:-/vol1/@appconf/mike-woc}"
+CONF="${PKGETC}/settings.conf"
+mkdir -p "$PKGETC" 2>/dev/null || CONF=/tmp/woc-settings.conf
+
+# 要持久化的运行配置 KEY（来自 wizard/config 的 field）
+WOC_IMAGE_VAL="${wizard_WOC_WECHAT_IMAGE:-${WOC_WECHAT_IMAGE:-}}"
+WOC_NET_VAL="${wizard_WOC_DOCKER_NETWORK:-${WOC_DOCKER_NETWORK:-}}"
+WOC_NETMODE_VAL="${wizard_WOC_NET_MODE:-${WOC_NET_MODE:-}}"
+
+upsert_key() {
+  local key="$1" val="$2" file="$3"
+  [ -z "$key" ] && return 0
+  if [ -f "$file" ] && grep -qE "^${key}=" "$file"; then
+    sed -i "s|^${key}=.*$|${key}=${val}|" "$file"
+  else
+    echo "${key}=${val}" >> "$file"
+  fi
+}
+
+# 首次：把 install 向导已存的 WOC_WECHAT_IMAGE 带过来作基线（避免运行配置页显示空）
+if [ ! -f "$CONF" ]; then
+  : > "$CONF"
+fi
+
+if [ -n "$WOC_IMAGE_VAL" ]; then
+  upsert_key "WOC_WECHAT_IMAGE" "$WOC_IMAGE_VAL" "$CONF"
+fi
+if [ -n "${wizard_WOC_DOCKER_NETWORK+x}" ] || [ -n "$WOC_NET_VAL" ]; then
+  upsert_key "WOC_DOCKER_NETWORK" "$WOC_NET_VAL" "$CONF"
+fi
+# 网络模式（bridge/dual）：仅当向导显式提交（含 radio 返回的空值场景）才写，避免覆盖用户既有选择。
+if [ -n "${wizard_WOC_NET_MODE+x}" ]; then
+  upsert_key "WOC_NET_MODE" "${WOC_NETMODE_VAL:-bridge}" "$CONF"
+elif [ -n "$WOC_NETMODE_VAL" ]; then
+  upsert_key "WOC_NET_MODE" "$WOC_NETMODE_VAL" "$CONF"
+fi
+
+# 落盘后重启应用使新配置生效（fnOS 配置保存流程本身也会重启，这里幂等兜底）
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+if [ -x "${SCRIPT_DIR}/main" ]; then
+  bash "${SCRIPT_DIR}/main" stop >/dev/null 2>&1
+  sleep 1
+  bash "${SCRIPT_DIR}/main" start >/dev/null 2>&1
+fi
+
 exit 0
