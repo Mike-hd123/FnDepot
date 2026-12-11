@@ -103,6 +103,22 @@ case "$DATA" in
         echo "保留数据文件（share 数据、@appdata 日志、实例数据目录均不动，可随时重装恢复）"
         ;;
 esac
+# --- 清理 docker 网络（woc-lan / woc-mgmt）---
+# 卸载时一并删掉本应用创建的 docker 网络，避免残留（重装会重建，无影响）。
+# 删网络前必须先强删挂在网上的实例容器（woc-wx-*），否则 network rm 报「网络正在使用」失败。
+if command -v docker >/dev/null 2>&1; then
+  for cid in $(docker ps -aq --filter "name=woc-wx-" 2>/dev/null); do
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+  done
+  for net in woc-lan woc-mgmt; do
+    if docker network inspect "$net" >/dev/null 2>&1; then
+      docker network rm "$net" >/dev/null 2>&1 \
+        && echo "已删除 docker 网络：$net" \
+        || echo "删除 docker 网络 $net 失败（可能有容器仍挂着）" >&2
+    fi
+  done
+fi
+
 # --- ipvl0 残留清理（1.7.1-2 起废弃 ipvl0；老版本可能装过，卸载时一并清）---
 systemctl stop woc-ipvl0.service 2>/dev/null || true
 systemctl disable woc-ipvl0.service 2>/dev/null || true

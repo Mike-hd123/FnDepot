@@ -11,9 +11,24 @@ CONF="${PKGETC}/settings.conf"
 mkdir -p "$PKGETC" 2>/dev/null || CONF=/tmp/woc-settings.conf
 
 # 要持久化的运行配置 KEY（来自 wizard/config 的 field）
+# 镜像拆成「加速地址」+「镜像名」两栏，拼接回 WOC_WECHAT_IMAGE（兼容旧的单字段 WOC_WECHAT_IMAGE）
+WOC_IMAGE_REGISTRY_VAL="${wizard_WOC_IMAGE_REGISTRY:-${WOC_IMAGE_REGISTRY:-}}"
+WOC_IMAGE_NAME_VAL="${wizard_WOC_IMAGE_NAME:-${WOC_IMAGE_NAME:-}}"
 WOC_IMAGE_VAL="${wizard_WOC_WECHAT_IMAGE:-${WOC_WECHAT_IMAGE:-}}"
 WOC_NET_VAL="${wizard_WOC_DOCKER_NETWORK:-${WOC_DOCKER_NETWORK:-}}"
 WOC_NETMODE_VAL="${wizard_WOC_NET_MODE:-${WOC_NET_MODE:-}}"
+
+# 拼接镜像：registry 留空时默认走南大镜像源（国内服务器多连不上 docker.io，留空走官方源会拉不到）
+# 仅当向导提交了任一新字段才拼接，避免覆盖既有 WOC_WECHAT_IMAGE
+WOC_IMAGE_REGISTRY_DEFAULT="ghcr.nju.edu.cn"
+if [ -n "${wizard_WOC_IMAGE_REGISTRY+x}" ] || [ -n "${wizard_WOC_IMAGE_NAME+x}" ]; then
+  if [ -n "$WOC_IMAGE_NAME_VAL" ]; then
+    # registry 留空 → 用默认南大源；非空用用户值；再去掉尾部斜杠(防 ghcr.nju.edu.cn//name 双斜杠)
+    local_reg="${WOC_IMAGE_REGISTRY_VAL:-$WOC_IMAGE_REGISTRY_DEFAULT}"
+    local_reg="${local_reg%/}"
+    WOC_IMAGE_VAL="${local_reg}/${WOC_IMAGE_NAME_VAL}"
+  fi
+fi
 
 upsert_key() {
   local key="$1" val="$2" file="$3"

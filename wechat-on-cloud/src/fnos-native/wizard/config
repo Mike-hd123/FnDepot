@@ -4,29 +4,39 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "修改后保存会自动重启应用生效。微信实例镜像地址支持任意 Registry（如 ghcr.io、ghcr.nju.edu.cn 镜像源、docker.io、自建 Harbor）；tag 留 latest 则跟随面板版本自动锁版，显式写了其他 tag 则完全尊重。"
+        "helpText": "镜像 = 加速地址 + 镜像名（加速地址留空默认走 ghcr.nju.edu.cn 南大镜像源）。保存后自动重启生效。\n网络模式：单网卡经宿主出网（推荐）；双网卡额外挂同网段网卡，保留微信备份到局域网共享。"
       },
       {
         "type": "text",
-        "field": "WOC_WECHAT_IMAGE",
-        "label": "微信实例镜像地址",
-        "initValue": "ghcr.nju.edu.cn/gloridust/wechat-on-cloud:latest",
+        "field": "WOC_IMAGE_REGISTRY",
+        "label": "镜像加速地址",
+        "initValue": "ghcr.nju.edu.cn",
+        "helpText": "Registry 前缀，如 ghcr.io、ghcr.nju.edu.cn（南大镜像源）、docker.io、自建 Harbor；留空默认走 ghcr.nju.edu.cn 南大镜像源（国内连 docker.io 多超时）。"
+      },
+      {
+        "type": "text",
+        "field": "WOC_IMAGE_NAME",
+        "label": "微信实例镜像名",
+        "initValue": "gloridust/wechat-on-cloud:latest",
         "rules": [
-          { "required": true, "message": "镜像地址不能为空" }
+          {
+            "required": true,
+            "message": "镜像名不能为空"
+          }
         ]
       },
       {
         "type": "radio",
         "field": "WOC_NET_MODE",
-        "label": "实例网络模式",
+        "label": "网络模式",
         "initValue": "bridge",
         "options": [
           {
-            "label": "单网卡 bridge（推荐）",
+            "label": "单网卡（推荐）",
             "value": "bridge"
           },
           {
-            "label": "双网卡 bridge + ipvlan",
+            "label": "双网卡",
             "value": "dual"
           }
         ]
