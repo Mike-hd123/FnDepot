@@ -1,5 +1,5 @@
 appname                    = mike-vikunja
-version                    = 2.8.0-1
+version                    = 2.8.0-2
 display_name               = 待办
 desc                       = 自托管待办管理面板（Vikunja v2.8.0）。Go 单二进制 + SQLite，原生宿主机运行；数据落共享目录（文件管理器可见，支持 Windows ACL 授权）；桌面/手机经飞牛网关统一访问。上游项目：go-vikunja/vikunja。
 platform                   = x86
