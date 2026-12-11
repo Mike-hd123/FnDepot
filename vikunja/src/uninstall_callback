@@ -43,11 +43,8 @@ resolve_share_root() {
 SHARE_ROOT="$(resolve_share_root mike-vikunja vikunja "${TRIM_DATA_SHARE_PATHS:-}")" || true
 SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-vikunja/shares/vikunja}"
 
-# 停 sidecar（v9 = systemd 单元；并兼容清理 v8 及更早 nohup 残留）
-systemctl disable "${SIDECAR}" 2>/dev/null || true
-systemctl stop "${SIDECAR}" 2>/dev/null || true
-rm -f "/etc/systemd/system/${SIDECAR}.service"
-for pf in "${APPDATA}/gateway.pid" "${APPDATA}/gateway_proxy.pid" /var/run/vikunja-gw.pid; do
+# 停 sidecar（nohup 直起；并兼容清理旧 systemd 时代残留）
+for pf in "${APPDATA}/gateway.pid" "${APPDATA}/gateway_proxy.pid" "${APPDATA}/sidecar.pid" /var/run/vikunja-gw.pid; do
     if [ -f "$pf" ]; then
         kill "$(cat "$pf" 2>/dev/null)" 2>/dev/null || true
         rm -f "$pf"
@@ -56,12 +53,15 @@ done
 pkill -f "mike-vikunja/gateway/gateway_proxy.py" 2>/dev/null || true
 rm -f "${APP_DIR}/app.sock" "${APP_DIR}/target/app.sock" "${APPDATA}/app.sock" 2>/dev/null || true
 
-# 清 systemd 单元（skill 坑 #3：必须清理，防重装后旧 unit 与新 app_id 冲突）
-# ⚠️ 本段必须保留：服务在此已停（上面 disable+stop），下面的数据清除才安全
+# 清理旧 systemd 单元（迁移期可能有 root 写的 unit 残留；run-as=package 下删不掉则
+# 静默跳过，由用户一次性 root 清理；全新安装无此问题）。所有 rm/systemctl 必须 || true，
+# 否则 set -e 下 vikunja 用户删不动 root 的 unit 文件会中断卸载。
 systemctl disable "${SERVICE}" 2>/dev/null || true
 systemctl stop "${SERVICE}" 2>/dev/null || true
-rm -f "/etc/systemd/system/${SERVICE}.service"
-systemctl daemon-reload
+rm -f "/etc/systemd/system/${SERVICE}.service" 2>/dev/null || true
+rm -f "/etc/systemd/system/${SIDECAR}.service" 2>/dev/null || true
+rm -rf "/etc/systemd/system/${SERVICE}.service.d" 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
 
 # 兜底：万一 systemd 停不掉，按进程名补刀（清数据前必须确认进程已死）
 pkill -f "${APP_DIR}/vikunja" 2>/dev/null || true

@@ -73,43 +73,12 @@ for b in "${APPDATA}"/vikunja.db.bak_* "${APPDATA}"/vikunja.db.backup*; do
     && echo "migrated: $b -> ${DATA_DIR}/" >> "${MIGLOG}" 2>/dev/null || true
 done
 
-# ── 保守：升级也重写 base unit（与 install_callback 同源）──
-# 即便升级前老 unit 里残留 User=hermes-studio（v2.7.0-1 及以前），这里用 RUN_USER 覆盖写一次，
-# 保证升级后 unit / chown / data-share permission 三者同源。本机现役 override.conf
-# （User=vikunja）是 drop-in，优先级高于 base unit，不会被这里覆盖影响（详见回报）。
+# ── run-as=package：不再重写 systemd unit（cmd/main nohup 直起，无 unit）──
+# 升级只做数据迁移 + config 复位 + UI 改写；进程由 cmd/main 拉起，无 systemd 依赖。
 RUN_USER="${TRIM_USERNAME:-vikunja}"
 RUN_GROUP="${TRIM_GROUPNAME:-vikunja}"
 PORT="${TRIM_SERVICE_PORT:-3456}"
 BIN="${APP_DIR}/vikunja"
-UNIT="/etc/systemd/system/vikunja.service"
-if [ -x "${BIN}" ]; then
-  cat > "${UNIT}" <<EOS
-[Unit]
-Description=Vikunja Todo (fnOS app)
-After=network.target
-
-[Service]
-Type=simple
-User=${RUN_USER}
-Group=${RUN_GROUP}
-WorkingDirectory=${SHARE_ROOT}
-Environment=VIKUNJA_SERVICE_INTERFACE=:${PORT}
-ExecStart=${BIN} --config ${CFG_FILE}
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOS
-  chmod 644 "${UNIT}"
-  # 数据目录属主随 unit 同源（升级路径也保 share/APPDATA 属主与运行用户一致）
-  chown -R ${RUN_USER}:${RUN_GROUP} "${SHARE_ROOT}" 2>/dev/null || true
-  chown -R ${RUN_USER}:${RUN_GROUP} "${APPDATA}" 2>/dev/null || true
-  systemctl daemon-reload 2>/dev/null || true
-fi
-# sidecar 单元无 User 行（root 跑），本轮不重写（详见回报）
-
-systemctl restart vikunja 2>/dev/null || true
 
 # ── v14：把已存在 config.yml 的 service.publicurl 复位为空 ──
 # 背景：v12/v13 时代的 install_callback 会生成 hardcode 内网 IP 的
@@ -188,34 +157,5 @@ JSONEOF
   chown root:root "${UI_CONFIG}" 2>/dev/null || true
 fi
 
-_update_entry_url() {
-  local port="$1"
-  sudo -u postgres psql -d trim_sac -v ON_ERROR_STOP=1 -Atc \
-    "UPDATE entry SET url='{\"port\":\"${port}\",\"path\":\"/\"}', gateway_socket='', gateway_prefix='' WHERE app_name='mike-vikunja' AND service_name='vikunja.panel';" \
-    >/dev/null 2>&1
-}
-
-if command -v psql >/dev/null 2>&1 && [ -S /var/run/postgresql/.s.PGSQL.5432 ]; then
-  if _update_entry_url "${PORT}"; then
-    echo "[v13][upgrade] entry.url switched to direct-port mode (port=${PORT})"
-  else
-    echo "[v13][upgrade][WARN] initial entry.url UPDATE failed"
-  fi
-  (
-    sleep 30
-    if command -v psql >/dev/null 2>&1 && [ -S /var/run/postgresql/.s.PGSQL.5432 ]; then
-      _update_entry_url "${PORT}" && echo "[v13][upgrade] delayed entry.url UPDATE ok" \
-        || echo "[v13][upgrade][WARN] delayed entry.url UPDATE failed"
-    fi
-  ) &
-  disown 2>/dev/null || true
-else
-  echo "[v13][upgrade][WARN] psql or postgresql socket missing — skipping"
-fi
-
-for svc in trim_http_cgi trim_open_gateway; do
-  systemctl restart "${svc}" >/dev/null 2>&1 && echo "[v13][upgrade] restarted ${svc}" \
-    || echo "[v13][upgrade][WARN] restart ${svc} failed"
-done
 
 echo "vikunja upgrade_callback done (APPDEST=${APP_DIR}, PORT=${PORT})"

@@ -1,8 +1,10 @@
 #!/bin/bash
-# cmd/main — Vikunja 进程管理（v9：sidecar 由 systemd 单元 vikunja-sidecar 托管）
-# 应用 = systemd 单元（原生二进制，User/Group 由 install_callback 依 config/privilege 的
-#       username/groupname（兜底 vikunja）写入 base unit，与 data-share permission 同源）
-# sidecar = vikunja-sidecar 单元（socket 自注册，root 跑 —— 需在 APPDEST 建 app.sock）
+# cmd/main — Vikunja 进程管理（v14：nohup 直起进程，run-as=package 兼容，不用 systemd）
+# 根因：飞牛商店不允许 root 应用上架，run-as=package 下 install_callback 以应用用户跑，
+#       写 /etc/systemd/system/ 报 Permission denied → 安装失败 10238。改用 nohup 直起 +
+#       脚本自管理生命周期（对齐 woc），彻底摆脱 systemd 依赖。
+# 应用 = nohup 直起原生二进制（vikunja --config config.yml），以 run-as 用户跑
+# sidecar = nohup 直起 gateway_proxy.py（socket 自注册，同 run-as 用户，需在 APPDEST 建 app.sock）
 set -u
 
 SERVICE="vikunja"
@@ -59,6 +61,9 @@ SHARE_ROOT="$(resolve_share_root mike-vikunja vikunja "${TRIM_DATA_SHARE_PATHS:-
 DATA_DIR="${SHARE_ROOT}/data"
 PORT="${TRIM_SERVICE_PORT:-3456}"
 BOOT_LOG="${VAR_DIR}/boot.log"
+CFG_FILE="${SHARE_ROOT}/config.yml"
+PID_FILE="${VAR_DIR}/vikunja.pid"
+SVC_LOG="${VAR_DIR}/service.log"
 
 mkdir -p "${VAR_DIR}" "${DATA_DIR}" 2>/dev/null || true
 # 老数据（@appdata）不是本脚本搬的：迁移统一由 install_callback / upgrade_callback 做
@@ -74,36 +79,54 @@ sock_ready() {
   [ -S "${APP_DIR}/app.sock" ] || [ -S "${APP_DIR}/target/app.sock" ]
 }
 
+# 判活：HTTP 探活为主（run-as=package 下应用用户读 /proc/PID/exe 受限，
+# woc 踩过 is_running 恒 false 的坑；vikunja 用 port_ready 更准）
+app_alive() { port_ready; }
+
 start() {
-  if systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then
+  if app_alive; then
     log "app already running"
   else
-    log "starting systemd unit ${SERVICE}"
-    systemctl start "${SERVICE}" || true
+    # 半死清场：进程残活但端口无监听 → 杀掉再起（防 fnOS keepalive 撞车双起）
+    pkill -f "${APP_DIR}/vikunja" 2>/dev/null && sleep 2
+    pkill -9 -f "${APP_DIR}/vikunja" 2>/dev/null || true
+    log "starting vikunja (nohup direct, run-as $(id -un 2>/dev/null))"
+    cd "${SHARE_ROOT}" || die "无法进入数据目录 ${SHARE_ROOT}"
+    nohup "${APP_DIR}/vikunja" --config "${CFG_FILE}" >> "${SVC_LOG}" 2>&1 &
+    echo $! > "${PID_FILE}"
     local ok=0
     for i in $(seq 1 20); do
       if port_ready; then ok=1; break; fi
       sleep 1
     done
     if [ "${ok}" != "1" ]; then
-      log "ERROR: ${SERVICE} failed to start on port ${PORT}"
-      [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "Vikunja 启动失败，查看日志：journalctl -u ${SERVICE} -n 50" > "${TRIM_TEMP_LOGFILE}"
+      log "ERROR: vikunja failed to start on port ${PORT} (see ${SVC_LOG})"
+      [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "Vikunja 启动失败，查看日志：${SVC_LOG}" > "${TRIM_TEMP_LOGFILE}"
       exit 1
     fi
-    log "app started on port ${PORT}"
+    log "app started on port ${PORT} (pid $(cat "${PID_FILE}" 2>/dev/null))"
   fi
-  # sidecar（手机/桌面网关统一入口）：失败不阻塞应用本身（应用数据无恙，入口可后补）
+  # sidecar（手机/桌面网关统一入口）：nohup 直起 gateway_proxy.py，失败不阻塞应用本身
   if [ -f "${APP_DIR}/gateway/gateway_proxy.py" ]; then
-    systemctl enable --now "${SIDECAR}" >/dev/null 2>&1 || systemctl start "${SIDECAR}" >/dev/null 2>&1 || true
-    local sok=0
-    for i in $(seq 1 5); do
-      if sock_ready; then sok=1; break; fi
-      sleep 1
-    done
-    if [ "${sok}" = "1" ]; then
-      log "gateway sidecar ready (${APP_DIR}/app.sock -> 127.0.0.1:${PORT})"
+    if sock_ready; then
+      log "gateway sidecar already ready"
     else
-      log "WARN: gateway sidecar not ready (check journalctl -u ${SIDECAR})"
+      PYBIN="$(command -v python3 || echo python3)"
+      GATEWAY_SOCK_PATH="${APP_DIR}/app.sock" \
+      GATEWAY_BACKEND_PORT="${PORT}" \
+      GATEWAY_PID_FILE="${VAR_DIR}/gateway.pid" \
+      nohup "${PYBIN}" "${APP_DIR}/gateway/gateway_proxy.py" >> "${VAR_DIR}/sidecar.log" 2>&1 &
+      echo $! > "${VAR_DIR}/sidecar.pid"
+      local sok=0
+      for i in $(seq 1 5); do
+        if sock_ready; then sok=1; break; fi
+        sleep 1
+      done
+      if [ "${sok}" = "1" ]; then
+        log "gateway sidecar ready (${APP_DIR}/app.sock -> 127.0.0.1:${PORT})"
+      else
+        log "WARN: gateway sidecar not ready (see ${VAR_DIR}/sidecar.log)"
+      fi
     fi
   else
     log "WARN: gateway script missing, socket entry disabled"
@@ -112,13 +135,31 @@ start() {
 }
 
 stop() {
-  systemctl stop "${SIDECAR}" 2>/dev/null || true
-  systemctl stop "${SERVICE}" 2>/dev/null || true
+  # 1) sidecar：读 PID kill + pgrep 兜底
+  if [ -f "${VAR_DIR}/sidecar.pid" ]; then
+    SPID="$(cat "${VAR_DIR}/sidecar.pid" 2>/dev/null)"
+    [ -n "${SPID}" ] && kill "${SPID}" 2>/dev/null
+    rm -f "${VAR_DIR}/sidecar.pid"
+  fi
+  pkill -f "gateway_proxy.py" 2>/dev/null || true
+  # 2) 主应用：读 PID kill（TERM → 等 5s → -9）+ pgrep 兜底
+  if [ -f "${PID_FILE}" ]; then
+    MPID="$(cat "${PID_FILE}" 2>/dev/null)"
+    [ -n "${MPID}" ] && kill "${MPID}" 2>/dev/null
+    rm -f "${PID_FILE}"
+  fi
+  for i in $(seq 1 5); do
+    pgrep -f "${APP_DIR}/vikunja" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  pkill -9 -f "${APP_DIR}/vikunja" 2>/dev/null || true
+  # 3) 清 app.sock（防孤儿进程重新 listen 已删路径的僵尸 sock）
+  rm -f "${APP_DIR}/app.sock" "${APP_DIR}/target/app.sock" 2>/dev/null || true
   log "stopped"
 }
 
 status() {
-  if systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then
+  if app_alive; then
     echo "running"
     return 0
   fi
