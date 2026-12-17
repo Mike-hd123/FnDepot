@@ -22,3 +22,7 @@ mike-hyper/app/mixplay/.venv/
 # Rust 构建产物与图标候选稿不入库
 mike-hyper/src/continuity-runtime-linux/target/
 mike-hyper/icon-candidates/
+
+# Python 字节码缓存不入库
+__pycache__/
+*.pyc

@@ -11,6 +11,7 @@ pub mod file_transport;
 pub mod handshake;
 pub mod http;
 pub mod mdns;
+pub mod miplay;
 pub mod message_center;
 pub mod networking;
 pub mod private;

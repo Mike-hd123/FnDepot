@@ -6,6 +6,7 @@ license-file = "../LICENSE"
 publish = false
 
 [dependencies]
+aes = "0.8.4"
 aes-gcm = "0.10.3"
 anyhow = "1"
 arboard = "3.4"

@@ -19,12 +19,13 @@
 use mi_continuity_linux::{
     account,
     handshake::{self, SessionConfig, SyncEvent},
-    mdns::{DiscoveredEndpoint, MdnsBrowser},
+    mdns::{DiscoveredEndpoint, MdnsBrowser, local_ipv4_interfaces},
+    miplay::{advertise, control},
 };
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::PathBuf,
     sync::{
         Arc,
@@ -59,7 +60,18 @@ struct Args {
     mitalk_id: Option<String>,
     discovery_seconds: u64,
     session_seconds: u64,
-    control_port: u16, // 0 disables the conflict guard
+    control_port: u16, // 0 disables the control listener entirely
+    /// 16/24/32 字节会话密钥的十六进制串；缺省 = 无密钥只观测模式。
+    control_key_hex: String,
+    /// 是否与手机属于同一小米账号（影响 isSameAccount 应答）。
+    same_account: bool,
+    /// 只做控制通道：跳过 mDNS 发现与 Lyra 握手，直接守着 8899 等手机连进来。
+    /// 这是真实拓扑（手机是客户端），也是验证净室帧解析的唯一可行入口。
+    control_only: bool,
+    /// Skip the mDNS responder (default: respond in --control-only mode).
+    no_advertise: bool,
+    /// Explicit LAN IPv4 to advertise; otherwise auto-detected.
+    advertise_ip: Option<Ipv4Addr>,
     unknown: Vec<String>,
 }
 
@@ -83,6 +95,11 @@ impl Default for Args {
             discovery_seconds: 8,
             session_seconds: 300,
             control_port: 8899,
+            control_key_hex: String::new(),
+            same_account: false,
+            control_only: false,
+            no_advertise: false,
+            advertise_ip: None,
             unknown: Vec::new(),
         }
     }
@@ -98,6 +115,35 @@ macro_rules! take_value {
             }
         }
     };
+}
+
+/// 解析 `--control-key` 的十六进制串。只接受 16/24/32 字节（AES-128/192/256）。
+/// 失败时给出明确原因，绝不回显密钥内容。
+fn parse_hex_key(raw: &str) -> anyhow::Result<Vec<u8>> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
+    anyhow::ensure!(!cleaned.is_empty(), "--control-key is empty");
+    anyhow::ensure!(
+        cleaned.len() % 2 == 0,
+        "--control-key must have an even number of hex digits, got {}",
+        cleaned.len()
+    );
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    let bytes = cleaned.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow::anyhow!("--control-key has a non-hex character at position {i}"))?;
+        let lo = (bytes[i + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow::anyhow!("--control-key has a non-hex character at position {}", i + 1))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    anyhow::ensure!(
+        matches!(out.len(), 16 | 24 | 32),
+        "--control-key must be 16/24/32 bytes (AES-128/192/256), got {}",
+        out.len()
+    );
+    Ok(out)
 }
 
 fn parse_args() -> Args {
@@ -158,6 +204,17 @@ fn parse_args() -> Args {
                     Err(_) => eprintln!("[miplay-native] invalid --control-port: {raw:?}"),
                 }
             }
+            "--control-key" => args.control_key_hex = take_value!(it, "--control-key"),
+            "--same-account" => args.same_account = true,
+            "--control-only" => args.control_only = true,
+            "--no-advertise" => args.no_advertise = true,
+            "--advertise-ip" => {
+                let raw = take_value!(it, "--advertise-ip");
+                match raw.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(v4)) => args.advertise_ip = Some(v4),
+                    other => eprintln!("[miplay-native] invalid --advertise-ip: {other:?}"),
+                }
+            }
             other => {
                 eprintln!("[miplay-native] ignoring unknown argument: {other}");
                 args.unknown.push(other.to_string());
@@ -191,7 +248,12 @@ fn print_help() {
     println!("  --mitalk-id ID           optional mitalk id advertised in the Lyra session");
     println!("  --discovery-seconds N    mDNS discovery window, default 8");
     println!("  --session-seconds N      max Lyra session duration, default 300");
-    println!("  --control-port N         conflict-guard bind port, default 8899, 0 disables");
+    println!("  --control-port N         control listener port, default 8899, 0 disables");
+    println!("  --control-key HEX        AES session key (16/24/32 bytes hex); omitted = observe-only");
+    println!("  --same-account           answer isSameAccount with 1 (requires --control-key)");
+    println!("  --control-only           serve the control channel only; skip mDNS + Lyra handshake");
+    println!("  --no-advertise           do not run the mDNS responder in --control-only mode");
+    println!("  --advertise-ip IP        LAN IPv4 to advertise (auto-detected by default)");
     println!("  -h, --help               print this text");
     println!();
     println!("Unknown arguments are logged to stderr and ignored.");
@@ -458,23 +520,47 @@ fn run_receive(
     shutdown: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<&'static str> {
-    // 1. Strict control-port conflict guard, matching the proprietary bridge:
-    //    occupied port -> error event + non-zero exit, never a silent fallback.
-    let _control_listener = if args.control_port == 0 {
-        eprintln!("[miplay-native] control-port guard disabled (--control-port 0)");
+    // 1. Control channel on 8899: a real listener, not a placeholder.
+    //    Occupied port -> error event + non-zero exit, never a silent fallback
+    //    (same contract the proprietary bridge had).
+    //    Without --control-key we still bind and observe (no decrypt, no reply),
+    //    so a release build leaves diagnosable evidence instead of failing mute.
+    let control_key: Option<Vec<u8>> = if args.control_key_hex.is_empty() {
+        eprintln!(
+            "[miplay-native] no --control-key: control channel runs in observe-only mode (frames counted, no reply)"
+        );
         None
     } else {
-        let listener = TcpListener::bind(("0.0.0.0", args.control_port)).map_err(|e| {
+        Some(parse_hex_key(&args.control_key_hex)?)
+    };
+    let _control_thread = if args.control_port == 0 {
+        eprintln!("[miplay-native] control listener disabled (--control-port 0)");
+        None
+    } else {
+        let addr = format!("0.0.0.0:{}", args.control_port);
+        let mut server = control::server::ControlServer::bind(
+            &addr,
+            control_key.as_deref(),
+            shutdown.clone(),
+        )
+        .map_err(|e| {
             anyhow::anyhow!(
-                "control port {} already in use: {e} (stop the old mixplay.cli serve / miplay-bridge first)",
+                "control port {} unusable: {e:#} (stop the old mixplay.cli serve / miplay-bridge first)",
                 args.control_port
             )
         })?;
+        server.set_same_account(args.same_account);
         eprintln!(
-            "[miplay-native] control-port guard bound on 0.0.0.0:{}",
-            args.control_port
+            "[miplay-native] control listener on 0.0.0.0:{} (has_key={})",
+            args.control_port,
+            server.has_key()
         );
-        Some(listener)
+        let handle = thread::spawn(move || {
+            if let Err(error) = server.serve(|name, fields| emit(name, fields)) {
+                emit("error", json!({ "message": format!("control server: {error:#}") }));
+            }
+        });
+        Some(handle)
     };
 
     // 2. Discovery through the shared Lyra mDNS browser.
@@ -593,6 +679,75 @@ fn run_receive(
     Ok(reason)
 }
 
+/// 只做控制通道：守着 8899 等手机连进来。
+///
+/// 真实拓扑是「手机 → NAS:8899」（抓包实证 192.168.5.192:45998 → 192.168.5.2:8899），
+/// 而 `run_receive` 走的是 Lyra 的「拨出去」流程，两者方向相反。
+/// 这个入口专门用来在真机上验证控制帧解析：手机连上来，我们把收到的每一帧
+/// 原样上报，有密钥就解密并应答，没密钥就只报长度与计数。
+fn run_control_only(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static str> {
+    anyhow::ensure!(
+        args.control_port != 0,
+        "--control-only requires a non-zero --control-port"
+    );
+    let key: Option<Vec<u8>> = if args.control_key_hex.is_empty() {
+        eprintln!(
+            "[miplay-native] --control-only without --control-key: frames are counted, never decrypted or answered"
+        );
+        None
+    } else {
+        Some(parse_hex_key(&args.control_key_hex)?)
+    };
+    let addr = format!("0.0.0.0:{}", args.control_port);
+    let mut server =
+        control::server::ControlServer::bind(&addr, key.as_deref(), shutdown.clone())?;
+    server.set_same_account(args.same_account);
+    eprintln!(
+        "[miplay-native] control-only listening on {addr} (has_key={})",
+        server.has_key()
+    );
+
+    // mDNS responder: without this the phone cannot see the clean-room
+    // receiver in 妙播.  SO_REUSEPORT lets the original bridge keep running
+    // during the measurement; the two packet sets are told apart by AppData.
+    if !args.no_advertise {
+        let ipv4 = args.advertise_ip.unwrap_or_else(|| {
+            local_ipv4_interfaces()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Ipv4Addr::new(127, 0, 0, 1))
+        });
+        let lyra_instance = args.lyra_instance_id.trim().to_ascii_uppercase();
+        if lyra_instance.len() != 8 || !lyra_instance.bytes().all(|b| b.is_ascii_hexdigit()) {
+            emit(
+                "advertise_error",
+                json!({"error": "--lyra-instance-id must be 8 hex digits (e.g. DEADBEEF)"}),
+            );
+        } else {
+            let name = if args.name.is_empty() {
+                "MePro".to_owned()
+            } else {
+                args.name.clone()
+            };
+            let id_hash: String = lyra_instance.chars().take(4).collect();
+            let adv_shutdown = shutdown.clone();
+            thread::spawn(move || {
+                match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash) {
+                    Ok(mut adv) => {
+                        if let Err(e) = adv.serve(adv_shutdown, |n, f| emit(n, f)) {
+                            emit("advertise_error", json!({"error": e.to_string()}));
+                        }
+                    }
+                    Err(e) => emit("advertise_error", json!({"error": e.to_string()})),
+                }
+            });
+        }
+    }
+
+    server.serve(|name, fields| emit(name, fields))?;
+    Ok("control-only-stopped")
+}
+
 fn main() {
     let args = parse_args();
     if args.help {
@@ -633,6 +788,8 @@ fn main() {
     }
     let result = if args.self_test {
         self_test_pcm(&args, &shutdown)
+    } else if args.control_only {
+        run_control_only(&args, shutdown)
     } else {
         run_receive(&args, shutdown, stop)
     };
