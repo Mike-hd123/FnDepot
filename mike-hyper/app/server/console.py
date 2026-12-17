@@ -1033,14 +1033,39 @@ def mixplay_receive_status(mix_pid):
     """最佳努力地把最近一次接收/播放事件摘要给 UI；不保证精确。"""
     if not mix_pid:
         return "未运行"
-    log = os.path.join(os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var"), "mixplay.log")
+    # 新旧两代引擎写不同文件：最小内核写 mixplay-core.log，旧 Python 引擎写
+    # mixplay.log。只读「存在且更新」的那个，否则会一直读到早已停更的旧日志，
+    # UI 永远停在“待机（等待接收）”。
+    var_dir = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
+    log, log_mtime = None, -1.0
+    for name in ("mixplay-core.log", "mixplay.log"):
+        path = os.path.join(var_dir, name)
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            continue
+        if mtime > log_mtime:
+            log, log_mtime = path, mtime
+    if log is None:
+        return "运行中 · 待机（等待接收）"
     try:
         with open(log, "r", encoding="utf-8", errors="replace") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - 20000))
             lines = f.read().splitlines()
     except Exception:
         return "运行中 · 待机（等待接收）"
-    for line in reversed(lines[-120:]):
+    tail = lines[-400:]
+    # 最小内核的投流会打印 PCM connected / disconnected；取最后一次出现的
+    # 那一个判断当下是否在接收，比匹配文案更可靠。
+    connected = disconnected = -1
+    for i, line in enumerate(tail):
+        if "PCM connected" in line:
+            connected = i
+        elif "PCM disconnected" in line:
+            disconnected = i
+    if connected >= 0 and connected > disconnected:
+        return "正在接收/播放"
+    for line in reversed(tail):
         if any(k in line for k in ("播放中", "开始播放", "接收中", "收到音频", "Session started")):
             return "正在接收/播放"
     return "运行中 · 待机（等待接收）"
