@@ -1,0 +1,348 @@
+#!/bin/bash
+# cmd/main — 澎湃互联精简版总控：单页 Web 控制台 + HyperConnect headless + MiPlay 本机接收子服务。
+# 日志/PID 走 TRIM_PKGVAR；数据（含接收目录）落 share（两跳解析）。
+# 失败信息写 TRIM_TEMP_LOGFILE，便于 fnOS 应用中心弹窗显示。
+set -u
+
+APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/mike-hyper}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/mike-hyper/var}"
+ENV_FILE="${VAR_DIR}/env"
+LOG_FILE="${VAR_DIR}/app.log"
+die() {
+  echo "FATAL: $1" >&2
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "FATAL: $1" > "${TRIM_TEMP_LOGFILE}"
+  exit 1
+}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"; }
+
+# 配置 env（install_callback / config_callback 写入，0600）：PORT / RECEIVE_DIR / MIXPLAY_PORT
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+PORT="${PORT:-${TRIM_SERVICE_PORT:-18081}}"
+MIXPLAY_PORT="${MIXPLAY_PORT:-18820}"
+RECEIVE_DIR="${RECEIVE_DIR:-}"
+# 播放引擎开关：默认走最小内核；显式 MIPLAY_ENGINE=mixplay 可回滚旧引擎。
+# 该变量可写在 VAR_DIR/env（本脚本开头已 set -a 载入），也可在命令行临时传入。
+MIPLAY_ENGINE="${MIPLAY_ENGINE:-core}"
+export PORT MIXPLAY_PORT MIPLAY_ENGINE
+
+# ---- share 两跳解析（四个生命周期脚本各带一份，卸载阶段 cmd/ 可能已被清）----
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _c
+  for _c in "/var/apps/${_app}/shares/${_name}" "${_paths%%:*}"; do
+    [ -n "${_c}" ] || continue
+    case "${_c}" in /vol0/*) continue ;; esac
+    if [ -d "${_c}" ] || mkdir -p "${_c}" 2>/dev/null; then
+      printf '%s\n' "${_c}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+SHARE_ROOT="$(resolve_share_root "mike-hyper" "mike-hyper" "${TRIM_DATA_SHARE_PATHS:-}")" \
+  || die "找不到 data-share 目录，请检查 config/resource 的 data-share 声明"
+DATA_DIR="${SHARE_ROOT}/data"
+# 允许用 MIXPLAY_DATA_DIR 指向等价的 mixplay 数据根（便于隔离验证）；默认仍是 share/mixplay。
+# 注意与 MIXPLAY_CONF_DIR 区分：后者是 console.py 用的 config 子目录。
+MIX_DIR="${MIXPLAY_DATA_DIR:-${SHARE_ROOT}/mixplay}"
+# 默认接收目录为应用共享目录下的 share/；老配置仍以 env 里的 RECEIVE_DIR 为准。
+if [ -z "${RECEIVE_DIR}" ] && [ -d "${SHARE_ROOT}/share" ] && [ -w "${SHARE_ROOT}/share" ]; then
+  RECEIVE_DIR="${SHARE_ROOT}/share"
+fi
+export RECEIVE_DIR
+
+# 接收目录：创建 + 逐段校验 + 可写探测；失败写 TRIM_TEMP_LOGFILE。
+validate_receive_dir() {
+  local probe
+  [ -n "${RECEIVE_DIR}" ] || return 0
+  case "$RECEIVE_DIR" in
+    /*) ;;
+    *) die "接收目录必须是绝对路径，当前为：${RECEIVE_DIR}" ;;
+  esac
+  mkdir -p "$RECEIVE_DIR" 2>/dev/null || die "无法创建接收目录 ${RECEIVE_DIR}（共享目录权限不足）"
+  [ -d "$RECEIVE_DIR" ] || die "接收目录不是目录：${RECEIVE_DIR}"
+  [ -w "$RECEIVE_DIR" ] || die "接收目录不可写：${RECEIVE_DIR}"
+  probe="${RECEIVE_DIR}/.write-test.$$"
+  if ! (umask 077; printf 'ok' > "$probe") 2>/dev/null; then
+    die "接收目录写入测试失败：${RECEIVE_DIR}（检查 ACL/只读挂载）"
+  fi
+  rm -f "$probe" 2>/dev/null || true
+}
+
+PYTHON_BIN="/var/apps/python312/target/bin/python3"
+[ -x "$PYTHON_BIN" ] || PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
+[ -n "$PYTHON_BIN" ] || die "找不到 python3（Web 控制台需要 Python 标准库运行时）"
+
+HC_BIN="${APP_DIR}/mike-hyper-core"
+HC_SOCK="${VAR_DIR}/hc.sock"
+HC_DATA="${VAR_DIR}/hc-data"
+WEB_PY="${APP_DIR}/server/console.py"
+MPY_DIR="${APP_DIR}/mixplay"
+MPY_PY="${MPY_DIR}/.venv/bin/python"
+
+PID_WEB="${VAR_DIR}/web.pid"
+PID_HC="${VAR_DIR}/hc.pid"
+PID_MPY="${VAR_DIR}/mixplay.pid"
+PID_MPY_CORE="${VAR_DIR}/mixplay-core.pid"
+LOG_MPY_CORE="${VAR_DIR}/mixplay-core.log"
+
+pid_alive() {
+  local pf="$1" marker="$2" pid
+  [ -f "$pf" ] || return 1
+  pid="$(cat "$pf" 2>/dev/null | tr -d '[:space:]')"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  # PID 复用防护：/proc/<pid>/cmdline 必须含标记
+  if [ -n "$marker" ]; then
+    tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline" | grep -qF "$marker" || return 1
+  fi
+  return 0
+}
+
+port_ready() {
+  case "$PORT" in ''|*[!0-9]*) return 1 ;; esac
+  timeout 1 bash -c "echo > /dev/tcp/127.0.0.1/${PORT}" >/dev/null 2>&1
+}
+
+wait_port() {
+  local i
+  for i in $(seq 1 30); do
+    port_ready && return 0
+    sleep 1
+  done
+  return 1
+}
+
+init_layout() {
+  mkdir -p "$VAR_DIR" "$DATA_DIR" "$MIX_DIR/config" "$MIX_DIR/logs" "$MIX_DIR/run" "$HC_DATA" || die "无法创建运行时目录"
+  validate_receive_dir
+  # MiPlay 内部 Web 密码：仅落 share 内 0600 文件，绝不写入日志/回显；用户无需填写。
+  local pwfile="${MIX_DIR}/config/web_password"
+  if [ ! -s "$pwfile" ]; then
+    local pw
+    pw="$(od -An -N12 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ -n "$pw" ] || pw="mikehyper$(date +%s)"
+    (umask 077; printf '%s' "$pw" > "$pwfile") || die "无法写入 MiPlay 控制台密码文件"
+  fi
+  # MiPlay 自有配置（声卡选择写这里，不放 settings.conf，避免被系统重写）。
+  local mcfg="${MIX_DIR}/config/config.json"
+  if [ ! -f "$mcfg" ]; then
+    local dname
+    dname="$(hostname -s 2>/dev/null || hostname)"
+    (umask 077; printf '{"local_speaker":{"enabled":true,"airplay_name":"%s","device":"default","channel_mode":"stereo"}}\n' "$dname" > "$mcfg") \
+      || die "无法写入 MiPlay 配置文件"
+  fi
+}
+
+start_web() {
+  pid_alive "$PID_WEB" "server/console.py" && return 0
+  log "start web console on ${PORT}"
+  RECEIVE_DIR="$RECEIVE_DIR" PORT="$PORT" APP_DIR="$APP_DIR" VAR_DIR="$VAR_DIR" \
+    HC_SOCKET="$HC_SOCK" MIXPLAY_PORT="$MIXPLAY_PORT" MIXPLAY_CONF_DIR="${MIX_DIR}/config" \
+    MIPLAY_ENGINE="$MIPLAY_ENGINE" \
+    VERSION="1.2.0-3" \
+    nohup "$PYTHON_BIN" "$WEB_PY" >> "$LOG_FILE" 2>&1 &
+  echo $! > "$PID_WEB"
+}
+
+start_hc() {
+  pid_alive "$PID_HC" "mike-hyper-core" && return 0
+  [ -x "$HC_BIN" ] || die "HyperConnect 主程序缺失或不可执行：${HC_BIN}"
+  rm -f "$HC_SOCK"
+  log "start HyperConnect headless socket=${HC_SOCK} data=${HC_DATA} receive=${RECEIVE_DIR}"
+  HC_HEADLESS=1 \
+  XDG_DATA_HOME="$HC_DATA" \
+  MICLAW_INTERCONNECT_SOCK="$HC_SOCK" \
+  XDG_DOWNLOAD_DIR="$RECEIVE_DIR" \
+    nohup "$HC_BIN" --socket "$HC_SOCK" >> "${VAR_DIR}/hc.log" 2>&1 &
+  echo $! > "$PID_HC"
+  # 等控制 socket 出现（headless 模式监听 --socket）
+  local i
+  for i in $(seq 1 20); do
+    [ -S "$HC_SOCK" ] && return 0
+    sleep 0.5
+  done
+  log "WARN: HyperConnect 控制 socket 尚未出现，Web 控制台会自动重试"
+}
+
+audio_group_ready() {
+  local u="${TRIM_USERNAME:-mike-hyper}" groups
+  groups="$(id -nG "$u" 2>/dev/null || true)"
+  case " ${groups} " in
+    *" audio "*) return 0 ;;
+  esac
+  return 1
+}
+
+start_mixplay_core() {
+  pid_alive "$PID_MPY_CORE" "miplay_core.cli" && return 0
+  [ -d "${APP_DIR}/miplay_core" ] || {
+    log "WARN: miplay_core 模块缺失，未启动最小内核（看 ${APP_DIR}）"
+    return 1
+  }
+  local bridge="" candidate
+  # 复用现役 mixplay 包里的 bridge，不编译、不替换运行时二进制。
+  for candidate in \
+    "${MPY_DIR}/.venv/lib/python3.12/site-packages/mixplay/bin/miplay-bridge" \
+    "${MPY_DIR}/.venv/lib/python3.11/site-packages/mixplay/bin/miplay-bridge"; do
+    if [ -x "$candidate" ]; then bridge="$candidate"; break; fi
+  done
+  [ -n "$bridge" ] || {
+    log "WARN: 找不到 miplay-bridge，未启动最小内核（检查 ${MPY_DIR}/.venv）"
+    return 1
+  }
+  mkdir -p "$VAR_DIR/miplay-core"
+  local advertise_host
+  advertise_host="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  [ -n "$advertise_host" ] || advertise_host="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+  log "start MiPlay core (WAV stream 18821, bridge=${bridge})"
+  PYTHONPATH="${APP_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
+  MIKE_MIPLAY_CONF_DIR="${VAR_DIR}/miplay-core" \
+  MIKE_MIPLAY_TOKEN_STORE="${MIX_DIR}/config/.mi.token" \
+  MIKE_MIPLAY_OUTPUTS_FILE="${VAR_DIR}/miplay_outputs.json" \
+  MIKE_MIPLAY_HOMES_FILE="${VAR_DIR}/miplay_homes.json" \
+  MIKE_MIPLAY_ADVERTISE_HOST="$advertise_host" \
+  MIKE_MIPLAY_BRIDGE_BIN="$bridge" \
+  HOME="${HOME:-${TRIM_PKGHOME:-$VAR_DIR}}" \
+    nohup "$MPY_PY" -m miplay_core.cli serve \
+      --config "${MIX_DIR}/config/config.json" --xiaomi \
+      >> "$LOG_MPY_CORE" 2>&1 &
+  echo $! > "$PID_MPY_CORE"
+}
+
+start_mixplay_legacy() {
+  if [ ! -x "$MPY_PY" ]; then
+    log "WARN: MiPlay 运行时缺失，跳过 MiPlay 子服务（文件互传不受影响）"
+    return 0
+  fi
+  if ! audio_group_ready; then
+    local msg="MiPlay 需要声卡访问：应用用户 ${TRIM_USERNAME:-mike-hyper} 不在 audio 组。请把该用户加入 audio 组后重启应用（本机 MiPlay 未启动，文件互传不受影响）。"
+    log "WARN: $msg"
+    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "WARN: $msg" > "${TRIM_TEMP_LOGFILE}"
+    return 0
+  fi
+  pid_alive "$PID_MPY" "mixplay.cli" && return 0
+  local pwfile="${MIX_DIR}/config/web_password"
+  local pw="$(cat "$pwfile" 2>/dev/null)"
+  [ -n "$pw" ] || die "MiPlay 内部密码为空"
+  log "start MiPlay receiver on 127.0.0.1:${MIXPLAY_PORT} (no external web entry)"
+  MIXPLAY_WEB_BIND=127.0.0.1 \
+  HOME="${HOME:-${TRIM_PKGHOME:-$VAR_DIR}}" \
+  DATADIR="$MIX_DIR" TRIM_APPDEST="$MPY_DIR" \
+  TRIM_DATA_SHARE_PATHS="$MIX_DIR" TRIM_SYS_MACHINE_ID="${TRIM_SYS_MACHINE_ID:-}" \
+  WEB_PASSWORD="$pw" \
+    nohup "$MPY_PY" -m mixplay.cli serve --conf-path "${MIX_DIR}/config" --web-port "$MIXPLAY_PORT" \
+      >> "${VAR_DIR}/mixplay.log" 2>&1 &
+  echo $! > "$PID_MPY"
+}
+
+miplay_running() {
+  pid_alive "$PID_MPY_CORE" "miplay_core.cli" || pid_alive "$PID_MPY" "mixplay.cli"
+}
+
+start_mixplay() {
+  if [ ! -x "$MPY_PY" ]; then
+    log "WARN: MiPlay 运行时缺失，跳过 MiPlay 子服务（文件互传不受影响）"
+    return 0
+  fi
+  if ! audio_group_ready; then
+    local msg="MiPlay 需要声卡访问：应用用户 ${TRIM_USERNAME:-mike-hyper} 不在 audio 组。请把该用户加入 audio 组后重启应用（本机 MiPlay 未启动，文件互传不受影响）。"
+    log "WARN: $msg"
+    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "WARN: $msg" > "${TRIM_TEMP_LOGFILE}"
+    return 0
+  fi
+  if [ "$MIPLAY_ENGINE" = "core" ]; then
+    # 8899/内部 Web 端口互斥：切内核前必须先停旧引擎。
+    stop_pid "$PID_MPY" "mixplay.cli"
+    if start_mixplay_core; then
+      return 0
+    fi
+    log "WARN: MiPlay core 启动失败，回退旧引擎"
+    start_mixplay_legacy
+    return $?
+  fi
+  # 默认旧引擎；若此前跑过内核，先停掉再恢复 mixplay.cli。
+  stop_pid "$PID_MPY_CORE" "miplay_core.cli"
+  start_mixplay_legacy
+}
+
+stop_pid() {
+  local pf="$1" marker="$2" pid
+  [ -f "$pf" ] || return 0
+  pid="$(cat "$pf" 2>/dev/null | tr -d '[:space:]')"
+  rm -f "$pf"
+  [ -n "$pid" ] || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 8); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+}
+
+stop_all() {
+  stop_pid "$PID_MPY_CORE" "miplay_core.cli"
+  stop_pid "$PID_MPY" "mixplay.cli"
+  stop_pid "$PID_WEB" "server/console.py"
+  stop_pid "$PID_HC" "mike-hyper-core"
+  rm -f "${APP_DIR}/app.sock" "$HC_SOCK" 2>/dev/null || true
+  log "stopped"
+}
+
+case "${1:-}" in
+  start)
+    init_layout
+    start_web
+    start_hc
+    start_mixplay
+    if wait_port; then
+      log "started on port ${PORT}, receive_dir=${RECEIVE_DIR}"
+      exit 0
+    fi
+    die "Web 控制台端口 ${PORT} 在 30 秒内未就绪（看 ${LOG_FILE}）"
+    ;;
+  stop)
+    stop_all
+    exit 0
+    ;;
+  status)
+    if pid_alive "$PID_WEB" "server/console.py" && port_ready; then exit 0; fi
+    exit 3
+    ;;
+  # 内部命令：HyperConnect 控制连接是一次性 accept；断开后由 Web 控制台调用本命令重建。
+  hc-restart)
+    stop_pid "$PID_HC" "mike-hyper-core"
+    rm -f "$HC_SOCK"
+    start_hc
+    exit 0
+    ;;
+  # 内部命令：只重启 MiPlay 子服务（声卡保存后生效），不动控制台与 HyperConnect。
+  mixplay-restart)
+    init_layout
+    # 两种引擎都先停：旧引擎的 pid_alive 会让 start_mixplay_legacy 直接返回，
+    # 不先停就会出现“保存声卡后没真正重启”的假成功。
+    stop_pid "$PID_MPY_CORE" "miplay_core.cli"
+    stop_pid "$PID_MPY" "mixplay.cli"
+    start_mixplay
+    if miplay_running; then
+      log "MiPlay restarted (engine=${MIPLAY_ENGINE})"
+      exit 0
+    fi
+    die "MiPlay 子服务重启失败（看 ${VAR_DIR}/mixplay.log / ${LOG_MPY_CORE}）"
+    ;;
+  mixplay-stop)
+    stop_pid "$PID_MPY_CORE" "miplay_core.cli"
+    stop_pid "$PID_MPY" "mixplay.cli"
+    log "MiPlay stopped (receiver disabled)"
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac

@@ -1,0 +1,21 @@
+[
+  {
+    "stepTitle": "澎湃互联 应用设置",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+      "helpText": "修改保存后会自动重启服务生效。\n\n• 应用通过飞牛统一网关访问，无需配置端口。\n• 文件共享存放目录：HyperConnect 收到的文件会写入此目录，启动时自动创建并校验可写；留空表示保持当前值。旧目录里的文件不会自动搬迁，请自行复制。\n• MiPlay 声卡在应用单页控制台的「MiPlay 接收端」里选择，不在这里设置。\n• 路径必须是绝对路径，且应用有读写权限（默认 /vol2/@appshare/mike-hyper/share）。"
+    },
+      {
+        "type": "text",
+        "field": "wizard_receive_dir",
+        "label": "文件共享存放目录（接收目录）",
+        "initValue": "",
+        "rules": [
+          { "pattern": "^$|/\\S+", "message": "留空或填写绝对路径" }
+        ]
+      }
+    ]
+  }
+]

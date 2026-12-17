@@ -1,0 +1,136 @@
+"""Tiny chunked HTTP WAV egress for XiaoAi speakers.
+
+Each GET registers its own fanout subscription, so a slow/paused speaker only
+accumulates ring drops and never stalls the MiPlay producer or other sinks.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import struct
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlparse
+
+from .fanout import Fanout, Subscription
+
+log = logging.getLogger("miplay_core.stream")
+
+
+def wav_header(sample_rate: int = 44100, channels: int = 2,
+               sample_width: int = 2) -> bytes:
+    frame = channels * sample_width
+    fmt = struct.pack("<HHIIHH", 1, channels, sample_rate,
+                      sample_rate * frame, frame, sample_width * 8)
+    size = 0x7FFFFF00
+    return (b"RIFF" + struct.pack("<I", size + 16 + 8 + 12) + b"WAVE"
+            + b"fmt " + struct.pack("<I", 16) + fmt
+            + b"data" + struct.pack("<I", size))
+
+
+class StreamServer:
+    """Serves ``/stream/live.wav`` and ``/stream/<did>/live.wav``."""
+
+    def __init__(self, cfg: Any, fanout: Fanout):
+        self.cfg = cfg
+        self.fanout = fanout
+        self._subs: set[Subscription] = set()
+        self._lock = threading.Lock()
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.clients = 0
+
+    def start(self) -> None:
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                log.debug("stream http: " + fmt, *args)
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urlparse(self.path).path
+                if path != "/stream/live.wav" and not re.fullmatch(
+                        r"/stream/[^/]+/live.wav", path):
+                    self.send_error(404)
+                    return
+                outer._serve(self)
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.end_headers()
+
+        self._httpd = ThreadingHTTPServer(
+            (self.cfg.stream_bind_host, self.cfg.stream_bind_port), Handler
+        )
+        self._thread = threading.Thread(target=self._httpd.serve_forever,
+                                        name="miplay-wav-stream", daemon=True)
+        self._thread.start()
+        log.info("WAV stream listening on %s:%d",
+                 self.cfg.stream_bind_host, self._httpd.server_address[1])
+
+    @property
+    def bound_port(self) -> int:
+        return self._httpd.server_address[1] if self._httpd else 0
+
+    def url(self, did: str = "") -> str:
+        """Advertised URL, using the real port when bind port is ephemeral."""
+        host = self.cfg.stream_advertise_host or self.cfg.host
+        host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+        port = (self.cfg.stream_advertise_port or self.bound_port
+                or self.cfg.stream_bind_port)
+        suffix = f"/stream/{did}/live.wav" if did else "/stream/live.wav"
+        return f"http://{host}:{port}{suffix}"
+
+    def _serve(self, handler: BaseHTTPRequestHandler) -> None:
+        log.info("stream GET %s from %s", handler.path,
+                 handler.client_address[0] if handler.client_address else "?")
+        handler.send_response(200)
+        handler.send_header("Content-Type", "audio/wav")
+        handler.send_header("Cache-Control", "no-cache, no-store")
+        handler.send_header("Connection", "keep-alive")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.end_headers()
+        sub = self.fanout.subscribe(f"http:{handler.client_address[0]}:{id(handler)}")
+        with self._lock:
+            self._subs.add(sub)
+            self.clients += 1
+        try:
+            handler.wfile.write(wav_header(
+                self.cfg.sample_rate, self.cfg.channels, self.cfg.sample_width
+            ))
+            handler.wfile.flush()
+            while True:
+                chunk = sub.read(0.5)
+                if chunk is None:
+                    continue
+                handler.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                handler.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            log.debug("stream client dropped: %s", type(exc).__name__)
+        finally:
+            sub.close()
+            with self._lock:
+                self._subs.discard(sub)
+                self.clients = max(0, self.clients - 1)
+
+    def stop(self) -> None:
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        with self._lock:
+            subs = list(self._subs)
+            self._subs.clear()
+        for sub in subs:
+            sub.close()
+        if self._thread:
+            self._thread.join(timeout=2)
+            self._thread = None

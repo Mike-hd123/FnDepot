@@ -1,0 +1,10 @@
+{
+    "defaults": {
+        "run-as": "package"
+    },
+    "join-groups": [
+        "audio"
+    ],
+    "username": "mike.mixplay",
+    "groupname": "mike.mixplay"
+}

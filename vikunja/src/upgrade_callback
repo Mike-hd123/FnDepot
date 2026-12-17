@@ -1,0 +1,161 @@
+#!/bin/bash
+# 升级后 hook: 数据/配置归位 share + 重启服务 + v13 桌面入口切直连端口模式 + v14 config.yml publicurl 复位
+set -e
+
+# ── 失败要让用户看得见（TRIM_TEMP_LOGFILE 在 upgrade_* 里有效）──
+die() {
+  echo "FATAL: $1" >&2
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "FATAL: $1" > "${TRIM_TEMP_LOGFILE}"
+  exit 1
+}
+
+# ── 卷探测（与 install_callback 同源）──
+APP_DIR="${TRIM_APPDEST:-}"
+if [ -z "${APP_DIR}" ]; then
+  for v in /vol1 /vol2 /vol3 /vol4; do
+    [ -f "${v}/@appcenter/mike-vikunja/vikunja" ] && APP_DIR="${v}/@appcenter/mike-vikunja" && break
+  done
+  [ -n "${APP_DIR}" ] || APP_DIR="/vol2/@appcenter/mike-vikunja"
+fi
+
+# ── 数据落点 = data-share（v2.7.0-2 本轮合规修复，升级是老数据进 share 的主通道）──
+# 两跳解析（与 cmd_main / install_callback / uninstall_callback 逐字一致，禁止 source 兄弟文件）：
+#   1) /var/apps/<app>/shares/<name>（fnOS 软链，永远指向真实卷；实测系统用复数 shares/）
+#   2) ${TRIM_DATA_SHARE_PATHS} 首段（官方 ${VAR%%:*}；dirname 写法已证伪，/vol0 占位要跳过）
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _c
+  for _c in "/var/apps/${_app}/shares/${_name}" "${_paths%%:*}"; do
+    [ -n "${_c}" ] || continue
+    case "${_c}" in /vol0/*) continue ;; esac
+    if [ -d "${_c}" ] || mkdir -p "${_c}" 2>/dev/null; then
+      printf '%s\n' "${_c}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ⚠️ 必须带 `|| true`：本脚本 set -e，resolve 非零会让整条赋值语句非零 → 立刻终止脚本，
+#    于是下面第 39 行的 die 兜底、老数据迁移、config.yml publicurl 复位、
+#    ui/config 端口模式改写、entry SQL 与服务重启全被跳过 → 升级"成功"但数据没归位 share、入口回滚。
+SHARE_ROOT="$(resolve_share_root mike-vikunja vikunja "${TRIM_DATA_SHARE_PATHS:-}")" || true
+[ -n "${SHARE_ROOT}" ] || die "data-share 目录不可用，请检查 config/resource 的 data-share 声明"
+DATA_DIR="${SHARE_ROOT}/data"
+CFG_FILE="${SHARE_ROOT}/config.yml"
+mkdir -p "${DATA_DIR}" "${SHARE_ROOT}/files" "${SHARE_ROOT}/logs"
+
+APPDATA="${TRIM_PKGVAR:-}"
+if [ -z "${APPDATA}" ]; then
+  APP_VOL="$(printf '%s' "${APP_DIR}" | sed -n 's#^\(/vol[^/]*\)/.*#\1#p')"
+  [ -n "${APP_VOL}" ] && APPDATA="${APP_VOL}/@appdata/mike-vikunja" || APPDATA="/var/apps/mike-vikunja/var"
+fi
+
+# ── 幂等迁移：老 @appdata 有数据、且 share 目标为空，才 cp -a（源永不删、绝不 mv）──
+# vikunja.db 是用户待办的唯一事实源（本机实测 22 条未删任务），必须极端保守。
+MIGLOG="${APPDATA}/migrate.log"
+# 注意：WAL 模式下 db-wal/db-shm 必须一起搬（2026-10-28 实测：只拷主库会丢未 checkpoint 的写入）。
+for pair in "vikunja.db:${DATA_DIR}/vikunja.db" "vikunja.db-wal:${DATA_DIR}/vikunja.db-wal" "vikunja.db-shm:${DATA_DIR}/vikunja.db-shm" "files:${DATA_DIR}/files" "logs:${DATA_DIR}/logs"; do
+  OLD_NAME="${pair%%:*}"; NEW_PATH="${pair#*:}"
+  OLD_PATH="${APPDATA}/${OLD_NAME}"
+  if [ -e "${OLD_PATH}" ] && [ ! -e "${NEW_PATH}" ]; then
+    cp -a "${OLD_PATH}" "${NEW_PATH}" 2>/dev/null \
+      && echo "migrated: ${OLD_PATH} -> ${NEW_PATH}" >> "${MIGLOG}" 2>/dev/null || true
+  fi
+done
+if [ -f "${APPDATA}/config.yml" ] && [ ! -f "${CFG_FILE}" ]; then
+  cp -a "${APPDATA}/config.yml" "${CFG_FILE}" 2>/dev/null \
+    && echo "migrated: ${APPDATA}/config.yml -> ${CFG_FILE}" >> "${MIGLOG}" 2>/dev/null || true
+fi
+for b in "${APPDATA}"/vikunja.db.bak_* "${APPDATA}"/vikunja.db.backup*; do
+  [ -f "$b" ] || continue
+  [ -e "${DATA_DIR}/$(basename "$b")" ] && continue
+  cp -a "$b" "${DATA_DIR}/" 2>/dev/null \
+    && echo "migrated: $b -> ${DATA_DIR}/" >> "${MIGLOG}" 2>/dev/null || true
+done
+
+# ── run-as=package：不再重写 systemd unit（cmd/main nohup 直起，无 unit）──
+# 升级只做数据迁移 + config 复位 + UI 改写；进程由 cmd/main 拉起，无 systemd 依赖。
+RUN_USER="${TRIM_USERNAME:-vikunja}"
+RUN_GROUP="${TRIM_GROUPNAME:-vikunja}"
+PORT="${TRIM_SERVICE_PORT:-3456}"
+BIN="${APP_DIR}/vikunja"
+
+# ── v14：把已存在 config.yml 的 service.publicurl 复位为空 ──
+# 背景：v12/v13 时代的 install_callback 会生成 hardcode 内网 IP 的
+#   service.publicurl: "http://192.168.5.2:3456"  → 前端 window.API_URL 被写死成
+#   内网地址，手机走域名/外网访问时 JS 拼命请求 192.168.5.2:3456 → 进不去（列表空）。
+#   v14 起 install_callback 已默认 publicurl:""（按 Host 生成相对 /api/v1，同源自适应）。
+# 升级路径的用户 config.yml 里那个写死值还在 → 这里安全复位：
+#   - 仅当 publicurl 非空才动（空 = 已是目标态，跳过，零扰动）
+#   - 先 cp 备份 .bak_日期（用户规则：改配置前先备份）
+#   - 只改 service 段顶层的 publicurl 行，不碰其它配置
+# v2.7.0-2：config.yml 真身已迁到 share（CFG_FILE），优先改 share 那份；
+# 若 share 那份不存在（迁移尚未发生）再退化找 @appdata 老路径。
+CFG="${CFG_FILE}"
+[ -f "${CFG}" ] || CFG="${APPDATA}/config.yml"
+if [ -f "${CFG}" ]; then
+  # v14: 用 Python 一次完成「探测+备份+改写」——避开 Bash 嵌套引号陷阱
+  # 逻辑：读取 publicurl 当前值 → 非空则 cp 备份 → 仅改写 publicurl 行（保留 YAML 格式）→ 写回
+  python3 - "${CFG}" <<'PY'
+import sys, os, re, shutil, datetime
+p = sys.argv[1]
+bak_ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+bak = p + '.bak_' + bak_ts
+s = open(p, encoding='utf-8').read()
+# 提取当前 publicurl 值（仅 service 段顶层）
+m = re.search(r'^  publicurl:\s*(.+)$', s, re.M)
+if not m:
+    print('[v14][upgrade] publicurl key not found in %s — skip' % p)
+    sys.exit(0)
+raw = m.group(1).strip()
+# 去引号判空：'' "http://..." 等
+cur = raw.strip("'\"")
+print('[v14][upgrade] current publicurl=%r (raw=%r)' % (cur, raw))
+if cur:
+    # 非空：备份 + 改写
+    shutil.copy2(p, bak)
+    new = re.sub(r'^(  publicurl:\s*).+$', r'\1""', s, count=1, flags=re.M)
+    open(p, 'w', encoding='utf-8').write(new)
+    print('[v14][upgrade] publicurl reset to empty (backup: %s), was %r' % (bak, cur))
+else:
+    print('[v14][upgrade] publicurl already empty — skip')
+PY
+else
+  echo "[v14][upgrade] config.yml not found at ${CFG}, skip publicurl handle"
+fi
+
+# ── v13：把桌面入口从路径反代切到直连端口模式 ──
+# 逻辑与 install_callback 完全一致（详见该文件注释与 README.md v13 节）。
+# 升级时 appcenter 会用新包重建 target/ 并重读 ui/config，entry 必然回滚成
+# 路径模式，所以这里同样要：改 ui/config + 立即 UPDATE + 延时 30s 再 UPDATE +
+# 重启反代/网关。绝不 appcenter-cli start（会覆盖 entry）。
+PORT="${TRIM_SERVICE_PORT:-3456}"
+# app.tgz 解到 target/（软链 @appcenter/<app>），ui/config 在 target 下
+# APP_DIR 已在上方解析（含卷探测），此处不再覆盖
+UI_CONFIG="${APP_DIR}/target/ui/config"
+[ -f "${UI_CONFIG}" ] || UI_CONFIG="${APP_DIR}/ui/config"
+
+if [ -f "${UI_CONFIG}" ]; then
+  echo "[v13][upgrade] rewriting ${UI_CONFIG} — removing gatewaySocket/gatewayPrefix"
+  cp -f "${UI_CONFIG}" "${UI_CONFIG}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+  cat > "${UI_CONFIG}" <<JSONEOF
+{
+  ".url": {
+    "mike-vikunja.panel": {
+      "title": "待办",
+      "icon": "images/icon-{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "port": ${PORT},
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}
+JSONEOF
+  chmod 644 "${UI_CONFIG}"
+  chown root:root "${UI_CONFIG}" 2>/dev/null || true
+fi
+
+
+echo "vikunja upgrade_callback done (APPDEST=${APP_DIR}, PORT=${PORT})"

@@ -1,0 +1,82 @@
+#!/bin/bash
+# install_callback — 安装后：share 骨架 + 端口落 env + audio 组授权 + MiPlay 配置初始化。接收目录留到控制台授权。
+set -u
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+LOG="${TRIM_PKGVAR}/install.log"
+ENV_FILE="${TRIM_PKGVAR}/env"
+echo "===== install_callback $(date) =====" >> "$LOG"
+
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _c
+  for _c in "/var/apps/${_app}/shares/${_name}" "${_paths%%:*}"; do
+    [ -n "${_c}" ] || continue
+    case "${_c}" in /vol0/*) continue ;; esac
+    if [ -d "${_c}" ] || mkdir -p "${_c}" 2>/dev/null; then
+      printf '%s\n' "${_c}"
+      return 0
+    fi
+  done
+  return 1
+}
+SHARE_ROOT="$(resolve_share_root "mike-hyper" "mike-hyper" "${TRIM_DATA_SHARE_PATHS:-}")"
+if [ -z "${SHARE_ROOT}" ]; then
+  echo "FATAL: data-share 目录不可用，请检查 config/resource" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+  exit 1
+fi
+mkdir -p "${SHARE_ROOT}/data" "${SHARE_ROOT}/mixplay/config" "${SHARE_ROOT}/mixplay/logs" "${SHARE_ROOT}/mixplay/run" || {
+  echo "FATAL: share 数据目录创建失败" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"; exit 1; }
+
+env_set() {
+  local key="$1" val="$2" tmp
+  [ -n "$val" ] || return 0
+  tmp="$(mktemp "${ENV_FILE}.XXXXXX")" || return 1
+  grep -v "^${key}=" "$ENV_FILE" 2>/dev/null > "$tmp" || true
+  printf '%s=%q\n' "$key" "$val" >> "$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"; chmod 600 "$ENV_FILE"
+}
+env_set MIXPLAY_PORT 18820
+
+# 默认接收目录：应用共享目录下的 share/（config/resource 已注册 mike-hyper/share）。
+# 创建失败不阻断安装，控制台里仍可重新选择并授权。
+SHARE_DIR="${SHARE_ROOT}/share"
+if mkdir -p "$SHARE_DIR" 2>/dev/null && [ -w "$SHARE_DIR" ]; then
+  env_set RECEIVE_DIR "$SHARE_DIR"
+  echo "receive dir default: ${SHARE_DIR}" >> "$LOG"
+else
+  echo "WARN: 默认接收目录不可写：${SHARE_DIR}，安装后请在控制台选择目录" >> "$LOG"
+fi
+
+# audio 组由 config/privilege 的 join-groups 声明；安装脚本无 root 权限，不要在这里 usermod。
+APP_USER="${TRIM_USERNAME:-mike-hyper}"
+if id -nG "$APP_USER" 2>/dev/null | tr ' ' '\n' | grep -qx audio; then
+  echo "audio group present: ${APP_USER}" >> "$LOG"
+else
+  echo "WARN: ${APP_USER} 暂未在 audio 组；若应用中心未应用 join-groups，MiPlay 将无法访问声卡（文件互传不受影响）" >> "$LOG"
+fi
+
+# 飞牛开放 API：加入 TrimApiUsers 组（组不存在则跳过，失败只 WARN 不阻断安装）。
+API_USER="${TRIM_USERNAME:-mike-hyper}"
+if getent group TrimApiUsers >/dev/null 2>&1; then
+  if id -nG "$API_USER" 2>/dev/null | tr ' ' '\n' | grep -qx TrimApiUsers; then
+    echo "TrimApiUsers: already present: ${API_USER}" >> "$LOG"
+  elif usermod -aG TrimApiUsers "$API_USER" >> "$LOG" 2>&1; then
+    echo "TrimApiUsers: added ${API_USER}" >> "$LOG"
+  else
+    echo "WARN: ${API_USER} 加入 TrimApiUsers 失败，飞牛目录选择/授权将不可用" >> "$LOG"
+  fi
+else
+  echo "WARN: 系统无 TrimApiUsers 组，跳过开放 API 加组" >> "$LOG"
+fi
+
+# MiPlay 自有配置：默认启用本机声卡播放，后续由控制台写 local_speaker.device。
+MPY_CFG="${SHARE_ROOT}/mixplay/config/config.json"
+if [ ! -f "$MPY_CFG" ]; then
+  DEVICE_NAME="$(hostname -s 2>/dev/null || hostname)"
+  (umask 077; printf '{"local_speaker":{"enabled":true,"airplay_name":"%s","device":"default","channel_mode":"stereo"}}\n' "$DEVICE_NAME" > "$MPY_CFG") \
+    || { echo "FATAL: 无法写入 MiPlay 配置 ${MPY_CFG}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"; exit 1; }
+fi
+echo "env written: ${ENV_FILE}" >> "$LOG"
+
+chmod -R a+rX "${TRIM_APPDEST}" 2>/dev/null || true
+echo "===== done =====" >> "$LOG"
+exit 0

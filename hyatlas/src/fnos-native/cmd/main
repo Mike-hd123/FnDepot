@@ -1,0 +1,339 @@
+#!/bin/bash
+# cmd/main — HyAtlas v4 (Go) 进程管理（v4.1.1-3 降权版）
+# 应用监听 TCP 19528 (loopback)；gateway sidecar 监听 APPDEST/app.sock 转 TCP（手机端 /app/mike-hyatlas 路由）
+# v4.1.1-3: 进程以专用用户运行（privilege username=hy-memory；installer 注入 TRIM_USERNAME）。
+#           root 调用时经 setpriv 降权拉起；以运行用户身份调用时直跑。数据/日志/pid 均落在该用户可写路径。
+set -u
+
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}"
+
+# ── share 根目录解析（4.7.3-2 合规修复）──────────────────────────────────────
+# ⚠️ 旧写法 APP_SHARE="$(dirname "${TRIM_DATA_SHARE_PATHS}")" 已被实测证伪：
+#    安装阶段 TRIM_DATA_SHARE_PATHS 是"尚未落卷"的占位路径（实测 /vol0/@appshare/<app>），
+#    dirname 得到 /vol0/@appshare，拼出的目录既不存在也建不动（权限拒绝 → 被吞掉 →
+#    静默失败：日志写 ready 但数据从没进 share）。这正是 hyatlas 两次"改名包后数据空"
+#    的根因，此前靠 shares 实体化自愈补丁兜着。
+# 正解（emby-in-one 1.4.4-9 已实测通过的两跳写法）：
+#    ① fnOS 自维护软链 /var/apps/<app>/shares/<name>（永远指向真实落卷位置）
+#    ② 退化用 TRIM_DATA_SHARE_PATHS 首段（${VAR%%:*}，不是 dirname），并显式跳过 /vol0/*。
+# 实测核对（2026-10-15 只读 ls/readlink）：本机 /var/apps/mike-hyatlas/shares -> /vol2/@appshare，
+#    故第①跳 /var/apps/mike-hyatlas/shares/hyatlas -> /vol2/@appshare/hyatlas，与现役数据实际
+#    所在路径**完全同一处**（go-data 子目录），不会触发数据搬家。
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _first _rp _vol _sz
+  # ① 只采信「shares 本身是软链」的这一跳：安装器把 shares 重建成实体目录时，那个目录
+  #    是系统盘上的全新空壳，路径存在但没货——旧写法据此返回，服务就指向空库（实测踩过）。
+  #    同时要求 realpath 落在数据卷 /volN 上，防止把 /var/apps 自身的实体目录当 share。
+  if [ -L "/var/apps/${_app}/shares" ]; then
+    _rp="$(readlink -f "/var/apps/${_app}/shares/${_name}" 2>/dev/null || true)"
+    case "${_rp}" in /vol[1-9]*) printf '%s\n' "${_rp}"; return 0 ;; esac
+  fi
+  # ② TRIM_DATA_SHARE_PATHS 首段（%%:*，不是 dirname），跳过未落卷的 /vol0/* 占位路径。
+  #    该值既可能是 share 父目录（/vol2/@appshare）也可能直接是 <app> 本体，两种形状都吃。
+  _first="${_paths%%:*}"
+  if [ -n "${_first}" ]; then
+    case "${_first}" in
+      /vol0/*) : ;;
+      */"${_name}") printf '%s\n' "${_first}"; return 0 ;;
+      *) if [ -d "${_first}/${_name}" ] || mkdir -p "${_first}/${_name}" 2>/dev/null; then
+           printf '%s\n' "${_first}/${_name}"; return 0
+         fi ;;
+    esac
+  fi
+  # ③ 救援：在已挂载卷里找「有货」的 share 本体（go-data/doc_index.json > 1MB 视为有货）。
+  #    用于 shares 被实体化、且安装器没给 TRIM_DATA_SHARE_PATHS 的场合——宁可找回真库，
+  #    也不要在系统盘上另起一个空库。
+  for _vol in /vol[1-9]*; do
+    [ -d "${_vol}/@appshare/${_name}/go-data" ] || continue
+    _sz=$(stat -c %s "${_vol}/@appshare/${_name}/go-data/doc_index.json" 2>/dev/null || echo 0)
+    [ -n "${_sz}" ] || _sz=0
+    if [ "${_sz}" -gt 1000000 ] 2>/dev/null; then
+      printf '%s\n' "${_vol}/@appshare/${_name}"; return 0
+    fi
+  done
+  return 1
+}
+
+# TRIM_SHARE_DIR 作为显式覆盖保留（迁移期手动指定用）；否则走两跳解析。
+_cov="${TRIM_SHARE_DIR:-}"
+if [ -n "${_cov}" ]; then
+  SHARE_ROOT="${_cov%/}/hyatlas"
+else
+  SHARE_ROOT="$(resolve_share_root mike-hyatlas hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
+fi
+# 都拿不到时退回 fnOS 维护的软链路径（比裸 /var/apps/mike-hyatlas/shares 更精确）
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyatlas/shares/hyatlas}"
+APP_SHARE="$(dirname "${SHARE_ROOT}")"
+# 数据落在 SHARE_ROOT 之下；子目录名沿用现役布局 go-data，避免把已有库搬错位置
+DATA_DIR="${SHARE_ROOT}/go-data"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}"
+LOG_FILE="${VAR_DIR}/panel.log"
+PID_FILE="${VAR_DIR}/panel.pid"
+GW_PID_FILE="${VAR_DIR}/gateway.pid"
+
+# ── 运行用户（install_callback 兜底保证存在；正常路径由 installer 注入 TRIM_USERNAME）──
+RUN_USER="${TRIM_USERNAME:-hy-memory}"
+
+# ── HOME/TMPDIR: ORT 推理缓存写 $HOME/.cache，必须落 VAR_DIR（不能写 /root）──
+export HOME="${VAR_DIR}/home"
+export TMPDIR="${VAR_DIR}/tmp"
+mkdir -p "$HOME" "$TMPDIR" 2>/dev/null || true
+chmod 700 "$TMPDIR" 2>/dev/null || true
+
+# ── 可写性自愈: 历史以 root 跑时遗留的 root 属主日志/pid 会卡住降权进程。
+# 以「运行用户」身份探测可写性（root 万能写，root 自测无意义），不可写即删除重建 ──
+for f in "$LOG_FILE" "${VAR_DIR}/gateway.log" "$PID_FILE" "$GW_PID_FILE"; do
+  [ -e "$f" ] || continue
+  if [ "$(id -u)" = "0" ] && [ -n "${RUN_UID:-}" ] && [ -n "${RUN_GID:-}" ]; then
+    if ! setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --init-groups test -w "$f" 2>/dev/null; then
+      rm -f "$f" 2>/dev/null || true
+    fi
+  else
+    [ -w "$f" ] || rm -f "$f" 2>/dev/null || true
+  fi
+done
+
+# ── 日志文件属主归一: root 身份下若日志不存在,重定向会以 root 建文件 → 下轮降权写不进。预先建好并归运行用户 ──
+for f in "$LOG_FILE" "${VAR_DIR}/gateway.log"; do
+  [ -e "$f" ] || : > "$f" 2>/dev/null || true
+  [ -n "${RUN_UID:-}" ] && [ -n "${RUN_GID:-}" ] && chown "${RUN_UID}:${RUN_GID}" "$f" 2>/dev/null || true
+done
+
+mkdir -p "${DATA_DIR}" "${VAR_DIR}" 2>/dev/null || true
+
+RUN_UID="$(id -u "$RUN_USER" 2>/dev/null || true)"
+RUN_GID="$(id -g "$RUN_USER" 2>/dev/null || true)"
+
+# as_user: 用 exec 保证 & 后台子 shell 直接变成目标进程（PID_FILE 记录的就是服务本身）
+as_user() {
+  if [ -n "${RUN_UID:-}" ] && [ "$(id -u)" = "$RUN_UID" ]; then
+    exec nohup "$@"
+  elif [ "$(id -u)" = "0" ] && [ -n "${RUN_UID:-}" ] && [ -n "${RUN_GID:-}" ]; then
+    exec nohup setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --init-groups --inh-caps=-all "$@"
+  else
+    echo "WARN: cannot drop privileges to ${RUN_USER} (uid=${RUN_UID:-} gid=${RUN_GID:-}), starting as $(id -un)" >&2
+    exec nohup "$@"
+  fi
+}
+
+is_running() {
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid=$(cat "$PID_FILE" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  # 兜底(2026-09-27)：as_user 里 exec 前的 & 子 shell 让 $! 记成已退出的过渡 PID，
+  # 导致 panel.pid 与真身 hyatlas-go 错位、status 误判停用。按进程名找回真身并回写校准。
+  local real
+  real=$(pgrep -x hyatlas-go 2>/dev/null | head -1)
+  if [ -n "$real" ]; then
+    echo "$real" > "$PID_FILE" 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+gw_running() {
+  [ -f "$GW_PID_FILE" ] && kill -0 "$(cat "$GW_PID_FILE" 2>/dev/null)" 2>/dev/null
+}
+
+stop_app() {
+  if is_running; then
+    pid=$(cat "$PID_FILE")
+    kill "$pid" 2>/dev/null
+    sleep 3
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+  fi
+}
+
+stop_gw() {
+  if [ -f "$GW_PID_FILE" ]; then
+    gwpid=$(cat "$GW_PID_FILE" 2>/dev/null)
+    if [ -n "$gwpid" ] && kill -0 "$gwpid" 2>/dev/null; then
+      kill "$gwpid" 2>/dev/null
+      sleep 1
+      kill -9 "$gwpid" 2>/dev/null || true
+    fi
+    rm -f "$GW_PID_FILE"
+  fi
+  rm -f "${APP_DIR}/app.sock" 2>/dev/null || true
+}
+
+case "${1:-}" in
+  start)
+    is_running && gw_running && exit 0
+    # ── 配置装载（v4.3.0 配置化）：优先级 shell 环境 > ${VAR_DIR}/env > 内置默认 ──
+    ENV_FILE="${VAR_DIR}/env"
+    if [ -f "$ENV_FILE" ]; then
+      # set -a: 文件内所有键自动 export 给子进程（server 只读环境变量；仅 source
+      # 不导出会让 HYATLAS_EMBED_KEY 等静默丢失——2026-10-08 401 事故根因）
+      set -a
+      # shellcheck disable=SC1090
+      . "$ENV_FILE"
+      set +a
+      # ── v5.0.0-2 安装向导配套：记录 env 文件里出现过的键 ──────────────────
+      # 语义变更：env 里写「KEY= 空值」= 用户显式选择留空，不再被下面的 ${VAR:-default}
+      # 兜底填回默认（bash 的 :- 对空字符串也回退 default，与用户意图相悖）。
+      # 典型场景：安装向导选 lite 模式 → install_callback 把 LLM 三项写成空值 →
+      # 旧逻辑会把 127.0.0.1:8081/flash 填回去，lite 的「LLM 不出机器」被架空。
+      # 兜底只对「env 完全没出现该键」的情况生效（保持 4.3.0 前的原有兼容行为）。
+      ENV_PRESENT="$(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" 2>/dev/null | sed 's/=$//' | sort -u)"
+      has_env_key() { printf '%s\n' "$ENV_PRESENT" | grep -qx "$1"; }
+    fi
+    # ── 旧键名兼容（4.2.0-4 时代 env 的别名，缺失才映射，不覆盖新键）──
+    [ -z "${HYATLAS_EMBED_KEY:-}" ]  && [ -n "${HYATLAS_EMBED_API_KEY:-}" ] && export HYATLAS_EMBED_KEY="$HYATLAS_EMBED_API_KEY"
+    [ -z "${HYATLAS_LLM_BASE:-}" ]   && [ -n "${HYATLAS_LLM_BASE_URL:-}" ]  && export HYATLAS_LLM_BASE="$HYATLAS_LLM_BASE_URL"
+    export HYATLAS_GO_HOST="${HYATLAS_GO_HOST:-127.0.0.1}"
+    export HYATLAS_GO_PORT="${HYATLAS_GO_PORT:-19528}"
+    export HYATLAS_GO_DATA="${HYATLAS_GO_DATA:-${DATA_DIR}}"
+
+    # ── 空壳库保护闸（v4.9.0-2）：最终生效的数据目录是空的，而别的卷上躺着有货的真库
+    #    → 拒绝启动。宁可不启动，也不能让服务在系统盘上另造空库、把面板与召回全变 0
+    #    （4.9.0-1 装机实测事故）。确实要用空库起（主动重置）就设 HYATLAS_ALLOW_EMPTY_START=on。
+    if [ "${HYATLAS_ALLOW_EMPTY_START:-}" != "on" ]; then
+      _live="$(readlink -f "${HYATLAS_GO_DATA}/doc_index.json" 2>/dev/null || true)"
+      _live_sz=$(stat -c %s "${_live:-/nonexistent}" 2>/dev/null || echo 0)
+      [ -n "${_live_sz}" ] || _live_sz=0
+      if [ "${_live_sz}" -lt 1000000 ] 2>/dev/null; then
+        _alt=""; _alt_sz=0
+        for _v in /vol[1-9]*; do
+          _cand="${_v}/@appshare/hyatlas/go-data/doc_index.json"
+          [ -f "${_cand}" ] || continue
+          _csz=$(stat -c %s "${_cand}" 2>/dev/null || echo 0)
+          [ -n "${_csz}" ] || _csz=0
+          if [ "${_csz}" -gt "${_alt_sz}" ] 2>/dev/null && [ "$(readlink -f "${_cand}")" != "${_live}" ]; then
+            _alt_sz="${_csz}"; _alt="${_cand}"
+          fi
+        done
+        if [ "${_alt_sz}" -gt 1000000 ] 2>/dev/null; then
+          _msg="FATAL: 数据目录 ${HYATLAS_GO_DATA} 是空壳（doc_index ${_live_sz}B），但 ${_alt} 有 ${_alt_sz}B 的真库。多半是 fnOS 把 /var/apps/mike-hyatlas/shares 重建成实体目录、路径解析被空目录骗过。修法：把该软链恢复成 -> /volN/@appshare（实体目录先 mv 留底，别删），或在 ${VAR_DIR}/env 里钉 HYATLAS_GO_DATA=<真库 go-data 路径>；确认要用空库启动则设 HYATLAS_ALLOW_EMPTY_START=on。"
+          echo "${_msg}" >&2
+          echo "$(date) ${_msg}" >> "${LOG_FILE}" 2>/dev/null || true
+          [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "${_msg}" > "${TRIM_TEMP_LOGFILE}"
+          exit 1
+        fi
+      fi
+    fi
+    # v4.3.0 抽取模式阶梯：lite/pro/ultra。非法值会 fatal 退出（防误配静默升级），
+    # 默认 ultra：与 fork 此前"每轮全层+图谱"行为最接近（L5/L6 改由慢路径产出）。
+    export HYATLAS_MODE="${HYATLAS_MODE:-ultra}"
+    [ -n "${HYATLAS_SYNC_EXTRACT:-}" ] && export HYATLAS_SYNC_EXTRACT
+    [ -n "${HYATLAS_CONSOLIDATE_EVERY:-}" ] && export HYATLAS_CONSOLIDATE_EVERY
+    [ -n "${HYATLAS_CONSOLIDATE_BATCH:-}" ] && export HYATLAS_CONSOLIDATE_BATCH
+    [ -n "${HYATLAS_RAW_RETENTION:-}" ] && export HYATLAS_RAW_RETENTION
+    # 本版本已移除本地向量模型：Embedding 必须是云端 OpenAI 兼容服务。
+    # 默认模型名：Embedding=BAAI/bge-m3，LLM=compress（仍可在应用设置覆盖）。
+    if [ -n "${HYATLAS_EMBED_BASE:-}" ] && [ -z "${HYATLAS_EMBED_MODEL:-}" ]; then
+      export HYATLAS_EMBED_MODEL="BAAI/bge-m3"
+    fi
+    if [ -n "${HYATLAS_LLM_BASE:-}" ] && [ -z "${HYATLAS_LLM_MODEL:-}" ]; then
+      export HYATLAS_LLM_MODEL="compress"
+    fi
+    if [ -z "${HYATLAS_EMBED_BASE:-}" ] || [ "${HYATLAS_EMBED_BASE}" = "bge" ] || [ -z "${HYATLAS_EMBED_MODEL:-}" ]; then
+      _msg="FATAL: 本版本已移除本地向量模型，必须在应用设置配置云端 Embedding（HYATLAS_EMBED_BASE / HYATLAS_EMBED_MODEL / HYATLAS_EMBED_KEY）"
+      echo "$_msg" >> "$LOG_FILE"
+      [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "$_msg" > "${TRIM_TEMP_LOGFILE}"
+      exit 1
+    fi
+    # fork L7 防膨胀旋钮默认（详见 server.go promoteExtraction / handleSearch）
+    export HYATLAS_L7_DEDUP_THRESHOLD="${HYATLAS_L7_DEDUP_THRESHOLD:-0.80}"
+    export HYATLAS_L7_MAX="${HYATLAS_L7_MAX:-100}"
+    export HYATLAS_TOUCH_MIN_SCORE="${HYATLAS_TOUCH_MIN_SCORE:-0.72}"
+    # ── LLM：v4.3.0 起 BASE/MODEL/KEY 三项必须齐才调抽取（无内置默认端点）。
+    # ── LLM：v4.3.0 起 BASE/MODEL/KEY 三项必须齐才调抽取（无内置默认端点）。
+    #    v5.0.0-2 起：env 文件里显式写了「KEY= 空值」= 用户选择留空，不再兜底填回
+    #    127.0.0.1:8081/flash（安装向导 lite 模式依赖此语义，见上方 has_env_key）。
+    #    仅当 env 完全没出现该键时才用本机 Octopus 兜底（本机装机向后兼容）。
+    #    注意：env 里写了空值时，HAS_KEY 变量已捕获该事实——用 ${VAR+set} 判「env
+    #    是否写过」，空值 + 写过 = 保持空；未写 + 未设 shell 环境 = 才走默认。
+    if ! has_env_key HYATLAS_LLM_BASE; then
+      export HYATLAS_LLM_BASE="${HYATLAS_LLM_BASE:-http://127.0.0.1:8081/v1}"
+    fi
+    if ! has_env_key HYATLAS_LLM_MODEL; then
+      export HYATLAS_LLM_MODEL="${HYATLAS_LLM_MODEL:-flash}"
+    fi
+    if [ -z "${HYATLAS_LLM_KEY:-}" ]; then
+      # 兜底迁移：现役 v3 配置 llm.api_key → Octopus 通道1 master key
+      V3_JSON="${SHARE_ROOT}/config/hy_memory.json"
+      if [ -f "$V3_JSON" ]; then
+        HYATLAS_LLM_KEY=$(python3 -c "import json;print(json.load(open('$V3_JSON')).get('llm',{}).get('api_key',''))" 2>/dev/null)
+        V3_MODEL=$(python3 -c "import json;print(json.load(open('$V3_JSON')).get('llm',{}).get('model',''))" 2>/dev/null)
+        # v3 显式配置过 model 时尊重 v3
+        [ -n "${V3_MODEL:-}" ] && [ ! -f "$ENV_FILE" ] && HYATLAS_LLM_MODEL="$V3_MODEL"
+      fi
+      if [ -z "${HYATLAS_LLM_KEY:-}" ]; then
+        # ── 跨应用兜底：从 Octopus 的 data.db 取 master_key ──────────────────────
+        # ⚠️ 耦合点（4.7.3-2 记录）：这里读写的是**别的应用**的数据，不是 hyatlas 自己的。
+        #    另一个任务正在把 octopus 的 data.db 迁进它自己的 data-share，届时老路径
+        #    /vol1/@appdata/octopus/data.db 会消失。故改为两处都试：
+        #      ① octopus 的 data-share 路径（迁移后的新家）
+        #      ② TRIM_DATA_SHARE_PATHS 之外常见的 share 位置（/var/apps/octopus/shares/octopus）
+        #      ③ 老 @appdata 位置（迁移前/未迁移时的现役位置）
+        #    全部失败则保持 KEY 为空（LLM 判 unconfigured），不影响应用启动与本地向量召回。
+        #    只记路径与命中与否，绝不打印 key 本身。
+        OCT_DB=""
+        for _c in \
+          "/var/apps/octopus/shares/octopus/data.db" \
+          "/vol1/@appshare/octopus/data.db" \
+          "/vol2/@appshare/octopus/data.db" \
+          "${OCTOPUS_DB_PATH:-}" \
+          "${TRIM_PKGVAR:-/vol1/@appdata/octopus}/data.db" \
+          "/vol1/@appdata/octopus/data.db" \
+          "/vol2/@appdata/octopus/data.db" ; do
+          [ -n "${_c}" ] || continue
+          if [ -f "${_c}" ]; then OCT_DB="${_c}"; break; fi
+        done
+        if [ -n "${OCT_DB}" ]; then
+          HYATLAS_LLM_KEY=$(sqlite3 "${OCT_DB}" "SELECT value FROM settings WHERE key='master_key' LIMIT 1;" 2>/dev/null)
+          if [ -n "${HYATLAS_LLM_KEY:-}" ]; then
+            echo "llm key fallback: octopus master_key read from ${OCT_DB}" >> "$LOG_FILE" 2>/dev/null || true
+          fi
+        fi
+      fi
+    fi
+    export HYATLAS_LLM_KEY="${HYATLAS_LLM_KEY:-}"
+    export HYATLAS_LLM_KEY_FILE="${HYATLAS_LLM_KEY_FILE:-}"
+    LLM_BASE="$HYATLAS_LLM_BASE"
+
+    if ! is_running; then
+      as_user "${APP_DIR}/hyatlas-go" >> "$LOG_FILE" 2>&1 &
+      echo $! > "$PID_FILE"
+      sleep 2
+      if ! is_running; then
+        echo "HyAtlas start failed" >&2
+        [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "HyAtlas 启动失败，查看日志：${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"
+        stop_gw
+        exit 1
+      fi
+    fi
+
+    if ! gw_running; then
+      GATEWAY_SOCK_PATH="${APP_DIR}/app.sock" \
+      GATEWAY_BACKEND_PORT="${HYATLAS_GO_PORT:-19528}" \
+      GATEWAY_PID_FILE="$GW_PID_FILE" \
+        as_user python3 "${APP_DIR}/gateway/gateway_proxy.py" >> "${VAR_DIR}/gateway.log" 2>&1 &
+      sleep 1
+      if ! gw_running || [ ! -S "${APP_DIR}/app.sock" ]; then
+        echo "gateway sidecar start failed" >&2
+        [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "网关 sidecar 启动失败，查看日志：${VAR_DIR}/gateway.log" > "${TRIM_TEMP_LOGFILE}"
+        stop_app
+        exit 1
+      fi
+    fi
+
+    echo "HyAtlas started on port ${HYATLAS_GO_PORT:-19528} (user: ${RUN_USER}, gateway socket: ${APP_DIR}/app.sock, data: ${DATA_DIR}, llm: ${LLM_BASE})"
+    ;;
+  stop)
+    stop_gw
+    stop_app
+    ;;
+  status)
+    is_running && exit 0 || exit 3
+    ;;
+  *)
+    exit 0
+    ;;
+esac

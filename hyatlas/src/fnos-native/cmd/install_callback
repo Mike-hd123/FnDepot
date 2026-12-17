@@ -1,0 +1,277 @@
+#!/bin/bash
+# 安装后置（v4.7.3-2 合规修复版）：以 root 跑（privilege run-as:root + username 声明）
+# 职责：运行用户兜底 + share 路径两跳解析 + 幂等迁移 + 数据/运行时/模型属主与可读性修复
+set -u
+LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/install.log"
+mkdir -p "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}"
+echo "===== install_callback $(date) =====" > "$LOG"
+
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}"
+
+# ── share 根目录：官方两跳解析（与 cmd/main 逐字同款，禁止 source 兄弟文件）──
+# 旧写法 dirname "${TRIM_DATA_SHARE_PATHS}" 在安装阶段拿到未落卷占位路径 /vol0/@appshare/<app>，
+# 拼出的目录建不动 → 静默失败。两跳：① fnOS 维护软链 /var/apps/<app>/shares/<name>
+# ② TRIM_DATA_SHARE_PATHS 首段（%%:*，不是 dirname），并跳过 /vol0/*。
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _first _rp _vol _sz
+  # ① 只采信「shares 本身是软链」的这一跳：安装器把 shares 重建成实体目录时，那个目录
+  #    是系统盘上的全新空壳，路径存在但没货——旧写法据此返回，服务就指向空库（实测踩过）。
+  #    同时要求 realpath 落在数据卷 /volN 上，防止把 /var/apps 自身的实体目录当 share。
+  if [ -L "/var/apps/${_app}/shares" ]; then
+    _rp="$(readlink -f "/var/apps/${_app}/shares/${_name}" 2>/dev/null || true)"
+    case "${_rp}" in /vol[1-9]*) printf '%s\n' "${_rp}"; return 0 ;; esac
+  fi
+  # ② TRIM_DATA_SHARE_PATHS 首段（%%:*，不是 dirname），跳过未落卷的 /vol0/* 占位路径。
+  #    该值既可能是 share 父目录（/vol2/@appshare）也可能直接是 <app> 本体，两种形状都吃。
+  _first="${_paths%%:*}"
+  if [ -n "${_first}" ]; then
+    case "${_first}" in
+      /vol0/*) : ;;
+      */"${_name}") printf '%s\n' "${_first}"; return 0 ;;
+      *) if [ -d "${_first}/${_name}" ] || mkdir -p "${_first}/${_name}" 2>/dev/null; then
+           printf '%s\n' "${_first}/${_name}"; return 0
+         fi ;;
+    esac
+  fi
+  # ③ 救援：在已挂载卷里找「有货」的 share 本体（go-data/doc_index.json > 1MB 视为有货）。
+  #    用于 shares 被实体化、且安装器没给 TRIM_DATA_SHARE_PATHS 的场合——宁可找回真库，
+  #    也不要在系统盘上另起一个空库。
+  for _vol in /vol[1-9]*; do
+    [ -d "${_vol}/@appshare/${_name}/go-data" ] || continue
+    _sz=$(stat -c %s "${_vol}/@appshare/${_name}/go-data/doc_index.json" 2>/dev/null || echo 0)
+    [ -n "${_sz}" ] || _sz=0
+    if [ "${_sz}" -gt 1000000 ] 2>/dev/null; then
+      printf '%s\n' "${_vol}/@appshare/${_name}"; return 0
+    fi
+  done
+  return 1
+}
+
+# 失败要用户看得见（TRIM_TEMP_LOGFILE 在 install_callback 中有效）
+die() {
+  echo "FATAL: $1" >&2
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "FATAL: $1" > "${TRIM_TEMP_LOGFILE}"
+  exit 1
+}
+
+_cov="${TRIM_SHARE_DIR:-}"
+if [ -n "${_cov}" ]; then
+  SHARE_ROOT="${_cov%/}/hyatlas"
+else
+  SHARE_ROOT="$(resolve_share_root mike-hyatlas hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
+fi
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyatlas/shares/hyatlas}"
+APP_SHARE="$(dirname "${SHARE_ROOT}")"
+DATA_DIR="${SHARE_ROOT}/go-data"
+RUN_USER="${TRIM_USERNAME:-hy-memory}"
+RUN_GROUP="${TRIM_GROUPNAME:-hy-memory}"
+
+# 0) 运行用户兜底（正常路径由 fnOS 安装器按 privilege username 建户并注入 TRIM_USERNAME）
+if ! id "$RUN_USER" >/dev/null 2>&1; then
+  getent group "$RUN_GROUP" >/dev/null 2>&1 || groupadd "$RUN_GROUP" 2>/dev/null || true
+  useradd --system --no-create-home -g "$RUN_GROUP" -s /usr/sbin/nologin "$RUN_USER" 2>/dev/null || true
+fi
+if ! id "$RUN_USER" >/dev/null 2>&1; then
+  echo "FATAL: run user ${RUN_USER} missing and auto-create failed" >> "$LOG"
+  die "运行用户 ${RUN_USER} 不存在且自动创建失败"
+fi
+RUN_GRP="$(id -gn "$RUN_USER" 2>/dev/null || echo "$RUN_GROUP")"
+
+# 1) 数据目录 + 属主（历史 root 属主文件一并归还，防降权后写失败）
+mkdir -p "${DATA_DIR}" || die "无法创建 share 数据目录 ${DATA_DIR}（share 权限不足）"
+chown -R "${RUN_USER}:${RUN_GRP}" "${DATA_DIR}" 2>/dev/null || true
+echo "data dir ready: ${DATA_DIR} (share root ${SHARE_ROOT}, owner ${RUN_USER})" >> "$LOG"
+
+# 1a) shares 软链存在性校验（保留历史兜底，改为不破坏性的两跳之上的校验）：
+#     历史背景：安装/升级期 fnOS 安装器曾把 /var/apps/mike-hyatlas/shares 重建为实体目录，
+#     应用随即读到空壳、真库留在 appshare（4.1.1-4 改名包后数据空过两次）。
+#     现在主路径解析已改成读这条软链本身（两跳第①跳），所以软链状态必须显式核对：
+#       - 软链正常            → 只记录指向，什么都不动（常态）
+#       - 软链缺失/被换成实体 → 才走自愈（实体目录先 mv 留底，绝不 rm）
+#     保守保留原因：两跳解析的可用性依赖这条软链；它一旦被安装器重建为实体目录，
+#     解析会落到"实体空目录"上而不报错。这条校验是唯一能发现该故障并补救的闸门，
+#     且它本身是幂等 + 不破坏性的（有 bak、不删数据），保留成本低、失效代价高。
+SHARES_LINK="/var/apps/mike-hyatlas/shares"
+# SHARE_SRC 必须来自「加固后的解析结果」，不能用早先在实体目录上算出来的路径：
+# 旧写法 SHARE_SRC="${APP_SHARE}" 在 shares 被实体化时恰好等于 SHARES_LINK 自身，
+# 于是 ln -sfn 建出 shares -> /var/apps/mike-hyatlas/shares 的**自指软链**（4.9.0-1 实测）。
+SHARE_SRC="$(dirname "${SHARE_ROOT}")"
+heal_shares_link() {
+  local _src="$1"
+  case "${_src}" in
+    ""|"${SHARES_LINK}")
+      echo "FATAL: 拒绝自愈——share 父目录解析为 '${_src}'（等于软链自身会造出空壳库）" >> "$LOG"
+      return 1 ;;
+  esac
+  case "${_src}" in
+    /vol[1-9]*) : ;;
+    *) echo "FATAL: 拒绝自愈——share 父目录 '${_src}' 不在数据卷 /volN 上" >> "$LOG"; return 1 ;;
+  esac
+  mkdir -p "${_src}/hyatlas/go-data" 2>/dev/null || true
+  if ln -sfn "${_src}" "${SHARES_LINK}"; then
+    echo "healed: ${SHARES_LINK} -> ${_src} (share root now: $(readlink -f "${SHARES_LINK}/hyatlas" 2>/dev/null))" >> "$LOG"
+    return 0
+  fi
+  echo "FATAL: ln -sfn ${_src} ${SHARES_LINK} 失败（权限或只读卷）" >> "$LOG"
+  return 1
+}
+if [ -L "${SHARES_LINK}" ]; then
+  echo "shares symlink ok -> $(readlink "${SHARES_LINK}") (resolved share root: ${SHARE_ROOT})" >> "$LOG"
+elif [ -e "${SHARES_LINK}" ]; then
+  echo "WARN: shares is NOT a symlink (type: $(stat -c %F "${SHARES_LINK}" 2>/dev/null || echo unknown)), healing" >> "$LOG"
+  # 实体目录移开留底（不直接 rm：里面可能有升级间隙的新写入），只保留最近 2 份
+  BAK="${SHARES_LINK}.entity-bak-$(date +%Y%m%d%H%M%S)"
+  if mv "${SHARES_LINK}" "${BAK}" 2>/dev/null; then
+    echo "moved entity dir aside: ${BAK} (若其中有新写入数据，从该目录找回)" >> "$LOG"
+    ls -1dt "${SHARES_LINK}".entity-bak-* 2>/dev/null | tail -n +3 | xargs -r rm -rf
+    heal_shares_link "${SHARE_SRC}" || true
+  else
+    echo "FATAL: cannot move entity shares dir aside (数据仍在 ${SHARE_SRC}/hyatlas)" >> "$LOG"
+  fi
+else
+  echo "shares link missing（新装或安装器未建链），按解析结果建链" >> "$LOG"
+  heal_shares_link "${SHARE_SRC}" || true
+fi
+
+# heal 之后复核：SHARE_ROOT/DATA_DIR 必须落在数据卷上，否则按刚建好的软链重新解析。
+case "${SHARE_ROOT}" in
+  /vol[1-9]*) : ;;
+  *)
+    _lr="$(readlink -f "${SHARES_LINK}" 2>/dev/null || true)"
+    if [ -n "${_lr}" ]; then
+      SHARE_ROOT="${_lr%/}/hyatlas"; APP_SHARE="${_lr}"; DATA_DIR="${SHARE_ROOT}/go-data"
+      echo "post-heal re-resolve: share_root=${SHARE_ROOT} data_dir=${DATA_DIR}" >> "$LOG"
+    fi ;;
+esac
+mkdir -p "${DATA_DIR}" 2>/dev/null || true
+chown -R "${RUN_USER}:${RUN_GRP}" "${SHARE_ROOT}" 2>/dev/null || true
+
+# 1a-2) 幂等不覆盖迁移（配方 C）：只在 share 目标为空时从老位置 cp -a，源保留不删
+#       老位置 = @appdata（TRIM_PKGVAR）与 @appcenter（TRIM_APPDEST）下的历史数据目录。
+MIG_LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/migrate.log"
+if [ -z "$(ls -A "${DATA_DIR}" 2>/dev/null)" ]; then
+  for OLD in \
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/go-data" \
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}/go-data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}/data" ; do
+    if [ -d "$OLD" ] && [ -n "$(ls -A "$OLD" 2>/dev/null)" ]; then
+      if cp -a "$OLD/." "${DATA_DIR}/" 2>/dev/null; then
+        echo "$(date) migrated: $OLD -> ${DATA_DIR} (source kept)" >> "$MIG_LOG" 2>/dev/null || true
+        echo "migrated old data: $OLD -> ${DATA_DIR}" >> "$LOG"
+        break
+      else
+        echo "$(date) migrate FAILED: $OLD" >> "$MIG_LOG" 2>/dev/null || true
+      fi
+    fi
+  done
+  chown -R "${RUN_USER}:${RUN_GRP}" "${DATA_DIR}" 2>/dev/null || true
+  echo "migrate pass done (target was empty)" >> "$LOG"
+else
+  echo "share data dir not empty, migration skipped (no overwrite)" >> "$LOG"
+fi
+
+# 1b) 运行时目录/文件（日志、pid、HOME、TMPDIR）属主归还
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}"
+chown -R "${RUN_USER}:${RUN_GRP}" "${VAR_DIR}" 2>/dev/null || true
+mkdir -p "${VAR_DIR}/home" "${VAR_DIR}/tmp" 2>/dev/null || true
+chown "${RUN_USER}:${RUN_GRP}" "${VAR_DIR}/home" "${VAR_DIR}/tmp" 2>/dev/null || true
+chmod 700 "${VAR_DIR}/tmp" 2>/dev/null || true
+
+# 2) 二进制可执行
+chmod 755 "${APP_DIR}/hyatlas-go" 2>/dev/null || true
+echo "binary ready: ${APP_DIR}/hyatlas-go" >> "$LOG"
+
+# 3) 网关 sidecar 可读可执行
+if [ -f "${APP_DIR}/gateway/gateway_proxy.py" ]; then
+  chmod 755 "${APP_DIR}/gateway" 2>/dev/null || true
+  chmod 644 "${APP_DIR}/gateway/gateway_proxy.py" 2>/dev/null || true
+  echo "gateway sidecar ready" >> "$LOG"
+else
+  echo "WARN: gateway_proxy.py missing in APPDEST" >> "$LOG"
+fi
+
+# 4) env 文件首建（v5.0.0-2 安装向导版）：从包内模板生成，再按安装向导的选择覆写。
+#    已存在不动（升级保留用户配置，与历史行为一致）。
+#    向导字段（fnOS 以环境变量同名注入本脚本）：
+#      HYATLAS_MODE        lite/pro/ultra（radio，必选，默认 ultra）
+#      wizard_port         服务端口（默认 19528）
+#      HYATLAS_EMBED_*     BASE/MODEL/KEY —— 必填（本版本已移除本地向量模型）
+#      HYATLAS_LLM_*       BASE/MODEL/KEY —— pro/ultra 可填；lite 留空
+#    语义：
+#      • lite        → MODE=lite，LLM 三项显式留空；向量仍走云端 Embedding。
+#      • pro/ultra   → MODE + LLM 三项按向导值写死；三项缺失不阻断安装，启动后 status
+#                      报 llm=unconfigured，用户可改 env 或在应用设置补全。
+#      • Embedding   → Base/Model 必填；缺失直接让安装失败并写 TRIM_TEMP_LOGFILE。
+ENV_F="${VAR_DIR}/env"
+TPL="${APP_DIR}/env.example"
+wiz_set_env() {
+  # wiz_set_env <KEY> <VALUE> <描述>：值非空才写入 env（sed 精确替换该键的首个赋值行）
+  local _k="$1" _v="$2" _d="$3"
+  [ -n "${_v}" ] || { echo "wizard: ${_k} 留空，跳过 (${_d})" >> "$LOG"; return 0; }
+  # 值里不该有换行；有 | 等字符时用备用分隔符，双保险替换
+  if grep -qE "^${_k}=" "$ENV_F"; then
+    sed -i "s|^${_k}=.*|${_k}=${_v}|" "$ENV_F" \
+      || echo "WARN: wizard 覆写 ${_k} 失败" >> "$LOG"
+    echo "wizard: ${_k}=${_v} (${_d})" >> "$LOG"
+  else
+    printf '%s=%s\n' "${_k}" "${_v}" >> "$ENV_F"
+    echo "wizard: ${_k} 追加=${_v} (${_d})" >> "$LOG"
+  fi
+}
+wiz_clear_env() {
+  # wiz_clear_env <KEY> <描述>：把该键的值清空（写成 KEY= 空值，行保留便于用户后补）
+  local _k="$1" _d="$2"
+  if grep -qE "^${_k}=" "$ENV_F"; then
+    sed -i "s|^${_k}=.*|${_k}=|" "$ENV_F"
+    echo "wizard: ${_k} 置空 (${_d})" >> "$LOG"
+  fi
+}
+if [ ! -f "$ENV_F" ] && [ -f "$TPL" ]; then
+  cp "$TPL" "$ENV_F"
+  chown "${RUN_USER}:${RUN_GRP}" "$ENV_F" 2>/dev/null || true
+  chmod 600 "$ENV_F" 2>/dev/null || true
+  # ── 模式（radio 必选；兜底 ultra 与模板一致）──
+  WIZ_MODE="${HYATLAS_MODE:-ultra}"
+  case "${WIZ_MODE}" in
+    lite|pro|ultra) : ;;
+    *) WIZ_MODE="ultra"; echo "WARN: HYATLAS_MODE 向导值非法(${HYATLAS_MODE:-空})，回退 ultra" >> "$LOG" ;;
+  esac
+  wiz_set_env "HYATLAS_MODE" "${WIZ_MODE}" "抽取模式"
+
+  # ── 服务端口 ──
+  WIZ_PORT="${wizard_port:-19528}"
+  case "${WIZ_PORT}" in
+    ''|*[!0-9]*) die "服务端口非法：${WIZ_PORT}" ;;
+  esac
+  if [ "${WIZ_PORT}" -lt 1 ] || [ "${WIZ_PORT}" -gt 65535 ]; then
+    die "服务端口超出范围：${WIZ_PORT}"
+  fi
+  wiz_set_env "HYATLAS_GO_PORT" "${WIZ_PORT}" "服务端口"
+
+  # ── 云端向量（本版本不再打包本地模型）──
+  if [ -z "${HYATLAS_EMBED_BASE:-}" ] || [ -z "${HYATLAS_EMBED_MODEL:-}" ]; then
+    die "必须配置云端 Embedding：HYATLAS_EMBED_BASE / HYATLAS_EMBED_MODEL"
+  fi
+  wiz_set_env "HYATLAS_EMBED_BASE"  "${HYATLAS_EMBED_BASE}"  "云端 Embedding Base URL"
+  wiz_set_env "HYATLAS_EMBED_MODEL" "${HYATLAS_EMBED_MODEL:-BAAI/bge-m3}" "云端 Embedding Model"
+  wiz_set_env "HYATLAS_EMBED_KEY"   "${HYATLAS_EMBED_KEY:-}" "云端 Embedding Key"
+
+  if [ "${WIZ_MODE}" = "lite" ]; then
+    # lite：LLM 三项显式清空——不调 LLM
+    wiz_clear_env "HYATLAS_LLM_BASE"  "lite 模式 LLM Base"
+    wiz_clear_env "HYATLAS_LLM_MODEL" "lite 模式 LLM Model"
+    wiz_clear_env "HYATLAS_LLM_KEY"   "lite 模式 LLM Key"
+  else
+    # pro/ultra：LLM 三项按向导值写死（空值跳过；三项不齐由 status 报 unconfigured）
+    wiz_set_env "HYATLAS_LLM_BASE"  "${HYATLAS_LLM_BASE:-}"  "LLM Base URL"
+    wiz_set_env "HYATLAS_LLM_MODEL" "${HYATLAS_LLM_MODEL:-compress}" "LLM Model"
+    wiz_set_env "HYATLAS_LLM_KEY"   "${HYATLAS_LLM_KEY:-}"   "LLM Key"
+  fi
+  echo "env created from template + wizard: $ENV_F (mode=${WIZ_MODE})" >> "$LOG"
+else
+  [ -f "$ENV_F" ] && echo "env exists, untouched: $ENV_F (升级不覆盖)" >> "$LOG"
+fi
+
+echo "===== done (run-as ${RUN_USER}) =====" >> "$LOG"
+exit 0

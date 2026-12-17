@@ -1,0 +1,306 @@
+"""Lifecycle wrapper around the external Rust ``miplay-bridge`` binary.
+
+This module does not implement MiPlay discovery, pairing or encryption: it
+launches the native adapter, supplies a stable receiver identity, accepts raw
+PCM on a local TCP socket, and forwards JSON events parsed from stdout.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+log = logging.getLogger("miplay_core.receiver")
+
+
+def _random_hex(length: int) -> str:
+    return secrets.token_hex((length + 1) // 2)[:length]
+
+
+def _uuid_like() -> str:
+    parts = [_random_hex(n) for n in (8, 4, 4, 4, 12)]
+    return "-".join(parts)
+
+
+def load_or_create_identity(path: str | os.PathLike[str]) -> dict[str, str]:
+    """Keep discovery IDs stable across restarts (phone routes stay valid)."""
+    p = Path(path)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        identity = {
+            "idm_instance_id": str(data.get("idm_instance_id", "")).strip(),
+            "lyra_instance_id": str(data.get("lyra_instance_id", "")).strip().upper(),
+            "media_device_id": str(data.get("media_device_id", "")).strip(),
+        }
+        if all(identity.values()):
+            return identity
+    except Exception:
+        pass
+    identity = {
+        "idm_instance_id": _uuid_like(),
+        "lyra_instance_id": _random_hex(8).upper(),
+        "media_device_id": _uuid_like(),
+    }
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(identity, indent=2), encoding="utf-8")
+    tmp.replace(p)
+    return identity
+
+
+def find_bridge_binary(explicit: str = "") -> str | None:
+    """Resolve the native adapter without ever rebuilding it."""
+    candidates: list[str] = []
+    for value in (explicit, os.environ.get("MIKE_MIPLAY_BRIDGE_BIN"),
+                  os.environ.get("MIXPLAY_MIPLAY_BRIDGE_BIN")):
+        if value:
+            candidates.append(value)
+    for name in ("miplay-bridge", "miplay-rust-bridge"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    project_root = Path(__file__).resolve().parents[2]
+    for base in (project_root / "mixplay", Path("/usr/local/apps/@appcenter/mike-hyper/mixplay")):
+        for ver in ("python3.12", "python3.11"):
+            candidates.append(str(
+                base / ".venv" / "lib" / ver / "site-packages" / "mixplay" /
+                "bin" / "miplay-bridge"
+            ))
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+class MiPlayReceiver:
+    """Start/stop the bridge and stream its PCM into ``on_audio_frame``."""
+
+    def __init__(self, cfg: Any,
+                 on_audio_frame: Callable[[bytes], None] | None = None,
+                 on_event: Callable[[dict[str, Any]], None] | None = None):
+        self.cfg = cfg
+        self.on_audio_frame = on_audio_frame
+        self.on_event = on_event
+        self.bin_path = find_bridge_binary(getattr(cfg, "bridge_bin", ""))
+        self._proc: asyncio.subprocess.Process | None = None
+        self._pcm_server: asyncio.AbstractServer | None = None
+        self._pcm_port = 0
+        self._tasks: list[asyncio.Task] = []
+        self._running = False
+        self._connected = False
+        self._bytes = 0
+        self._frames = 0
+        self._last_error = ""
+        self._last_frame_at = 0.0
+        self.last_event: dict[str, Any] = {}
+        self.playback_state = "idle"
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    async def start(self) -> bool:
+        if self._running:
+            return True
+        if not self.bin_path:
+            self._last_error = "miplay-bridge binary not found"
+            log.error("%s (set bridge_bin or MIKE_MIPLAY_BRIDGE_BIN)", self._last_error)
+            return False
+        try:
+            identity = load_or_create_identity(self.cfg.identity_path)
+            self._pcm_server = await asyncio.start_server(
+                self._handle_pcm_client, self.cfg.pcm_host, self.cfg.pcm_port
+            )
+            self._pcm_port = self._pcm_server.sockets[0].getsockname()[1]
+            cmd = [
+                self.bin_path,
+                "--name", self.cfg.device_name,
+                "--expected-ip", self.cfg.host,
+                "--pcm-port", str(self._pcm_port),
+                "--pcm-host", self.cfg.pcm_host,
+                "--idm-instance-id", identity["idm_instance_id"],
+                "--lyra-instance-id", identity["lyra_instance_id"],
+                "--media-device-id", identity["media_device_id"],
+            ]
+            if getattr(self.cfg, "interface_name", ""):
+                cmd += ["--interface-name", self.cfg.interface_name]
+            log.info("starting miplay-bridge on pcm %s:%d (name=%s)",
+                     self.cfg.pcm_host, self._pcm_port, self.cfg.device_name)
+            self._running = True
+            self._last_error = ""
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=16 * 1024 * 1024,
+                start_new_session=(sys.platform != "win32"),
+            )
+            self._tasks = [
+                asyncio.create_task(self._read_stdout()),
+                asyncio.create_task(self._read_stderr()),
+            ]
+            return True
+        except Exception as exc:
+            self._last_error = f"start failed: {type(exc).__name__}: {exc}"
+            log.error("%s", self._last_error)
+            await self.stop()
+            return False
+
+    async def _handle_pcm_client(self, reader: asyncio.StreamReader,
+                                 writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        log.info("miplay-bridge PCM connected from %s", peer)
+        self._connected = True
+        try:
+            while self._running:
+                chunk = await reader.read(self.cfg.pcm_chunk_bytes)
+                if not chunk:
+                    break
+                self._bytes += len(chunk)
+                self._frames += 1
+                self._last_frame_at = time.monotonic()
+                if self.on_audio_frame:
+                    self.on_audio_frame(chunk)
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            self._last_error = f"pcm stream: {exc}"
+            log.warning("PCM stream error: %s", exc)
+        finally:
+            self._connected = False
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.1)
+            except Exception:
+                pass
+            log.info("miplay-bridge PCM disconnected from %s", peer)
+
+    async def _read_stdout(self) -> None:
+        if not self._proc or not self._proc.stdout:
+            return
+        while self._running:
+            try:
+                line = await self._proc.stdout.readline()
+                if not line:
+                    break
+                event = json.loads(line.decode("utf-8", "ignore").strip() or "{}")
+                if not event:
+                    continue
+                self.last_event = event
+                name = str(event.get("event") or event.get("type") or "")
+                if name in ("stream_started", "playback_state"):
+                    self.playback_state = (
+                        "playing" if name == "stream_started" or event.get("playing")
+                        else "paused"
+                    )
+                elif name in ("stream_stopped", "media_channel_closed"):
+                    self.playback_state = "stopped"
+                elif name == "error":
+                    self._last_error = str(event.get("message") or "bridge error")
+                    log.error("miplay-bridge: %s", self._last_error)
+                elif name == "bridge_ready":
+                    log.info("miplay-bridge ready: %s", event.get("name", self.cfg.device_name))
+                if self.on_event:
+                    self.on_event(event)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log.debug("bridge stdout ignored: %s", exc)
+        if self._running:
+            rc = getattr(self._proc, "returncode", None)
+            self._last_error = f"bridge exited unexpectedly (rc={rc})"
+            log.error("%s — check control port %s", self._last_error,
+                      getattr(self.cfg, "control_port", 8899))
+
+    async def _read_stderr(self) -> None:
+        if not self._proc or not self._proc.stderr:
+            return
+        while self._running:
+            line = await self._proc.stderr.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", "ignore").strip()
+            if text:
+                log.debug("miplay-bridge stderr: %s", text[:300])
+
+    async def _send_command(self, payload: dict[str, Any]) -> bool:
+        if not self._proc or not self._proc.stdin or self._proc.returncode is not None:
+            return False
+        try:
+            self._proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await self._proc.stdin.drain()
+            return True
+        except Exception as exc:
+            log.warning("bridge command failed: %s", type(exc).__name__)
+            return False
+
+    async def control(self, action: str, position_ms: int | None = None) -> bool:
+        payload: dict[str, Any] = {"command": action}
+        if position_ms is not None:
+            payload["position_ms"] = position_ms
+        return await self._send_command(payload)
+
+    async def set_volume(self, percent: int) -> bool:
+        return await self._send_command(
+            {"command": "set_volume", "percent": max(0, min(100, int(percent)))}
+        )
+
+    async def stop(self) -> None:
+        was_running = self._running
+        self._running = False
+        for task in self._tasks:
+            task.cancel()
+        self._tasks.clear()
+        if self._proc:
+            try:
+                if self._proc.stdin and not self._proc.stdin.is_closing():
+                    self._proc.stdin.write(b'{"command": "shutdown"}\n')
+                    await asyncio.wait_for(self._proc.stdin.drain(), timeout=0.3)
+                    await asyncio.wait_for(self._proc.wait(), timeout=0.8)
+            except Exception:
+                pass
+            if self._proc.returncode is None:
+                try:
+                    self._proc.terminate()
+                    await asyncio.wait_for(self._proc.wait(), timeout=1.5)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                        await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+                    except Exception:
+                        pass
+            self._proc = None
+        if self._pcm_server:
+            try:
+                self._pcm_server.close()
+                await self._pcm_server.wait_closed()
+            except Exception:
+                pass
+            self._pcm_server = None
+        self.playback_state = "idle"
+        if was_running:
+            log.info("miplay-bridge stopped")
+
+    def state(self) -> dict[str, Any]:
+        return {
+            "running": self._running,
+            "bridge_bin": self.bin_path or "",
+            "pcm_port": self._pcm_port,
+            "pcm_connected": self._connected,
+            "playback_state": self.playback_state,
+            "bytes_received": self._bytes,
+            "frames_received": self._frames,
+            "last_frame_age_ms": int((time.monotonic() - self._last_frame_at) * 1000)
+            if self._last_frame_at else None,
+            "last_error": self._last_error or None,
+            "last_event": self.last_event.get("event") or self.last_event.get("type") or "",
+        }

@@ -1,0 +1,180 @@
+#!/bin/bash
+# 升级后置（v4.7.3-2 合规修复版）：share 两跳解析 + 软链校验 + 幂等迁移 + 属主归还
+# 背景：fnOS 安装器在升级时可能把 /var/apps/mike-hyatlas/shares 重建为实体目录，
+#       导致升级后读到空壳库、真库留在 appshare（v4 升级、4.1.1-4 改名装均已发生）。
+# 本轮把主路径解析改成官方两跳写法（优先读 /var/apps/<app>/shares/<name> 软链本身），
+# 因此软链状态校验成为必需闸门；迁移通道在本脚本里必须极端保守（只拷不删不 mv）。
+set -u
+LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/install.log"
+mkdir -p "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}" 2>/dev/null || true
+echo "===== upgrade_callback $(date) =====" >> "$LOG"
+
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}"
+
+# ── share 根目录：官方两跳解析（四个生命周期脚本各内联一份，禁止 source 兄弟文件）──
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _first _rp _vol _sz
+  # ① 只采信「shares 本身是软链」的这一跳：安装器把 shares 重建成实体目录时，那个目录
+  #    是系统盘上的全新空壳，路径存在但没货——旧写法据此返回，服务就指向空库（实测踩过）。
+  #    同时要求 realpath 落在数据卷 /volN 上，防止把 /var/apps 自身的实体目录当 share。
+  if [ -L "/var/apps/${_app}/shares" ]; then
+    _rp="$(readlink -f "/var/apps/${_app}/shares/${_name}" 2>/dev/null || true)"
+    case "${_rp}" in /vol[1-9]*) printf '%s\n' "${_rp}"; return 0 ;; esac
+  fi
+  # ② TRIM_DATA_SHARE_PATHS 首段（%%:*，不是 dirname），跳过未落卷的 /vol0/* 占位路径。
+  #    该值既可能是 share 父目录（/vol2/@appshare）也可能直接是 <app> 本体，两种形状都吃。
+  _first="${_paths%%:*}"
+  if [ -n "${_first}" ]; then
+    case "${_first}" in
+      /vol0/*) : ;;
+      */"${_name}") printf '%s\n' "${_first}"; return 0 ;;
+      *) if [ -d "${_first}/${_name}" ] || mkdir -p "${_first}/${_name}" 2>/dev/null; then
+           printf '%s\n' "${_first}/${_name}"; return 0
+         fi ;;
+    esac
+  fi
+  # ③ 救援：在已挂载卷里找「有货」的 share 本体（go-data/doc_index.json > 1MB 视为有货）。
+  #    用于 shares 被实体化、且安装器没给 TRIM_DATA_SHARE_PATHS 的场合——宁可找回真库，
+  #    也不要在系统盘上另起一个空库。
+  for _vol in /vol[1-9]*; do
+    [ -d "${_vol}/@appshare/${_name}/go-data" ] || continue
+    _sz=$(stat -c %s "${_vol}/@appshare/${_name}/go-data/doc_index.json" 2>/dev/null || echo 0)
+    [ -n "${_sz}" ] || _sz=0
+    if [ "${_sz}" -gt 1000000 ] 2>/dev/null; then
+      printf '%s\n' "${_vol}/@appshare/${_name}"; return 0
+    fi
+  done
+  return 1
+}
+
+die() {
+  echo "FATAL: $1" >&2
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "FATAL: $1" > "${TRIM_TEMP_LOGFILE}"
+  exit 1
+}
+
+_cov="${TRIM_SHARE_DIR:-}"
+if [ -n "${_cov}" ]; then
+  SHARE_ROOT="${_cov%/}/hyatlas"
+else
+  SHARE_ROOT="$(resolve_share_root mike-hyatlas hyatlas "${TRIM_DATA_SHARE_PATHS:-}")" || SHARE_ROOT=""
+fi
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyatlas/shares/hyatlas}"
+APP_SHARE="$(dirname "${SHARE_ROOT}")"
+DATA_DIR="${SHARE_ROOT}/go-data"
+RUN_USER="${TRIM_USERNAME:-hy-memory}"
+RUN_GROUP="${TRIM_GROUPNAME:-hy-memory}"
+if ! id "$RUN_USER" >/dev/null 2>&1; then
+  getent group "$RUN_GROUP" >/dev/null 2>&1 || groupadd "$RUN_GROUP" 2>/dev/null || true
+  useradd --system --no-create-home -g "$RUN_GROUP" -s /usr/sbin/nologin "$RUN_USER" 2>/dev/null || true
+fi
+RUN_GRP="$(id -gn "$RUN_USER" 2>/dev/null || echo "$RUN_GROUP")"
+
+# ── shares 软链存在性校验（保留历史兜底；不破坏性：实体目录先 mv 留底，绝不 rm）──
+SHARES_LINK="/var/apps/mike-hyatlas/shares"
+# SHARE_SRC 必须来自「加固后的解析结果」，不能用早先在实体目录上算出来的路径：
+# 旧写法 SHARE_SRC="${APP_SHARE}" 在 shares 被实体化时恰好等于 SHARES_LINK 自身，
+# 于是 ln -sfn 建出 shares -> /var/apps/mike-hyatlas/shares 的**自指软链**（4.9.0-1 实测）。
+SHARE_SRC="$(dirname "${SHARE_ROOT}")"
+heal_shares_link() {
+  local _src="$1"
+  case "${_src}" in
+    ""|"${SHARES_LINK}")
+      echo "FATAL: 拒绝自愈——share 父目录解析为 '${_src}'（等于软链自身会造出空壳库）" >> "$LOG"
+      return 1 ;;
+  esac
+  case "${_src}" in
+    /vol[1-9]*) : ;;
+    *) echo "FATAL: 拒绝自愈——share 父目录 '${_src}' 不在数据卷 /volN 上" >> "$LOG"; return 1 ;;
+  esac
+  mkdir -p "${_src}/hyatlas/go-data" 2>/dev/null || true
+  if ln -sfn "${_src}" "${SHARES_LINK}"; then
+    echo "healed: ${SHARES_LINK} -> ${_src} (share root now: $(readlink -f "${SHARES_LINK}/hyatlas" 2>/dev/null))" >> "$LOG"
+    return 0
+  fi
+  echo "FATAL: ln -sfn ${_src} ${SHARES_LINK} 失败（权限或只读卷）" >> "$LOG"
+  return 1
+}
+if [ -L "${SHARES_LINK}" ]; then
+  echo "shares symlink ok -> $(readlink "${SHARES_LINK}") (resolved share root: ${SHARE_ROOT})" >> "$LOG"
+elif [ -e "${SHARES_LINK}" ]; then
+  echo "WARN: shares is NOT a symlink (type: $(stat -c %F "${SHARES_LINK}" 2>/dev/null || echo unknown)), healing" >> "$LOG"
+  # 实体目录移开留底（不直接 rm：里面可能有升级间隙的新写入），只保留最近 2 份
+  BAK="${SHARES_LINK}.entity-bak-$(date +%Y%m%d%H%M%S)"
+  if mv "${SHARES_LINK}" "${BAK}" 2>/dev/null; then
+    echo "moved entity dir aside: ${BAK} (若其中有新写入数据，从该目录找回)" >> "$LOG"
+    ls -1dt "${SHARES_LINK}".entity-bak-* 2>/dev/null | tail -n +3 | xargs -r rm -rf
+    heal_shares_link "${SHARE_SRC}" || true
+  else
+    echo "FATAL: cannot move entity shares dir aside (数据仍在 ${SHARE_SRC}/hyatlas)" >> "$LOG"
+  fi
+else
+  echo "shares link missing（新装或安装器未建链），按解析结果建链" >> "$LOG"
+  heal_shares_link "${SHARE_SRC}" || true
+fi
+
+# heal 之后复核：SHARE_ROOT/DATA_DIR 必须落在数据卷上，否则按刚建好的软链重新解析。
+case "${SHARE_ROOT}" in
+  /vol[1-9]*) : ;;
+  *)
+    _lr="$(readlink -f "${SHARES_LINK}" 2>/dev/null || true)"
+    if [ -n "${_lr}" ]; then
+      SHARE_ROOT="${_lr%/}/hyatlas"; APP_SHARE="${_lr}"; DATA_DIR="${SHARE_ROOT}/go-data"
+      echo "post-heal re-resolve: share_root=${SHARE_ROOT} data_dir=${DATA_DIR}" >> "$LOG"
+    fi ;;
+esac
+mkdir -p "${DATA_DIR}" 2>/dev/null || true
+
+mkdir -p "${DATA_DIR}" || die "无法创建 share 数据目录 ${DATA_DIR}"
+
+# ── 幂等迁移（存量库进 share 的主通道）：只在目标为空时 cp -a，绝不 mv、绝不删源 ──
+MIG_LOG="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/migrate.log"
+if [ -z "$(ls -A "${DATA_DIR}" 2>/dev/null)" ]; then
+  for OLD in \
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/go-data" \
+    "${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}/data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}/go-data" \
+    "${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}/data" ; do
+    if [ -d "$OLD" ] && [ -n "$(ls -A "$OLD" 2>/dev/null)" ]; then
+      if cp -a "$OLD/." "${DATA_DIR}/" 2>/dev/null; then
+        echo "$(date) migrated: $OLD -> ${DATA_DIR} (source kept)" >> "$MIG_LOG" 2>/dev/null || true
+        echo "migrated old data: $OLD -> ${DATA_DIR}" >> "$LOG"
+        break
+      else
+        echo "$(date) migrate FAILED: $OLD" >> "$MIG_LOG" 2>/dev/null || true
+      fi
+    fi
+  done
+  echo "migrate pass done (target was empty)" >> "$LOG"
+else
+  echo "share data dir not empty, migration skipped (no overwrite)" >> "$LOG"
+fi
+
+# ── 数据/运行时属主归还（防 root 遗留卡住降权进程）──
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}"
+chown -R "${RUN_USER}:${RUN_GRP}" "${DATA_DIR}" 2>/dev/null || true
+chown -R "${RUN_USER}:${RUN_GRP}" "${VAR_DIR}" 2>/dev/null || true
+
+# ── 二进制/网关/模型可执行可读 ──
+chmod 755 "${APP_DIR}/hyatlas-go" 2>/dev/null || true
+chmod 644 "${APP_DIR}/gateway/gateway_proxy.py" 2>/dev/null || true
+
+# ── env 补键（v4.3.0 配置化）：模板新增键补入现役 env，绝不覆盖已有值 ──
+ENV_F="${VAR_DIR}/env"
+TPL="${APP_DIR}/env.example"
+if [ -f "$ENV_F" ] && [ -f "$TPL" ]; then
+  ADDED=0
+  while IFS='=' read -r k _; do
+    case "$k" in \#*|"") continue ;; esac
+    grep -qE "^[[:space:]]*#?${k}=" "$ENV_F" || { printf '%s=%s\n' "$k" "$(grep -m1 "^${k}=" "$TPL" | cut -d= -f2-)" >> "$ENV_F"; ADDED=$((ADDED+1)); }
+  done < "$TPL"
+  chown "${RUN_USER}:${RUN_GRP}" "$ENV_F" 2>/dev/null || true
+  chmod 600 "$ENV_F" 2>/dev/null || true
+  echo "env merge: ${ADDED} new key(s) appended, existing values preserved" >> "$LOG"
+elif [ ! -f "$ENV_F" ] && [ -f "$TPL" ]; then
+  cp "$TPL" "$ENV_F"; chown "${RUN_USER}:${RUN_GRP}" "$ENV_F" 2>/dev/null || true; chmod 600 "$ENV_F" 2>/dev/null || true
+  echo "env created from template during upgrade: $ENV_F" >> "$LOG"
+fi
+
+echo "===== upgrade_callback done (run-as ${RUN_USER}) =====" >> "$LOG"
+exit 0

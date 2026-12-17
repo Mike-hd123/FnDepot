@@ -1,0 +1,36 @@
+[
+  {
+    "stepTitle": "<显示名> 应用设置",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "修改后保存即生效：会原子重写应用 env 并重启服务。\n\n• 端口：留空表示回到 manifest 默认值。\n• 上游 / 后端地址：按应用实际要求填写。\n• API Key：留空表示删除该键；不会回显，也不会写日志。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "服务端口",
+        "initValue": "<PORT>",
+        "rules": [
+          { "pattern": "^[0-9]*$", "message": "端口只能是数字，留空表示使用默认值" }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_upstream_base",
+        "label": "上游 / 后端地址",
+        "initValue": "http://127.0.0.1:<PORT>",
+        "rules": [
+          { "pattern": "^$|^https?://.+|^/\\S+$", "message": "请填写 http(s):// 地址或本地路径，留空表示使用默认值" }
+        ]
+      },
+      {
+        "type": "password",
+        "field": "wizard_api_key",
+        "label": "API Key（留空删除）",
+        "initValue": ""
+      }
+    ]
+  }
+]

@@ -1,0 +1,20 @@
+appname                    = mike-hyper
+version                    = 1.2.0-3
+display_name               = 澎湃互联
+desc                       = 澎湃互联精简版 —— 单入口中文控制台：HyperConnect 设备发现与文件互传 + MiPlay 本机接收端 + 应用内小米账号扫码登录。MiPlay 仅作本机后台服务（127.0.0.1），不暴露独立控制台。默认服务端口 18081。
+platform                   = x86
+source                     = thirdparty
+maintainer                 = Mike
+maintainer_url             = https://github.com/Mike-hd123/FnDepot
+distributor                = Mike
+distributor_url            = https://github.com/Mike-hd123/FnDepot
+os_min_version             = 0.9.27
+install_dep_apps           = python312
+ctl_stop                   = true
+checkport                  = false
+service_port               = 18081
+desktop_uidir              = ui
+desktop_applaunchname      = mike-hyper.panel
+micro_app                  = true
+disable_authorization_path = false
+changelog                  = 1.2.0-3：修复 MiPlay 声卡枚举只认 DEV=0 的问题；保存后重新加载声卡选择，避免页面回显旧配置。

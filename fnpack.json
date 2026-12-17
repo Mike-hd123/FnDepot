@@ -1,0 +1,10 @@
+{
+  "schema_version": "2",
+  "source_info": {
+    "name": "Mike 的飞牛应用源",
+    "author": "Mike",
+    "homepage": "https://github.com/Mike-hd123",
+    "description": "历史第三方应用源存档；应用现已全部走飞牛应用商店渠道，不再从此源分发安装包。"
+  },
+  "apps": {}
+}

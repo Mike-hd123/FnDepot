@@ -1,0 +1,26 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "mike-hyper",
+        "permission": {
+          "rw": [
+            "mike-hyper"
+          ]
+        }
+      },
+      {
+        "name": "mike-hyper/share",
+        "permission": {
+          "rw": [
+            "mike-hyper"
+          ]
+        }
+      }
+    ]
+  },
+  "api-scope": [
+    "trim.file.sharedAccess",
+    "trim.file.userAccess"
+  ]
+}

@@ -1,0 +1,52 @@
+[
+  {
+    "stepTitle": "运行配置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "镜像 = 加速地址 + 镜像名（加速地址留空默认走 ghcr.nju.edu.cn 南大镜像源）。保存后自动重启生效。\n网络模式：单网卡经宿主出网（推荐）；双网卡额外挂同网段网卡，保留微信备份到局域网共享。"
+      },
+      {
+        "type": "text",
+        "field": "WOC_IMAGE_REGISTRY",
+        "label": "镜像加速地址",
+        "initValue": "ghcr.nju.edu.cn",
+        "helpText": "Registry 前缀，如 ghcr.io、ghcr.nju.edu.cn（南大镜像源）、docker.io、自建 Harbor；留空默认走 ghcr.nju.edu.cn 南大镜像源（国内连 docker.io 多超时）。"
+      },
+      {
+        "type": "text",
+        "field": "WOC_IMAGE_NAME",
+        "label": "微信实例镜像名",
+        "initValue": "gloridust/wechat-on-cloud:latest",
+        "rules": [
+          {
+            "required": true,
+            "message": "镜像名不能为空"
+          }
+        ]
+      },
+      {
+        "type": "radio",
+        "field": "WOC_NET_MODE",
+        "label": "网络模式",
+        "initValue": "bridge",
+        "options": [
+          {
+            "label": "单网卡（推荐）",
+            "value": "bridge"
+          },
+          {
+            "label": "双网卡",
+            "value": "dual"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "WOC_DOCKER_NETWORK",
+        "label": "高级：强制主网名（留空=按网络模式自动，勿动）",
+        "initValue": ""
+      }
+    ]
+  }
+]

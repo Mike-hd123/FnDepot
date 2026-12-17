@@ -1,0 +1,92 @@
+[
+  {
+    "stepTitle": "模式与服务端口",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "修改后保存会重写应用 env 并重启服务。\n\n• 文本项留空 = 保持当前值。\n• 填 - = 清空该项（端口填 - = 恢复 19528）。\n• 模式选「保持当前」不会改动现有模式。\n• Key 不会回显，也不会写入日志。"
+      },
+      {
+        "type": "radio",
+        "field": "HYATLAS_MODE",
+        "label": "抽取模式",
+        "initValue": "keep",
+        "options": [
+          { "label": "保持当前（不修改）", "value": "keep" },
+          { "label": "lite — 不调 LLM 抽取（向量仍走云端）", "value": "lite" },
+          { "label": "pro — 每次写入抽取（需 LLM）", "value": "pro" },
+          { "label": "ultra — 抽取 + 慢路径整合 L5/L6（需 LLM，推荐）", "value": "ultra" }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "服务端口（留空保持，- 恢复 19528）",
+        "initValue": "",
+        "rules": [
+          { "pattern": "^$|^-$|^[0-9]{1,5}$", "message": "端口只能是 1–5 位数字，或留空/填 -" }
+        ]
+      }
+    ]
+  },
+  {
+    "stepTitle": "云端向量服务",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "本版本没有本地向量模型，Embedding 必须使用云端服务。\nBase / 模型名留空 = 保持当前；不支持清空 Base（需要换地址时直接填新地址）。"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_EMBED_BASE",
+        "label": "Embedding Base URL（留空保持）",
+        "initValue": "",
+        "helpText": "OpenAI 兼容端点；不能为空"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_EMBED_MODEL",
+        "label": "Embedding 模型名（留空保持）",
+        "initValue": "",
+        "helpText": "默认 BAAI/bge-m3；留空保持当前值"
+      },
+      {
+        "type": "password",
+        "field": "HYATLAS_EMBED_KEY",
+        "label": "Embedding API Key（留空保持，- 清空）",
+        "initValue": ""
+      }
+    ]
+  },
+  {
+    "stepTitle": "LLM 抽取（lite 可留空）",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "lite 模式不需要 LLM，可全部留空。pro / ultra 需要 LLM 三项；留空保持，填 - 清空。"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_LLM_BASE",
+        "label": "LLM Base URL（留空保持，- 清空）",
+        "initValue": ""
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_LLM_MODEL",
+        "label": "LLM 模型名（留空保持，- 清空）",
+        "initValue": "",
+        "helpText": "默认 compress；留空保持当前值"
+      },
+      {
+        "type": "password",
+        "field": "HYATLAS_LLM_KEY",
+        "label": "LLM API Key（留空保持，- 清空）",
+        "initValue": ""
+      }
+    ]
+  }
+]

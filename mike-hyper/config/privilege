@@ -1,0 +1,8 @@
+{
+  "defaults": {
+    "run-as": "package"
+  },
+  "join-groups": ["audio", "TrimApiUsers"],
+  "username": "mike-hyper",
+  "groupname": "mike-hyper"
+}

@@ -1,0 +1,47 @@
+#!/bin/bash
+# config_callback — 用户从「应用设置」改完配置后触发。
+# 触发时机：config_init →（更新配置变量）→ config_callback
+# wizard/config 的 field 值以同名环境变量注入本脚本；这里原子重写 env：
+#   - 非空：写入/覆盖该键
+#   - 空值：删除该键（回到 manifest 默认）
+# 然后 stop + start 让配置生效。失败写 TRIM_TEMP_LOGFILE。
+# ⚠️ 不要把密钥打印到日志。
+set -u
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+LOG="${TRIM_PKGVAR}/config.log"
+ENV_FILE="${TRIM_PKGVAR}/env"
+echo "===== config_callback $(date) =====" >> "$LOG"
+
+env_set_or_del() {
+  local key="$1" val="$2" tmp
+  tmp="$(mktemp "${ENV_FILE}.XXXXXX")" || return 1
+  grep -v "^${key}=" "$ENV_FILE" 2>/dev/null > "$tmp" || true
+  if [ -n "$val" ]; then
+    printf '%s=%q\n' "$key" "$val" >> "$tmp"
+  fi
+  chmod 600 "$tmp"
+  mv "$tmp" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+}
+
+env_set_or_del PORT "${wizard_port:-}"
+env_set_or_del UPSTREAM_BASE "${wizard_upstream_base:-}"
+env_set_or_del API_KEY "${wizard_api_key:-}"
+echo "env updated: ${ENV_FILE}" >> "$LOG"
+
+MAIN_SELF="${TRIM_APPDEST:-}/cmd/main"
+if [ ! -x "$MAIN_SELF" ]; then
+  echo "FATAL: 找不到可执行的 ${MAIN_SELF}" >> "$LOG"
+  echo "FATAL: config_callback 找不到 cmd/main（${MAIN_SELF}）" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+  exit 1
+fi
+
+"$MAIN_SELF" stop >> "$LOG" 2>&1 || true
+if ! "$MAIN_SELF" start >> "$LOG" 2>&1; then
+  echo "FATAL: 配置已写入但服务重启失败，请看 ${LOG}" >> "$LOG"
+  echo "FATAL: 配置已写入但服务重启失败，请看 ${LOG}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+  exit 1
+fi
+
+echo "===== done =====" >> "$LOG"
+exit 0

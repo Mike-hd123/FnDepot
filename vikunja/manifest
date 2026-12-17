@@ -1,0 +1,24 @@
+appname                    = mike-vikunja
+version                    = 2.8.0-99
+display_name               = 待办
+desc                       = 自托管待办管理面板（Vikunja v2.8.0）。Go 单二进制 + SQLite，原生宿主机运行；数据落共享目录（文件管理器可见，支持 Windows ACL 授权）；桌面/手机经飞牛网关统一访问。上游项目：go-vikunja/vikunja。
+platform                   = x86
+source                     = thirdparty
+maintainer                 = kolaente
+maintainer_url             = https://github.com/go-vikunja/vikunja
+distributor                = Mike
+distributor_url            = https://github.com/Mike-hd123/FnDepot
+os_min_version             = 0.9.27
+ctl_stop                   = true
+micro_app                  = true
+checkport                  = false
+service_port               = 3456
+desktop_uidir              = ui
+desktop_applaunchname      = mike-vikunja.panel
+disable_authorization_path = false
+; 2.8.0-1 同步上游 v2.8.0（340 commits，19 个安全修复全部落地）；本版起 service.JWTSecret deprecated（warn 提示改用 service.secret），本包 config.yml 用 JWTSecret 功能不受影响
+; 2.7.1-2 迁移脚本数据安全修复——WAL 模式下 db-wal/db-shm 必须与主库一起搬
+; 2.7.1-1 同步上游 v2.7.1（200 commits）①头像/背景图管线重构 ②安全加固一批 ③MCP 新增 filter_syntax 工具 ④任务/筛选/配置一批修复
+; 2.7.0-2 share 合规修复——数据真身 @appdata→data-share「vikunja」幂等迁移，用户文件管理器可见、支持 Windows ACL
+; 2.7.0-1 同步上游 v2.7.0（856 commits）新增 MCP server、新 date picker、前端整体切 v2 API、出网代理支持；性能 P99 260ms→22ms
+changelog                  = 2.8.0-99（2026-12-15）：内容回到正式版（同 2.8.0-2），仅上抬版本号——修复极小包扫描测试用的 2.8.0-98 误占版本号、把正式版覆盖掉的问题。；2.8.0-2（2026-12-13 修订）：① 桌面入口统一网关化——install_callback 不再把 ui/config 改成裸端口写法（v13 那段已删除），改为保持/写入 gatewayPrefix=/app/mike-vikunja + gatewaySocket=app.sock；裸端口写法会让开发者中心 scan 判 error_code 13006「安装文件不完整」（经 CDP 对照实验定位：仅此一处差异，其余不变即从 13006 变为 succeeded）；② 新增 wizard/install 安装向导——首次安装时收集用户名/邮箱/密码，install_callback 在库中无用户时用 CLI 建号（实测空库 user create 会自动跑迁移，建出的账号可正常登录建项目）；修复「全新安装无账号可用」：enableregistration=false 且空库时 /api/v1/register 实测 404，上架后别人装了会打不开；仅首次安装生效，升级/重装不覆盖已有账号；注 is_admin 在 Vikunja v2.8.0 免费版属 Pro 功能，CLI set-admin 会拒绝，账号仍可正常使用。；③ 修 2.8.0-2 首版建号失败的两个 bug：建号前未 chown 数据目录导致 CLI 以包用户初始化 files 目录被拒（permission denied），以及向导默认邮箱 admin@local 域名无点被 Vikunja 判 "Provided email is invalid." 导致静默建号失败；现改为建号前 chown、默认邮箱 admin@local.local 且服务端对无点域名自动补 .local，失败信息写入 TRIM_TEMP_LOGFILE 可见。；④ 向导精简为「用户名 + 密码」两项，不再要求填邮箱——Vikunja CLI 的 --email 是必填参数（实测 required flag(s) "email" not set），故由脚本按用户名自动生成 <user>@local.local；NAS 上的待办用不到邮箱，减少用户填写负担。；⑤ 修复建号静默失败：install_callback 由应用中心以「包用户」身份执行（实测 euid=972），原写法 `sudo -u vikunja` 会报 "vikunja is not in the sudoers file." 并静默跳过建号；现改为直接调用 CLI，chown 仅在以 root 运行时执行。2.8.0-2（2026-12-12）：① run-as 由 root 改为 package——飞牛应用商店不允许 root 应用上架，四个生命周期脚本摘除全部 systemd 依赖（cmd/main 用 nohup 直起进程 + port_ready 判活，install/upgrade/uninstall_callback 删净 systemd unit 写入/重启/psql），彻底摆脱 systemd 适配商店上架；② 权限位归一化（dir/exec 0755、file 0644，修掉此前 0715 脏权限）；③ 应用用户名维持 vikunja 不变——对照已上架 mike-woc（appname=mike-woc / username=wechat-on-cloud）证实 fnOS 不要求 username 与 appname 一致；现役实例运行用户、数据目录属主、data-share 名均为 vikunja，改名会导致升级断档且数据路径变更，故不跟随 appname 改名；④ 桌面入口 app/ui/config 改用统一网关注册（gatewayPrefix=/app/mike-vikunja + gatewaySocket=app.sock，url 由 "/" 改为 /app/mike-vikunja），替换原裸端口写法（port=3456）——2026-12-13 实测：裸端口写法提交开发者中心，scan 阶段被误报 13006「安装文件不完整」，改网关写法后同一极小包立刻 succeeded。 2.8.0-2（2026-12-11）：改 cmd/main 直起进程模式——飞牛应用商店不允许 root 应用上架，本版 run-as 由 root 改为 package，四个生命周期脚本摘除全部 systemd 依赖（cmd/main 用 nohup 直起进程 + port_ready 判活，install/upgrade/uninstall_callback 删净 systemd unit 写入/重启/psql），解决安装报 10238 的问题；彻底摆脱 systemd，适配商店上架。数据落共享目录（文件管理器可见）。上游 v2.8.0 基础，本地打包层改造（上游二进制零改动）。

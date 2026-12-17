@@ -1,0 +1,134 @@
+#!/bin/bash
+# config_callback — 应用设置保存后触发。
+# 字段由 fnOS 以同名环境变量注入；空值=不修改，- = 清空；保存后重启服务。
+set -u
+
+APP_DIR="${TRIM_APPDEST:-/vol1/@appcenter/mike-hyatlas}"
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-hyatlas}"
+ENV_F="${VAR_DIR}/env"
+LOG="${VAR_DIR}/config.log"
+RUN_USER="${TRIM_USERNAME:-hy-memory}"
+RUN_GROUP="${TRIM_GROUPNAME:-hy-memory}"
+
+mkdir -p "$VAR_DIR" 2>/dev/null || true
+echo "===== config_callback $(date) =====" >> "$LOG"
+
+die() {
+  echo "FATAL: $1" >> "$LOG"
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "FATAL: $1" > "$TRIM_TEMP_LOGFILE"
+  exit 1
+}
+
+[ -f "$ENV_F" ] || die "env 文件不存在：${ENV_F}（先完成安装）"
+
+env_put() {
+  local key="$1" val="$2" tmp
+  tmp="$(mktemp "${ENV_F}.XXXXXX")" || return 1
+  grep -v "^${key}=" "$ENV_F" 2>/dev/null > "$tmp" || true
+  printf '%s=%q\n' "$key" "$val" >> "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$ENV_F"
+  chmod 600 "$ENV_F"
+  chown "${RUN_USER}:${RUN_GROUP}" "$ENV_F" 2>/dev/null || true
+  echo "env: ${key} updated" >> "$LOG"
+}
+
+env_clear() {
+  local key="$1" tmp
+  tmp="$(mktemp "${ENV_F}.XXXXXX")" || return 1
+  grep -v "^${key}=" "$ENV_F" 2>/dev/null > "$tmp" || true
+  printf '%s=\n' "$key" >> "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$ENV_F"
+  chmod 600 "$ENV_F"
+  chown "${RUN_USER}:${RUN_GROUP}" "$ENV_F" 2>/dev/null || true
+  echo "env: ${key} cleared" >> "$LOG"
+}
+
+# 空=保持；- = 清空；其它=写入
+apply_optional() {
+  local key="$1" val="$2"
+  case "$val" in
+    "") : ;;
+    "-") env_clear "$key" ;;
+    *) env_put "$key" "$val" ;;
+  esac
+}
+
+# Base 清空时，把同组 Model/Key 一起清掉，避免留下无主的旧 Key
+apply_llm_group() {
+  if [ "${HYATLAS_LLM_BASE:-}" = "-" ]; then
+    env_clear HYATLAS_LLM_BASE
+    env_clear HYATLAS_LLM_MODEL
+    env_clear HYATLAS_LLM_KEY
+  else
+    apply_optional HYATLAS_LLM_BASE "${HYATLAS_LLM_BASE:-}"
+    apply_optional HYATLAS_LLM_MODEL "${HYATLAS_LLM_MODEL:-}"
+    apply_optional HYATLAS_LLM_KEY "${HYATLAS_LLM_KEY:-}"
+  fi
+}
+
+apply_embed_group() {
+  # 本版本没有本地向量模型：Base 留空=保持，但不允许清空
+  case "${HYATLAS_EMBED_BASE:-}" in
+    "") : ;;
+    "-") die "云端 Embedding Base 不能清空：本版本没有本地向量模型，请直接填新的云端地址" ;;
+    *) env_put HYATLAS_EMBED_BASE "${HYATLAS_EMBED_BASE}" ;;
+  esac
+  apply_optional HYATLAS_EMBED_MODEL "${HYATLAS_EMBED_MODEL:-}"
+  apply_optional HYATLAS_EMBED_KEY "${HYATLAS_EMBED_KEY:-}"
+}
+
+# 服务端口：空=保持；- = 恢复 19528；数字=写入
+PORT="${wizard_port:-}"
+case "$PORT" in
+  "") : ;;
+  "-") env_put HYATLAS_GO_PORT 19528 ;;
+  *[!0-9]*) die "服务端口非法：${PORT}" ;;
+  *)
+    if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+      die "服务端口超出范围：${PORT}"
+    fi
+    env_put HYATLAS_GO_PORT "$PORT"
+    ;;
+esac
+
+MODE="${HYATLAS_MODE:-keep}"
+case "$MODE" in
+  keep) : ;;
+  lite)
+    env_put HYATLAS_MODE lite
+    env_clear HYATLAS_LLM_BASE
+    env_clear HYATLAS_LLM_MODEL
+    env_clear HYATLAS_LLM_KEY
+    apply_embed_group
+    ;;
+  pro|ultra)
+    env_put HYATLAS_MODE "$MODE"
+    apply_llm_group
+    apply_embed_group
+    ;;
+  *) die "HYATLAS_MODE 非法：${MODE}" ;;
+esac
+
+# 未选模式时，仍允许单独改 LLM/Embedding
+if [ "$MODE" = "keep" ]; then
+  apply_llm_group
+  apply_embed_group
+fi
+
+# fnOS 运行时把控制脚本放在 /var/apps/<app>/cmd/，而 TRIM_APPDEST 指向应用目录；
+# 旧写法拼 ${APP_DIR}/cmd/main 在现网必然不存在，导致“配置已写入但保存报错”。
+# 优先取本脚本同级的 main，保留 APP_DIR/cmd/main 作为旧布局兜底。
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+MAIN="${SCRIPT_DIR}/main"
+[ -x "$MAIN" ] || MAIN="${APP_DIR}/cmd/main"
+[ -x "$MAIN" ] || die "找不到可执行的 main（试过 ${SCRIPT_DIR}/main 与 ${APP_DIR}/cmd/main）"
+
+"$MAIN" stop >> "$LOG" 2>&1 || true
+if ! "$MAIN" start >> "$LOG" 2>&1; then
+  die "配置已保存，但服务重启失败，查看 ${LOG}"
+fi
+
+echo "===== done =====" >> "$LOG"
+exit 0

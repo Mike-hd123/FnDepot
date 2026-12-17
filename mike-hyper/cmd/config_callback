@@ -1,0 +1,67 @@
+#!/bin/bash
+# config_callback — 应用设置保存后：原子更新 env（含 RECEIVE_DIR），校验新目录，再重启生效。
+# 旧目录里的文件不自动搬迁（按需求：改目录只影响后续接收）。
+set -u
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+LOG="${TRIM_PKGVAR}/config.log"
+ENV_FILE="${TRIM_PKGVAR}/env"
+echo "===== config_callback $(date) =====" >> "$LOG"
+
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _c
+  for _c in "/var/apps/${_app}/shares/${_name}" "${_paths%%:*}"; do
+    [ -n "${_c}" ] || continue
+    case "${_c}" in /vol0/*) continue ;; esac
+    if [ -d "${_c}" ] || mkdir -p "${_c}" 2>/dev/null; then
+      printf '%s\n' "${_c}"
+      return 0
+    fi
+  done
+  return 1
+}
+SHARE_ROOT="$(resolve_share_root "mike-hyper" "mike-hyper" "${TRIM_DATA_SHARE_PATHS:-}")"
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyper/shares/mike-hyper}"
+
+# 读旧值作为留空回退
+OLD_RECEIVE_DIR=""
+[ -f "$ENV_FILE" ] && OLD_RECEIVE_DIR="$(grep '^RECEIVE_DIR=' "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2-)"
+eval "OLD_RECEIVE_DIR=${OLD_RECEIVE_DIR:-NULL}" 2>/dev/null || true
+[ "$OLD_RECEIVE_DIR" = "NULL" ] && OLD_RECEIVE_DIR=""
+[ -n "$OLD_RECEIVE_DIR" ] || OLD_RECEIVE_DIR="${SHARE_ROOT}/receive"
+
+NEW_RECEIVE_DIR="${wizard_receive_dir:-$OLD_RECEIVE_DIR}"
+case "$NEW_RECEIVE_DIR" in
+  /*) ;;
+  *) echo "FATAL: 接收目录必须是绝对路径：${NEW_RECEIVE_DIR}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"; exit 1 ;;
+esac
+mkdir -p "$NEW_RECEIVE_DIR" 2>/dev/null || {
+  echo "FATAL: 无法创建接收目录 ${NEW_RECEIVE_DIR}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"; exit 1; }
+probe="${NEW_RECEIVE_DIR}/.write-test.$$"
+if ! (umask 077; printf ok > "$probe") 2>/dev/null; then
+  echo "FATAL: 接收目录不可写：${NEW_RECEIVE_DIR}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"; exit 1
+fi
+rm -f "$probe" 2>/dev/null || true
+echo "receive dir validated: ${NEW_RECEIVE_DIR}" >> "$LOG"
+
+env_set_or_del() {
+  local key="$1" val="$2" tmp
+  tmp="$(mktemp "${ENV_FILE}.XXXXXX")" || return 1
+  grep -v "^${key}=" "$ENV_FILE" 2>/dev/null > "$tmp" || true
+  [ -n "$val" ] && printf '%s=%q\n' "$key" "$val" >> "$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"; chmod 600 "$ENV_FILE"
+}
+env_set_or_del RECEIVE_DIR "$NEW_RECEIVE_DIR"
+echo "env updated: ${ENV_FILE} (RECEIVE_DIR=${NEW_RECEIVE_DIR})" >> "$LOG"
+
+MAIN_SELF="${TRIM_APPDEST:-}/cmd/main"
+if [ ! -x "$MAIN_SELF" ]; then
+  echo "FATAL: 找不到可执行的 ${MAIN_SELF}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+  exit 1
+fi
+"$MAIN_SELF" stop >> "$LOG" 2>&1 || true
+if ! "$MAIN_SELF" start >> "$LOG" 2>&1; then
+  echo "FATAL: 配置已保存但服务重启失败，请看 ${LOG}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+  exit 1
+fi
+echo "===== done =====" >> "$LOG"
+exit 0

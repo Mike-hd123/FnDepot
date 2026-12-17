@@ -1,0 +1,1504 @@
+#!/usr/bin/env python3
+"""澎湃互联 Web 控制台后端（Python 标准库，无第三方依赖）。
+
+- 监听 0.0.0.0，供 fnOS 应用中心 port 入口访问；MiPlay 内部 Web 仍只监听 127.0.0.1。
+- 与 HyperConnect headless 保持一条长连接（Rust 端 headless 只 accept 一次），
+  按 JSON-RPC id 复用；控制连接断开时调用 cmd/main hc-restart 重建。
+- 接收目录来自 RECEIVE_DIR 环境变量（cmd/main 从 $VAR/env 注入），不写死。
+"""
+import base64
+import http.client
+import http.cookiejar
+import json
+import os
+import grp
+import queue
+import re
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
+
+APP_DIR = os.environ.get("APP_DIR", "/usr/local/apps/@appcenter/mike-hyper")
+PORT = int(os.environ.get("PORT", "18081") or 18081)
+HC_SOCKET = os.environ.get("HC_SOCKET", "/var/apps/mike-hyper/var/hc.sock")
+RECEIVE_DIR = os.environ.get("RECEIVE_DIR", "")
+MIXPLAY_PORT = os.environ.get("MIXPLAY_PORT", "18820")
+WEB_BIND = os.environ.get("WEB_BIND", "0.0.0.0")
+VERSION = os.environ.get("VERSION", "1.2.0-3")
+VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
+ENV_FILE = os.path.join(VAR_DIR, "env")
+MIXPLAY_CONF_DIR = os.environ.get("MIXPLAY_CONF_DIR") or \
+    "/var/apps/mike-hyper/shares/mike-hyper/mixplay/config"
+MIXPLAY_CONFIG = os.path.join(MIXPLAY_CONF_DIR, "config.json")
+# 应用共享目录：.../shares/mike-hyper/mixplay/config 往上三层，再拼 share。
+_SHARE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(MIXPLAY_CONF_DIR))))
+DEFAULT_RECEIVE_DIR = os.path.join(_SHARE_ROOT, "share")
+HC_DATA_DIR = os.environ.get("HC_DATA_DIR") or os.path.join(VAR_DIR, "hc-data")
+HC_ACCOUNT_DIR = os.path.join(HC_DATA_DIR, "hyperconnect-continuity")
+ACCOUNT_DEVICE_ID_FILE = os.path.join(VAR_DIR, "account-device-id")
+ACCOUNT_BASE_URL = "https://account.xiaomi.com"
+ACCOUNT_UA = "MiHome/6.0.0 (Linux; Android 10) AppleWebKit/537.36"
+ACCOUNT_QR_TTL = 300
+MIPLAY_OUTPUTS_FILE = os.path.join(VAR_DIR, "miplay_outputs.json")
+MIPLAY_PRO_REASON = "需要 MiPlay Pro 授权才能多台同时播放"
+
+
+def cmd_main_path():
+    """fnOS 把 cmd/main 装在 /var/apps/<app>/，appdir 里只有运行资产。"""
+    p = os.path.join(APP_DIR, "cmd", "main")
+    if os.path.isfile(p):
+        return p
+    return "/var/apps/mike-hyper/cmd/main"
+
+
+def default_mixplay_name():
+    """默认广播名就是 NAS 设备名（主机名）。"""
+    try:
+        name = socket.gethostname().split(".")[0].strip()
+    except Exception:
+        name = ""
+    return name or "mike-hyper"
+WEB_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+MAX_FRAME = 16 * 1024 * 1024
+RECEIVE_DIR_SETTING = "/api/settings/receive-dir"
+AUDIO_DEVICE_RE = re.compile(r"^(?:default|null|(?:hw|plughw|plug|dmix|dsnoop):[A-Za-z0-9_.,=/\-]+)$")
+
+
+class HCClient:
+    """HyperConnect headless 控制通道：长连接 + id 复用 + 事件缓存。"""
+
+    def __init__(self):
+        self.sock = None
+        self.lock = threading.RLock()
+        self.pending = {}
+        self.next_id = 1
+        self.devices_cache = []
+        self.transfer_cache = {"running": False, "status": "idle", "progress": 0}
+        self.last_error = ""
+        self.reader = None
+        self._stop = threading.Event()
+
+    def _connect(self):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5)
+            s.connect(HC_SOCKET)
+            s.settimeout(None)
+            self.sock = s
+            self.last_error = ""
+            self.reader = threading.Thread(target=self._read_loop, daemon=True)
+            self.reader.start()
+            # headless 首次连接后配置：接收目录精确指向用户配置目录 + 开启发现
+            # 必须在读线程启动后再发 RPC，否则响应无人消费会超时。
+            try:
+                self._raw_call("interconnect.acceptPrivacyConsent", {}, timeout=5)
+                if RECEIVE_DIR:
+                    self._raw_call("interconnect.setFeatureSetting", {
+                        "key": "fileTransferSaveDirectory", "value": RECEIVE_DIR}, timeout=5)
+            except Exception as e:
+                self.last_error = "初始化 HC 设置失败: %s" % e
+            return True
+        except Exception as e:
+            self.last_error = "连接 HC socket 失败: %s" % e
+            self.sock = None
+            return False
+
+    def _restart_hc(self):
+        """headless accept 一次性；控制连接断开必须重启 HC 才能再连。"""
+        main = cmd_main_path()
+        try:
+            subprocess.run([main, "hc-restart"], timeout=20,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            self.last_error = "重启 HC 失败: %s" % e
+        for _ in range(20):
+            if os.path.exists(HC_SOCKET):
+                return True
+            time.sleep(0.5)
+        return False
+
+    def ensure(self):
+        with self.lock:
+            if self.sock is not None:
+                return True
+            if os.path.exists(HC_SOCKET) and self._connect():
+                return True
+            if self._restart_hc() and self._connect():
+                return True
+            return False
+
+    @staticmethod
+    def _send_frame(s, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        s.sendall(struct.pack(">I", len(body)) + body)
+
+    def _raw_call(self, method, params, timeout=8):
+        s = self.sock
+        if s is None:
+            raise RuntimeError("HC 控制连接不可用")
+        call_id = self.next_id
+        self.next_id += 1
+        q = queue.Queue(maxsize=1)
+        self.pending[call_id] = q
+        try:
+            self._send_frame(s, {"jsonrpc": "2.0", "id": call_id,
+                                 "method": method, "params": params})
+            try:
+                resp = q.get(timeout=timeout)
+            except queue.Empty:
+                raise TimeoutError("HC RPC 超时: %s" % method)
+            if "error" in resp:
+                raise RuntimeError(str(resp["error"]))
+            return resp.get("result", {})
+        finally:
+            self.pending.pop(call_id, None)
+
+    def call(self, method, params=None, timeout=8):
+        with self.lock:
+            if not self.ensure():
+                return {"_error": self.last_error or "HC 不可用", "devices": [], "running": False}
+            try:
+                return self._raw_call(method, params or {}, timeout=timeout)
+            except (OSError, BrokenPipeError, ConnectionResetError) as e:
+                self.last_error = str(e)
+                self.sock = None
+                if self._restart_hc() and self._connect():
+                    try:
+                        return self._raw_call(method, params or {}, timeout=timeout)
+                    except Exception as e2:
+                        return {"_error": str(e2)}
+                return {"_error": self.last_error}
+            except Exception as e:
+                return {"_error": str(e)}
+
+    def _read_loop(self):
+        s = self.sock
+        try:
+            while not self._stop.is_set() and s is self.sock:
+                header = self._recv_exact(s, 4)
+                if not header:
+                    break
+                length = struct.unpack(">I", header)[0]
+                if length == 0 or length > MAX_FRAME:
+                    break
+                body = self._recv_exact(s, length)
+                if not body:
+                    break
+                msg = json.loads(body.decode("utf-8"))
+                if "id" in msg and ("result" in msg or "error" in msg):
+                    q = self.pending.get(msg["id"])
+                    if q is not None:
+                        try:
+                            q.put_nowait(msg)
+                        except queue.Full:
+                            pass
+                elif msg.get("method") == "interconnect.deviceListChanged":
+                    self.devices_cache = msg.get("params", {}).get("devices", [])
+                elif "transfer" in msg.get("method", ""):
+                    p = msg.get("params", {})
+                    self.transfer_cache.update({k: p[k] for k in
+                                                ("running", "status", "progress", "operationId") if k in p})
+        except Exception as e:
+            self.last_error = "HC 读取线程: %s" % e
+        finally:
+            if s is self.sock:
+                self.sock = None
+
+    @staticmethod
+    def _recv_exact(s, n):
+        buf = bytearray()
+        while len(buf) < n:
+            try:
+                chunk = s.recv(n - len(buf))
+            except (OSError, TimeoutError):
+                return b""
+            if not chunk:
+                return b""
+            buf.extend(chunk)
+        return bytes(buf)
+
+
+HC = HCClient()
+START_TIME = time.time()
+
+
+# ---------- 小米账号：应用内二维码登录（不依赖其它应用） ----------
+def _account_device_id():
+    try:
+        with open(ACCOUNT_DEVICE_ID_FILE, "r", encoding="utf-8") as f:
+            did = (f.read() or "").strip()
+            if len(did) >= 8:
+                return did
+    except Exception:
+        pass
+    did = secrets.token_hex(16)
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        tmp = ACCOUNT_DEVICE_ID_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(did)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ACCOUNT_DEVICE_ID_FILE)
+    except Exception:
+        pass
+    return did
+
+
+def _account_strip(raw):
+    return raw.replace("&&&START&&&", "").strip()
+
+
+class XiaomiQRLogin:
+    """小米 Passport 二维码登录，纯标准库。"""
+
+    def __init__(self):
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar))
+        self.device_id = _account_device_id()
+        self.headers = {
+            "User-Agent": ACCOUNT_UA,
+            "Cookie": "sdkVersion=3.8.6; deviceId=%s" % self.device_id,
+        }
+        self.poll_url = ""
+        self.login_url = ""
+        self.qr_bytes = b""
+        self.created = time.time()
+        self.state = "waiting"
+        self.credentials = None
+
+    def _get(self, url, params=None, timeout=25):
+        if params:
+            url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers=self.headers)
+        with self.opener.open(req, timeout=timeout) as r:
+            return r.read()
+
+    def _json(self, url, params=None, timeout=25):
+        raw = self._get(url, params, timeout).decode("utf-8", "replace")
+        return json.loads(_account_strip(raw))
+
+    @staticmethod
+    def _absolute(url):
+        if url.startswith("http://") or url.startswith("https://"):
+            return url
+        return ACCOUNT_BASE_URL + (url if url.startswith("/") else "/" + url)
+
+    def start(self):
+        d = self._json(ACCOUNT_BASE_URL + "/pass/serviceLogin",
+                       {"sid": "miconnect", "_json": "true"})
+        sign, qs, callback = d.get("_sign"), d.get("qs"), d.get("callback")
+        if not (sign and qs and callback):
+            raise RuntimeError("小米登录初始化失败：缺少 sign/qs/callback")
+        d2 = self._json(ACCOUNT_BASE_URL + "/longPolling/loginUrl", {
+            "bizDevice": "", "appName": "", "showType": "qr-code",
+            "sid": "miconnect", "qs": qs, "callback": callback,
+            "_sign": sign, "_json": "true",
+        })
+        self.login_url = d2.get("loginUrl") or ""
+        qr_url = d2.get("qr") or ""
+        lp_url = d2.get("lp") or ""
+        if not (self.login_url and qr_url and lp_url):
+            raise RuntimeError("小米登录初始化失败：缺少 loginUrl/qr/lp")
+        self.poll_url = self._absolute(lp_url)
+        self.qr_bytes = self._get(self._absolute(qr_url), timeout=20)
+        return self
+
+    def poll(self):
+        if self.state != "waiting" or not self.poll_url:
+            return self.state
+        if time.time() - self.created > ACCOUNT_QR_TTL:
+            self.state = "expired"
+            return self.state
+        try:
+            d = self._json(self.poll_url, timeout=35)
+        except Exception:
+            return self.state
+        code = d.get("code")
+        if code == 0:
+            uid = str(d.get("userId") or d.get("pUserId") or "").strip()
+            pt = str(d.get("passToken") or "").strip()
+            if uid and pt:
+                self.credentials = {
+                    "userId": uid,
+                    "passToken": pt,
+                    "cUserId": str(d.get("cUserId") or "").strip(),
+                    "nickName": str(d.get("nickName") or d.get("displayName") or "").strip(),
+                }
+                self.state = "confirmed"
+        elif code in (87001, 70014):
+            self.state = "expired"
+        return self.state
+
+
+ACCOUNT_LOCK = threading.RLock()
+ACCOUNT_SESSIONS = {}
+
+
+def _account_cleanup():
+    now = time.time()
+    for sid, s in list(ACCOUNT_SESSIONS.items()):
+        if now - s.created > ACCOUNT_QR_TTL + 30:
+            ACCOUNT_SESSIONS.pop(sid, None)
+
+
+def account_start():
+    with ACCOUNT_LOCK:
+        _account_cleanup()
+        s = XiaomiQRLogin().start()
+        sid = secrets.token_hex(16)
+        ACCOUNT_SESSIONS[sid] = s
+        return sid, s
+
+
+def account_poll(sid):
+    with ACCOUNT_LOCK:
+        s = ACCOUNT_SESSIONS.get(sid)
+    if not s:
+        return {"state": "expired"}
+    state = s.poll()
+    if state == "confirmed" and s.credentials:
+        cred = s.credentials
+        res = HC.call("interconnect.syncAccount", {
+            "loggedIn": True,
+            "userId": cred["userId"],
+            "cUserId": cred.get("cUserId") or None,
+            "passToken": cred["passToken"],
+            "nickName": cred.get("nickName") or None,
+        }, timeout=12)
+        # 复用同一份小米登录：把 userId/passToken 写入内置 MiPlay 并重启子服务使其生效。
+        # 不打印/不回显凭证；同步失败不影响 HC 登录结果。
+        mp_ok, mp_warning = sync_account_to_miplay(cred)
+        with ACCOUNT_LOCK:
+            ACCOUNT_SESSIONS.pop(sid, None)
+        return {
+            "state": "confirmed",
+            "userId": cred["userId"],
+            "displayName": cred.get("nickName") or cred["userId"],
+            "accepted": "_error" not in res,
+            "error": res.get("_error", ""),
+            "miplaySynced": bool(mp_ok),
+            "miplayWarning": mp_warning or "",
+        }
+    if state in ("expired", "failed"):
+        with ACCOUNT_LOCK:
+            ACCOUNT_SESSIONS.pop(sid, None)
+    return {"state": state}
+
+
+def account_status():
+    res = HC.call("interconnect.getAccountStatus", {}, timeout=8)
+    err = res.get("_error", "")
+    return {
+        "ok": not err,
+        "loggedIn": bool(res.get("loggedIn")),
+        "userId": res.get("userId") or "",
+        "displayName": res.get("displayName") or "",
+        "tokenAvailable": bool(res.get("tokenAvailable")),
+        "localSession": os.path.isfile(os.path.join(HC_ACCOUNT_DIR, "session.json")),
+        "error": err,
+    }
+
+
+def account_logout():
+    res = HC.call("interconnect.syncAccount", {"loggedIn": False}, timeout=10)
+    for fn in ("session.json", "lv2-cert.pem", "device-cert.pem"):
+        try:
+            os.remove(os.path.join(HC_ACCOUNT_DIR, fn))
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+    HC.devices_cache = []
+    return {"ok": "_error" not in res, "error": res.get("_error", "")}
+
+
+# ---------- MiPlay 本机声卡（ALSA）枚举 / 校验 / 配置 ----------
+def _run_cmd(argv, timeout=4):
+    return subprocess.run(argv, capture_output=True, text=True,
+                          timeout=timeout, check=False)
+
+
+def _current_audio_config():
+    try:
+        with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        ls = cfg.get("local_speaker") if isinstance(cfg, dict) else {}
+        return ls if isinstance(ls, dict) else {}
+    except Exception:
+        return {}
+
+
+def enumerate_audio_devices():
+    """只列 aplay -l 实际存在的播放设备，不再硬拼 DEV=0。"""
+    devices = []
+    seen = set()
+    warnings = []
+
+    def add(value, label, kind="alsa"):
+        value = (value or "").strip()
+        if not value or value in seen:
+            return
+        seen.add(value)
+        devices.append({"value": value, "label": label or value, "kind": kind})
+
+    try:
+        out = _run_cmd(["aplay", "-l"], 3).stdout or ""
+        for m in re.finditer(
+                r"^card\s+(\d+):\s+(\S+)\s+\[([^\]]+)\],\s+device\s+(\d+):\s+([^\[]+)\[([^\]]+)\]",
+                out, re.M):
+            _, short, long_name, dev, dev_desc, dev_short = m.groups()
+            if short in ("pcsp",):
+                continue
+            label = "%s — %s / %s（DEV=%s）" % (
+                short, long_name.strip(), dev_short.strip(), dev)
+            add("plughw:CARD=%s,DEV=%s" % (short, dev), label, "pcm")
+    except Exception as e:
+        warnings.append("aplay -l 不可用：%s" % e)
+
+    # 只有 aplay -L 明确列出 default，且当前确实能打开时才保留。
+    try:
+        listed = _run_cmd(["aplay", "-L"], 3).stdout or ""
+        if re.search(r"(?m)^default\s*$", listed):
+            ok, _ = validate_audio_device("default")
+            if ok:
+                devices.insert(0, {"value": "default",
+                                   "label": "default — ALSA 系统默认声卡",
+                                   "kind": "alsa"})
+                seen.add("default")
+    except Exception as e:
+        warnings.append("default 检测失败：%s" % e)
+
+    local = _current_audio_config()
+    current_devices = [str(x) for x in (local.get("devices") or [])
+                       if str(x).strip()] or ([str(local.get("device"))] if local.get("device") else [])
+    cur = current_devices[0] if current_devices else (
+        devices[0]["value"] if devices else "")
+    return {"ok": True, "devices": devices, "current": cur,
+            "current_devices": current_devices,
+            "default": cur, "warnings": warnings}
+
+
+def save_miplay_name(name):
+    """只改 MiPlay config.json 的 local_speaker.airplay_name。"""
+    n = str(name or "").strip()
+    if not n or len(n) > 48 or any(c in n for c in "\r\n\t"):
+        return False, "名称需为 1–48 字符且不能含换行/制表符"
+    try:
+        os.makedirs(MIXPLAY_CONF_DIR, exist_ok=True)
+        cfg = {}
+        if os.path.isfile(MIXPLAY_CONFIG):
+            with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                cfg = {}
+        ls = cfg.get("local_speaker")
+        ls = dict(ls) if isinstance(ls, dict) else {}
+        ls["airplay_name"] = n
+        ls.setdefault("enabled", True)
+        ls.setdefault("device", "default")
+        ls.setdefault("channel_mode", "stereo")
+        cfg["local_speaker"] = ls
+        tmp = "%s.tmp.%d" % (MIXPLAY_CONFIG, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, MIXPLAY_CONFIG)
+    except Exception as e:
+        err = "写入 %s 失败：%s" % (MIXPLAY_CONFIG, e)
+        write_user_error(err)
+        return False, err
+    return True, ""
+
+
+def ensure_default_mixplay_name():
+    """旧配置里固定为“澎湃互联-NAS”时，迁移成 NAS 主机名。"""
+    try:
+        if not os.path.isfile(MIXPLAY_CONFIG):
+            return
+        with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        ls = cfg.get("local_speaker") if isinstance(cfg, dict) else {}
+        name = (ls or {}).get("airplay_name") or ""
+        if not name or name == "澎湃互联-NAS":
+            save_miplay_name(default_mixplay_name())
+    except Exception:
+        pass
+
+
+def validate_audio_device(device):
+    """校验 device 是 aplay -D 可识别且能打开的值（零字节写探针），返回 (ok, error)。"""
+    d = str(device or "").strip()
+    if not d or not AUDIO_DEVICE_RE.match(d):
+        return False, "设备名不合法（必须是 default / null / hw:… / plughw:… 形式）"
+    try:
+        # 零字节 raw 写入：只打开设备不产生声音；--dump-hw-params 需要 WAV 头，不适合做探针。
+        r = _run_cmd(["aplay", "-D", d, "-t", "raw", "-f", "cd", "/dev/null"], 6)
+    except FileNotFoundError:
+        return False, "系统没有 aplay，无法校验设备 %s" % d
+    except subprocess.TimeoutExpired:
+        return False, "探测设备 %s 超时（可能被其他程序占用）" % d
+    if r.returncode != 0:
+        detail = ((r.stderr or r.stdout) or "").strip()[-300:]
+        return False, "aplay -D %s 打开失败：%s" % (d, detail or "无可用输出设备")
+    return True, ""
+
+
+def write_user_error(message):
+    """把错误写到 fnOS 弹窗日志文件，绝不静默。"""
+    path = os.environ.get("TRIM_TEMP_LOGFILE", "")
+    if not path:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("MiPlay 声卡配置失败：%s\n" % message)
+    except Exception:
+        pass
+
+
+def save_audio_device(devices, enabled, local_enabled=True, validate=True,
+                      skip_validate=()):
+    """原子写 MiPlay config.json 的 local_speaker；devices 可多选。"""
+    if isinstance(devices, str):
+        devices = [devices]
+    clean = []
+    for item in devices or []:
+        d = str(item or "").strip()
+        if not d or d in clean:
+            continue
+        if validate and d not in set(skip_validate):
+            ok, err = validate_audio_device(d)
+            if not ok:
+                write_user_error(err)
+                return False, err
+        clean.append(d)
+    try:
+        os.makedirs(MIXPLAY_CONF_DIR, exist_ok=True)
+        cfg = {}
+        if os.path.isfile(MIXPLAY_CONFIG):
+            with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                cfg = {}
+        ls = cfg.get("local_speaker")
+        ls = dict(ls) if isinstance(ls, dict) else {}
+        ls["devices"] = clean
+        ls["device"] = clean[0] if clean else "default"
+        ls["enabled"] = bool(local_enabled)
+        ls.setdefault("airplay_name", default_mixplay_name())
+        ls.setdefault("channel_mode", "stereo")
+        cfg["local_speaker"] = ls
+        tmp = "%s.tmp.%d" % (MIXPLAY_CONFIG, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, MIXPLAY_CONFIG)
+    except Exception as e:
+        err = "写入 %s 失败：%s" % (MIXPLAY_CONFIG, e)
+        write_user_error(err)
+        return False, err
+    return True, ""
+
+
+def stop_mixplay():
+    main = cmd_main_path()
+    try:
+        r = subprocess.run([main, "mixplay-stop"], capture_output=True,
+                           text=True, timeout=30, check=False)
+    except Exception as e:
+        err = "调用 %s mixplay-stop 失败：%s" % (main, e)
+        write_user_error(err)
+        return False, err
+    if r.returncode != 0:
+        err = "MiPlay 停用失败：%s" % (r.stderr or r.stdout or "").strip()[-200:]
+        write_user_error(err)
+        return False, err
+    return True, ""
+
+
+def save_receive_dir(new_dir):
+    """更新 RECEIVE_DIR 并热更新 HC；不重启 Web（否则会掐断当前请求）。"""
+    global RECEIVE_DIR
+    new_dir = (new_dir or "").strip()
+    if not new_dir.startswith("/") or not re.match(r"^/\S+$", new_dir):
+        return False, "接收目录必须是绝对路径"
+    try:
+        os.makedirs(new_dir, exist_ok=True)
+        probe = os.path.join(new_dir, ".write-test.%d" % os.getpid())
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.unlink(probe)
+    except Exception as e:
+        err = "接收目录不可写：%s" % e
+        write_user_error(err)
+        return False, err
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        lines = []
+        if os.path.isfile(ENV_FILE):
+            with open(ENV_FILE, "r", encoding="utf-8") as f:
+                lines = [ln for ln in f if not ln.startswith("RECEIVE_DIR=")]
+        tmp = "%s.tmp.%d" % (ENV_FILE, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+            f.write("RECEIVE_DIR=%s\n" % new_dir)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ENV_FILE)
+    except Exception as e:
+        err = "写入 %s 失败：%s" % (ENV_FILE, e)
+        write_user_error(err)
+        return False, err
+    RECEIVE_DIR = new_dir
+    # HC 支持热更新；Web 自身继续用当前进程，不重启，避免请求被自己掐断。
+    res = HC.call("interconnect.setFeatureSetting", {
+        "key": "fileTransferSaveDirectory", "value": new_dir}, timeout=8)
+    if res.get("_error"):
+        # 热更新失败不算保存失败：env 已落盘，下次 HC 启动会按新目录初始化。
+        write_user_error("接收目录已保存，但 HC 热更新失败：%s" % res.get("_error"))
+    return True, ""
+
+
+def restart_mixplay():
+    main = cmd_main_path()
+    try:
+        r = subprocess.run([main, "mixplay-restart"], capture_output=True,
+                           text=True, timeout=45, check=False)
+    except Exception as e:
+        err = "调用 %s mixplay-restart 失败：%s" % (main, e)
+        write_user_error(err)
+        return False, err
+    if r.returncode != 0:
+        err = "MiPlay 重启失败（%s）：%s" % (r.returncode, (r.stderr or r.stdout or "").strip()[-300:])
+        write_user_error(err)
+        return False, err
+    return True, ""
+
+
+# ---------- 内置 MiPlay：内部 API 客户端 + 多输出聚合 ----------
+def _mixplay_web_password():
+    """读取内置 MiPlay 内部 Web 密码；仅用于 Bearer 鉴权，绝不回显/写日志。"""
+    pw_file = os.path.join(MIXPLAY_CONF_DIR, "web_password")
+    try:
+        with open(pw_file, "r", encoding="utf-8") as f:
+            pw = f.read().strip()
+        if pw:
+            return pw
+    except Exception:
+        pass
+    # 兜底：从 config.json 读取（MiPlay 亦支持 web_password 字段）
+    try:
+        with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        pw = str((cfg or {}).get("web_password", "") or "").strip()
+        if pw:
+            return pw
+    except Exception:
+        pass
+    return ""
+
+
+def _mixplay_internal_api(path, method="GET", payload=None, timeout=8):
+    """调内置 MiPlay 内部 API（127.0.0.1:MIXPLAY_PORT + Bearer）。
+
+    返回 (ok, data, error)；任何失败都结构化返回，不抛异常、不打印密码/凭证。
+    """
+    pw = _mixplay_web_password()
+    url = "http://127.0.0.1:%d%s" % (int(MIXPLAY_PORT), path)
+    headers = {"Accept": "application/json"}
+    if pw:
+        headers["Authorization"] = "Bearer " + pw
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    try:
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+        data = json.loads(raw.decode("utf-8", "replace"))
+        return True, data, ""
+    except urllib.error.HTTPError as e:
+        # 不读/不打印响应体，避免任何潜在 credential 泄漏
+        return False, None, "MiPlay 内部 API HTTP %d" % e.code
+    except Exception as e:
+        return False, None, "MiPlay 内部 API 不可用：%s" % e
+
+
+def _load_miplay_outputs():
+    try:
+        with open(MIPLAY_OUTPUTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        outs = data.get("outputs") if isinstance(data, dict) else None
+        if isinstance(outs, list):
+            return [str(x) for x in outs if str(x)]
+    except Exception:
+        pass
+    return []
+
+
+def _save_miplay_outputs(outputs):
+    """原子写 VAR_DIR/miplay_outputs.json，返回去重后的选择列表。"""
+    clean = []
+    for x in (outputs if isinstance(outputs, list) else []):
+        s = str(x).strip()
+        if s and s not in clean:
+            clean.append(s)
+    os.makedirs(VAR_DIR, exist_ok=True)
+    tmp = "%s.tmp.%d" % (MIPLAY_OUTPUTS_FILE, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"outputs": clean}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, MIPLAY_OUTPUTS_FILE)
+    return clean
+
+
+def _core_homes():
+    """Read the did→home map published by the core process (non-secret)."""
+    path = os.environ.get("MIKE_MIPLAY_HOMES_FILE") or os.path.join(
+        VAR_DIR, "miplay_homes.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _core_miplay_outputs():
+    """GET /api/miplay/outputs in core mode: local card + configured targets.
+
+    Reads the same legacy config the core process maps at startup; nothing is
+    written here.  Multi-output is unconditional in core mode (no entitlement).
+    """
+    local_cfg = _current_audio_config()
+    local_devices = [str(x) for x in (local_cfg.get("devices") or [])
+                     if str(x).strip()] or ([str(local_cfg.get("device"))] if local_cfg.get("device") else [])
+    local = {
+        "id": "local_speaker",
+        "name": local_cfg.get("airplay_name") or default_mixplay_name(),
+        "device": ", ".join(local_devices) or "未选择",
+        "devices": local_devices,
+        "enabled": bool(local_cfg.get("enabled", True)),
+        "online": bool(local_cfg.get("enabled", True)),
+    }
+    result = {
+        "ok": True,
+        "engine": "core",
+        "loggedIn": False,
+        "appLoggedIn": os.path.isfile(os.path.join(HC_ACCOUNT_DIR, "session.json")),
+        "local": local,
+        "speakers": [],
+        "selected": [],
+        "multiOutputSupported": True,
+        "multiOutputReason": "",
+        "warning": "",
+    }
+    selected = _load_miplay_outputs()
+    try:
+        app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if app_root not in sys.path:
+            sys.path.insert(0, app_root)
+        from miplay_core.config import load_config
+        cfg = load_config(MIXPLAY_CONFIG)
+    except Exception as exc:
+        result["selected"] = selected or ["local_speaker"]
+        result["warning"] = "读取 core 配置失败：%s" % exc
+        return result
+
+    targets = [t for t in cfg.targets if t.enabled and t.did]
+    homes = _core_homes()
+    speakers = [{
+        "id": t.did,
+        "did": t.did,
+        "name": t.name or t.did,
+        "protocol": "xiaomi",
+        "online": True,
+        "hardware": t.hardware or "",
+        "home_id": (homes.get(t.did) or {}).get("home_id", ""),
+        "home_name": (homes.get(t.did) or {}).get("home_name", ""),
+        "room_name": (homes.get(t.did) or {}).get("room_name", ""),
+        "selected": False,
+    } for t in targets]
+    result["speakers"] = speakers
+    token_store = getattr(cfg, "xiaomi_token_store", "") or ""
+    result["loggedIn"] = bool(
+        getattr(cfg, "xiaomi_cookie", "")
+        or (token_store and os.path.isfile(token_store))
+    )
+    if not selected:
+        selected = ["local_speaker"] + [t.did for t in targets]
+    sel_set = set(str(x) for x in selected)
+    for s in speakers:
+        s["selected"] = s["id"] in sel_set
+    result["selected"] = selected
+    if not result["loggedIn"]:
+        result["warning"] = "小米账号未登录，未加载米家音箱"
+    return result
+
+
+def miplay_outputs():
+    """GET /api/miplay/outputs —— 聚合内置 MiPlay 的账号/音箱/Pro 状态。
+
+    未登录 / 未运行 / 无音箱 / 取数失败，一律返回 ok:true + 空 speakers + warning，不抛 500。
+    """
+    if miplay_engine() == "core":
+        return _core_miplay_outputs()
+    local_cfg = _current_audio_config()
+    local = {
+        "id": "local_speaker",
+        "name": local_cfg.get("airplay_name") or default_mixplay_name(),
+        "device": local_cfg.get("device") or "default",
+        "enabled": bool(local_cfg.get("enabled", True)),
+        "online": bool(local_cfg.get("enabled", True)),
+    }
+    result = {
+        "ok": True,
+        "loggedIn": False,
+        "appLoggedIn": os.path.isfile(os.path.join(HC_ACCOUNT_DIR, "session.json")),
+        "local": local,
+        "speakers": [],
+        "selected": [],
+        "multiOutputSupported": False,
+        "multiOutputReason": MIPLAY_PRO_REASON,
+        "warning": "",
+    }
+    selected = _load_miplay_outputs()
+    result["selected"] = selected
+    ok, data, err = _mixplay_internal_api("/api/setting?need_device_list=true", timeout=8)
+    if not ok or not isinstance(data, dict):
+        result["warning"] = err or "内置 MiPlay 暂不可用，未能加载米家音箱"
+        return result
+
+    xiaomi = data.get("xiaomi") if isinstance(data.get("xiaomi"), dict) else {}
+    result["loggedIn"] = bool(xiaomi.get("has_credentials") or xiaomi.get("cookie"))
+    if not result["loggedIn"] and result["appLoggedIn"]:
+        result["warning"] = "澎湃互联已登录，但 MiPlay 播放引擎还未同步；请在小米账号页重新扫码一次"
+
+    status = data.get("status") if isinstance(data.get("status"), dict) else {}
+    is_pro = bool(status.get("is_pro", data.get("is_pro", False)))
+    result["multiOutputSupported"] = is_pro
+    result["multiOutputReason"] = "" if is_pro else MIPLAY_PRO_REASON
+
+    speakers = []
+    devices = data.get("device_list")
+    for d in (devices if isinstance(devices, list) else []):
+        if not isinstance(d, dict):
+            continue
+        did = str(d.get("miotDID") or d.get("did") or d.get("deviceID") or "").strip()
+        if not did:
+            continue
+        protocol = str(d.get("protocol") or "xiaomi").strip()
+        if protocol not in ("xiaomi", "airplay", "dlna"):
+            protocol = "xiaomi"
+        online = d.get("online")
+        speakers.append({
+            "id": did,
+            "did": did,
+            "name": str(d.get("name") or did),
+            "protocol": protocol,
+            "online": True if online is None else bool(online),
+            "hardware": str(d.get("hardware") or ""),
+            "selected": False,
+        })
+    result["speakers"] = speakers
+
+    # 首次无本地选择时，用 MiPlay group.member_dids 初始化（始终含本机声卡）
+    if not selected:
+        group = data.get("group") if isinstance(data.get("group"), dict) else {}
+        mids = group.get("member_dids") if isinstance(group.get("member_dids"), list) else []
+        selected = ["local_speaker"] + [str(x) for x in mids if x]
+        result["selected"] = selected
+    sel_set = set(str(x) for x in selected)
+    for s in result["speakers"]:
+        s["selected"] = s["id"] in sel_set
+
+    if not result["loggedIn"]:
+        result["warning"] = ("澎湃互联已登录，但 MiPlay 播放引擎还未同步；请在小米账号页重新扫码一次"
+                             if result["appLoggedIn"] else "小米账号未登录，未加载米家音箱")
+    elif not speakers:
+        result["warning"] = "已登录，但未发现米家音箱（可在 MiPlay 内刷新设备）"
+    return result
+
+
+def save_miplay_outputs(outputs):
+    """POST /api/miplay/outputs —— 保存选择并尽量同步到 MiPlay group.member_dids。"""
+    try:
+        clean = _save_miplay_outputs(outputs)
+    except Exception as e:
+        return False, [], False, "保存输出选择失败：%s" % e
+
+    # 最小内核没有 Pro/组控接口；选择已落盘，core 的推流目标由自己的配置决定。
+    if miplay_engine() == "core":
+        homes = _core_homes()
+        chosen = [str(x) for x in clean if str(x) != "local_speaker"]
+        home_ids = {(homes.get(did) or {}).get("home_id") for did in chosen}
+        home_ids.discard("")
+        if len(home_ids) > 1:
+            return False, clean, True, "不能跨家庭选择：请只保留同一家庭的音箱"
+        return True, clean, True, ""
+
+    warning = ""
+    multi_ok = False
+    ok, data, err = _mixplay_internal_api("/api/setting", timeout=6)
+    if ok and isinstance(data, dict):
+        status = data.get("status") if isinstance(data.get("status"), dict) else {}
+        multi_ok = bool(status.get("is_pro", data.get("is_pro", False)))
+        dids = [x for x in clean if x != "local_speaker"]
+        if multi_ok:
+            # Pro：热更新 MiPlay 播放组（/api/group/members 不触发重启）
+            gok, _gdata, gerr = _mixplay_internal_api(
+                "/api/group/members", method="POST",
+                payload={"member_dids": dids}, timeout=6)
+            if not gok:
+                warning = "选择已保存，但同步 MiPlay 播放组失败：%s" % gerr
+        else:
+            warning = "选择已保存，但" + MIPLAY_PRO_REASON + "，当前仅本机声卡可播放"
+    else:
+        warning = "选择已保存到本机，但 MiPlay 不可用，未能同步播放组：%s" % (err or "未知错误")
+    return True, clean, multi_ok, warning
+
+
+def sync_account_to_miplay(cred):
+    """把 userId/passToken 写入内置 MiPlay config.json 的 xiaomi.cookie 并重启子服务。
+
+    只写 cookie（userId=...; passToken=...），不写账号密码；凭证不打印、不写日志。
+    返回 (ok, warning)。
+    """
+    uid = str(cred.get("userId") or "").strip()
+    pt = str(cred.get("passToken") or "").strip()
+    if not uid or not pt:
+        return False, "缺少 userId/passToken，未同步到 MiPlay"
+    cookie = "userId=%s; passToken=%s" % (uid, pt)
+    try:
+        os.makedirs(MIXPLAY_CONF_DIR, exist_ok=True)
+        cfg = {}
+        if os.path.isfile(MIXPLAY_CONFIG):
+            with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                cfg = {}
+        xiaomi = cfg.get("xiaomi")
+        xiaomi = dict(xiaomi) if isinstance(xiaomi, dict) else {}
+        xiaomi["cookie"] = cookie
+        cfg["xiaomi"] = xiaomi
+        tmp = "%s.tmp.%d" % (MIXPLAY_CONFIG, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, MIXPLAY_CONFIG)
+    except Exception:
+        # 不回显异常内容（可能含配置片段/凭证），只给笼统提示
+        return False, "写入 MiPlay 登录态失败，请检查配置目录权限"
+
+    ok, err = restart_mixplay()
+    if not ok:
+        return False, "登录态已写入，但 MiPlay 重启失败：%s" % err
+    return True, ""
+
+
+def audio_group_ready():
+    user = os.environ.get("TRIM_USERNAME", "mike-hyper")
+    try:
+        return user in grp.getgrnam("audio").gr_mem
+    except Exception:
+        return False
+
+
+def mixplay_receive_status(mix_pid):
+    """最佳努力地把最近一次接收/播放事件摘要给 UI；不保证精确。"""
+    if not mix_pid:
+        return "未运行"
+    log = os.path.join(os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var"), "mixplay.log")
+    try:
+        with open(log, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 20000))
+            lines = f.read().splitlines()
+    except Exception:
+        return "运行中 · 待机（等待接收）"
+    for line in reversed(lines[-120:]):
+        if any(k in line for k in ("播放中", "开始播放", "接收中", "收到音频", "Session started")):
+            return "正在接收/播放"
+    return "运行中 · 待机（等待接收）"
+
+
+def pid_of(name):
+    """从 $VAR/<name>.pid 读 PID 并做 /proc cmdline 复核。"""
+    var = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
+    pf = os.path.join(var, name + ".pid")
+    try:
+        with open(pf) as f:
+            pid = int((f.read() or "0").strip() or 0)
+    except Exception:
+        return 0
+    if pid <= 0:
+        return 0
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+    except Exception:
+        return 0
+    return pid if name in ("web",) or name.replace("-", "") in cmd.replace("-", "") else 0
+
+
+def core_pid():
+    """PID from $VAR/mixplay-core.pid, verified against the core CLI marker."""
+    var = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
+    pf = os.path.join(var, "mixplay-core.pid")
+    try:
+        with open(pf) as f:
+            pid = int((f.read() or "0").strip() or 0)
+    except Exception:
+        return 0
+    if pid <= 0:
+        return 0
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+    except Exception:
+        return 0
+    return pid if "miplay_core" in cmd else 0
+
+
+def miplay_engine():
+    """Report the engine that is actually selected/running.
+
+    A temporary ``MIPLAY_ENGINE=core`` switch only restarts the MiPlay
+    sub-service, not this long-lived web process, so the live core PID takes
+    precedence over the web process' startup environment.
+    """
+    if core_pid() or (os.environ.get("MIPLAY_ENGINE") or "").strip().lower() == "core":
+        return "core"
+    return "mixplay"
+
+
+def service_status():
+    # HC 状态：已建立控制连接，或 socket 就绪且进程在跑（Web 后端是懒连接）
+    hc_running = 1 if (HC.sock is not None or os.path.exists(HC_SOCKET)) else 0
+    web_port = False
+    try:
+        t = socket.create_connection(("127.0.0.1", PORT), timeout=1)
+        t.close()
+        web_port = True
+    except Exception:
+        pass
+    engine = miplay_engine()
+    mix_pid = core_pid() if engine == "core" else pid_of("mixplay")
+    mp_port = False
+    try:
+        check_port = 18821 if engine == "core" else int(MIXPLAY_PORT)
+        t = socket.create_connection(("127.0.0.1", check_port), timeout=1)
+        t.close()
+        mp_port = True
+    except Exception:
+        pass
+    return {
+        "version": VERSION,
+        "engine": engine,
+        "uptime_s": int(time.time() - START_TIME),
+        "web": {"running": 1 if web_port else 0, "port": PORT, "listen": WEB_BIND},
+        "hyperconnect": {"running": hc_running, "socket": HC_SOCKET,
+                         "receive_dir": RECEIVE_DIR,
+                         "error": HC.last_error},
+        "mixplay": {"running": 1 if (mix_pid or mp_port) else 0,
+                    "engine": engine,
+                    "pid": mix_pid,
+                    "port": 18821 if engine == "core" else int(MIXPLAY_PORT),
+                    "bind": "127.0.0.1",
+                    "receive_status": mixplay_receive_status(mix_pid),
+                    "device": _current_audio_config().get("device", "default"),
+                    "enabled": bool(_current_audio_config().get("enabled", True))},
+        "audio": {"group_ready": audio_group_ready(), "device": _current_audio_config().get("device", "default")},
+        "gateway": {"panel": "/app/mike-hyper", "socket": "app.sock"},
+    }
+
+
+def list_received():
+    out = []
+    roots = [RECEIVE_DIR]
+    if RECEIVE_DIR:
+        roots.append(os.path.join(RECEIVE_DIR, "HyperConnect"))
+    seen = set()
+    for root in roots:
+        if not root or root in seen or not os.path.isdir(root):
+            continue
+        seen.add(root)
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")][:]
+            for fn in filenames:
+                if fn.startswith("."):
+                    continue
+                p = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(p)
+                    out.append({"name": fn, "path": p, "size": st.st_size,
+                                "mtime": int(st.st_mtime)})
+                except Exception:
+                    pass
+            if len(out) >= 500:
+                break
+        if len(out) >= 500:
+            break
+    out.sort(key=lambda x: -x["mtime"])
+    return out[:500]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PengpaiConsole/1.2.0"
+
+    def log_message(self, fmt, *args):
+        pass  # 不写凭证类信息；运行日志归 cmd/main
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _bytes(self, body, ctype, code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _static(self, rel):
+        safe = os.path.normpath(rel).lstrip("/")
+        if safe in ("", "."):
+            safe = "index.html"
+        path = os.path.join(WEB_ROOT, safe)
+        if not path.startswith(WEB_ROOT) or not os.path.isfile(path):
+            self.send_error(404)
+            return
+        ctype = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+                 ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml"}.get(
+                     os.path.splitext(path)[1], "application/octet-stream")
+        with open(path, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body_json(self):
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        if n <= 0 or n > 8 * 1024 * 1024:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        p = parsed.path
+        if p == "/api/status":
+            return self._json(service_status())
+        if p == "/api/devices":
+            res = HC.call("interconnect.listDevices", {}, timeout=10)
+            devices = res.get("devices") if isinstance(res.get("devices"), list) else HC.devices_cache
+            return self._json({"ok": "_error" not in res, "devices": devices or [],
+                               "error": res.get("_error", "")})
+        if p == "/api/transfers":
+            res = HC.call("interconnect.getFileTransferStatus", {}, timeout=6)
+            return self._json({"ok": "_error" not in res,
+                               "transfer": res.get("status") and res or HC.transfer_cache,
+                               "error": res.get("_error", "")})
+        if p == "/api/received":
+            return self._json({"ok": True, "receive_dir": RECEIVE_DIR,
+                               "files": list_received()})
+        if p == "/api/ping":
+            res = HC.call("interconnect.ping", {}, timeout=5)
+            return self._json({"ok": "_error" not in res, "result": res})
+        if p == "/api/audio/devices":
+            return self._json(enumerate_audio_devices())
+        if p == "/api/miplay/outputs":
+            try:
+                return self._json(miplay_outputs())
+            except Exception as e:
+                engine = miplay_engine()
+                return self._json({"ok": True, "engine": engine,
+                     "loggedIn": False, "local": {
+                    "id": "local_speaker", "name": default_mixplay_name(),
+                    "device": "default", "enabled": True, "online": True},
+                    "speakers": [], "selected": [],
+                    "multiOutputSupported": engine == "core",
+                    "multiOutputReason": "" if engine == "core" else MIPLAY_PRO_REASON,
+                    "warning": "读取输出设备失败：%s" % e})
+        if p == "/api/config":
+            return self._json({"version": VERSION, "port": PORT,
+                               "receive_dir": RECEIVE_DIR,
+                               "default_receive_dir": DEFAULT_RECEIVE_DIR,
+                               "mixplay_port": int(MIXPLAY_PORT),
+                               "mixplay_bind": "127.0.0.1", "web_bind": WEB_BIND,
+                               "mixplay_name": _current_audio_config().get("airplay_name") or default_mixplay_name()})
+        if p == "/api/account/status":
+            return self._json(account_status())
+        if p == "/api/account/qr-image":
+            sid = (urllib.parse.parse_qs(parsed.query).get("sid") or [""])[0]
+            with ACCOUNT_LOCK:
+                s = ACCOUNT_SESSIONS.get(sid)
+                body = s.qr_bytes if s else b""
+            if not body:
+                return self._json({"ok": False, "error": "二维码已过期，请重新获取"}, 404)
+            return self._bytes(body, "image/png")
+        if p == "/api/account/qr-poll":
+            sid = (urllib.parse.parse_qs(parsed.query).get("sid") or [""])[0]
+            return self._json(account_poll(sid))
+        if p == "/api/hcsettings":
+            res = HC.call("interconnect.getFeatureSettings", {}, timeout=6)
+            return self._json({"ok": "_error" not in res, "settings": res.get("settings", {}),
+                               "error": res.get("_error", "")})
+        if p.startswith("/api/"):
+            return self._json({"error": "unknown api"}, 404)
+        return self._static(p)
+
+    def do_POST(self):
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/api/send":
+            data = self._body_json()
+            device_id = str(data.get("deviceId", "") or "")
+            paths = data.get("filePaths") or []
+            if device_id and isinstance(data.get("filePath"), str) and data["filePath"]:
+                paths = [data["filePath"]]
+            if not isinstance(paths, list) or not paths:
+                return self._json({"ok": False, "error": "缺少 filePaths（至少一个文件路径）"}, 400)
+            clean = []
+            for x in paths:
+                x = str(x)
+                if not os.path.isabs(x):
+                    return self._json({"ok": False,
+                                       "error": "文件路径必须是绝对路径（HyperConnect 进程侧可见）: %s" % x}, 400)
+                clean.append(x)
+            if not device_id:
+                return self._json({"ok": False, "error": "请选择目标设备 deviceId"}, 400)
+            res = HC.call("interconnect.sendFileTransfer",
+                          {"deviceId": device_id, "filePaths": clean}, timeout=10)
+            return self._json({"ok": "_error" not in res, "result": res,
+                               "error": res.get("_error", "")})
+        if p == "/api/refresh":
+            res = HC.call("interconnect.refreshFileTransferDiscovery", {}, timeout=6)
+            warning = res.get("_error", "")
+            if warning:
+                # headless 长连接可能刚好断开：强制重连后重试一次，别把重连当失败弹给用户。
+                with HC.lock:
+                    old = HC.sock
+                    HC.sock = None
+                    if old is not None:
+                        try:
+                            old.close()
+                        except Exception:
+                            pass
+                if HC.ensure():
+                    res = HC.call("interconnect.refreshFileTransferDiscovery", {}, timeout=6)
+                    warning = res.get("_error", "")
+            return self._json({"ok": True, "result": res, "warning": warning,
+                               "devices": HC.devices_cache})
+        if p == "/api/audio/device":
+            data = self._body_json()
+            enabled = bool(data.get("enabled", True))
+            local_enabled = bool(data.get("localEnabled", True))
+            devices = data.get("devices")
+            if devices is None:
+                device = data.get("device") or _current_audio_config().get("device") or "default"
+                devices = [device]
+            if not enabled:
+                # 停服务不需要打开声卡；此时设备正被 core 占用，探测必然 busy。
+                ok, err = save_audio_device(devices, enabled, local_enabled, validate=False)
+            else:
+                cur = set(enumerate_audio_devices().get("current_devices") or [])
+                ok, err = save_audio_device(devices, enabled, local_enabled,
+                                            skip_validate=cur)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            if enabled:
+                ok, err = restart_mixplay()
+                msg = "声卡已保存，MiPlay 子服务已重启"
+            else:
+                ok, err = stop_mixplay()
+                msg = "MiPlay 接收端已停用"
+            if not ok:
+                return self._json({"ok": False, "error": err}, 500)
+            return self._json({"ok": True, "devices": devices, "enabled": enabled,
+                               "localEnabled": local_enabled, "message": msg})
+        if p == "/api/miplay/outputs":
+            data = self._body_json()
+            outputs = data.get("outputs") if isinstance(data, dict) else None
+            ok, clean, multi_ok, warning = save_miplay_outputs(outputs)
+            if not ok:
+                return self._json({"ok": False, "error": warning}, 400)
+            return self._json({"ok": True, "outputs": clean,
+                               "multiOutputSupported": bool(multi_ok),
+                               "warning": warning})
+        if p == "/api/miplay/name":
+            data = self._body_json()
+            name = str(data.get("name") or "").strip()
+            ok, err = save_miplay_name(name)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            ok, err = restart_mixplay()
+            if not ok:
+                return self._json({"ok": False, "error": err}, 500)
+            return self._json({"ok": True, "name": name, "message": "MiPlay 名称已保存并重启生效"})
+        if p == "/api/account/qr":
+            try:
+                sid, s = account_start()
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 500)
+            return self._json({"ok": True, "sid": sid,
+                               "qr_url": "/api/account/qr-image?sid=" + urllib.parse.quote(sid),
+                               "login_url": s.login_url})
+        if p == "/api/account/logout":
+            return self._json(account_logout())
+        if p == RECEIVE_DIR_SETTING:
+            data = self._body_json()
+            ok, err = save_receive_dir(str(data.get("receive_dir") or ""))
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            return self._json({"ok": True, "receive_dir": str(data.get("receive_dir")).strip(),
+                               "message": "接收目录已保存并热更新（旧文件不搬迁）"})
+        return self._json({"error": "unknown api"}, 404)
+
+
+class GatewayProxyHandler(BaseHTTPRequestHandler):
+    """把统一网关 /app/mike-hyper/* 转发到本机 127.0.0.1:18081。"""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "mike-hyper-gateway"
+
+    def log_message(self, fmt, *args):
+        print("gateway: " + fmt % args, flush=True)
+
+    def _proxy(self):
+        raw_path = self.path or "/"
+        prefix = "/app/mike-hyper"
+        # 网关入口不带尾斜杠时，相对资源会被解析到 /app/style.css；301 到带斜杠路径。
+        if raw_path == prefix:
+            self.send_response(301)
+            self.send_header("Location", prefix + "/")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        path = raw_path[len(prefix):] if raw_path.startswith(prefix) else raw_path
+        if not path.startswith("/"):
+            path = "/" + path
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        headers = {}
+        for key, value in self.headers.items():
+            if key.lower() in {"host", "content-length", "connection",
+                               "transfer-encoding", "upgrade"}:
+                continue
+            headers[key] = value
+        headers["Host"] = "127.0.0.1:%d" % PORT
+        headers["Connection"] = "close"
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+        try:
+            conn.request(self.command, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            self.send_response(resp.status, resp.reason)
+            for key, value in resp.getheaders():
+                if key.lower() in {"connection", "transfer-encoding",
+                                   "content-length", "keep-alive"}:
+                    continue
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except Exception as exc:
+            try:
+                self.send_error(502, "gateway proxy failed: %s" % type(exc).__name__)
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
+    do_GET = _proxy
+    do_POST = _proxy
+    do_PUT = _proxy
+    do_DELETE = _proxy
+    do_PATCH = _proxy
+    do_HEAD = _proxy
+
+
+class GatewayUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def start_gateway_proxy():
+    """在 ${TRIM_APPDEST}/app.sock 提供统一网关入口；失败不影响端口入口。"""
+    appdest = os.environ.get("TRIM_APPDEST") or APP_DIR
+    sock_path = os.path.join(appdest, "app.sock")
+    try:
+        if os.path.exists(sock_path) or os.path.islink(sock_path):
+            os.unlink(sock_path)
+        srv = GatewayUnixServer(sock_path, GatewayProxyHandler)
+        try:
+            os.chmod(sock_path, 0o666)
+        except OSError:
+            pass
+        threading.Thread(target=srv.serve_forever, name="gateway-proxy",
+                         daemon=True).start()
+        print("gateway proxy listening on %s -> 127.0.0.1:%d" % (sock_path, PORT),
+              flush=True)
+    except Exception as exc:
+        print("gateway proxy disabled: %s: %s" % (type(exc).__name__, exc),
+              flush=True)
+
+
+def main():
+    if not os.path.isdir(WEB_ROOT):
+        print("FATAL: web root missing: %s" % WEB_ROOT, flush=True)
+        return 1
+    ensure_default_mixplay_name()
+    start_gateway_proxy()
+    srv = ThreadingHTTPServer((WEB_BIND, PORT), Handler)
+    srv.daemon_threads = True
+    print("澎湃互联精简版 Web console listening %s:%d (receive_dir=%s)" % (WEB_BIND, PORT, RECEIVE_DIR),
+          flush=True)
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,7 @@
+{
+  "defaults": {
+    "run-as": "package"
+  },
+  "username": "hy-memory",
+  "groupname": "hy-memory"
+}

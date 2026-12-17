@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "mike-vikunja.panel": {
+      "title": "待办",
+      "icon": "images/icon-{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/mike-vikunja",
+      "gatewaySocket": "app.sock",
+      "url": "/app/mike-vikunja",
+      "allUsers": true
+    }
+  }
+}

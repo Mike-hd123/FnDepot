@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>澎湃互联 · 精简版</title>
+<link rel="stylesheet" href="style.css?v=20261217l">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <img class="logo" src="icon-256.png" alt="澎湃互联"><b class="brand-text">澎湃互联</b>
+      <button id="sidebarToggle" class="side-toggle" title="折叠侧边栏" aria-label="折叠侧边栏" aria-controls="sideNav" aria-expanded="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M9 4v16"></path>
+        </svg>
+      </button>
+    </div>
+    <nav id="sideNav">
+      <a class="nav active" data-page="transfer" href="#transfer" title="设备互传"><i>⇄</i><span>设备互传</span></a>
+      <a class="nav" data-page="mixplay" href="#mixplay" title="MiPlay 接收端"><i>♪</i><span>MiPlay 接收端</span></a>
+      <a class="nav" data-page="account" href="#account" title="小米账号"><i>◎</i><span>小米账号</span></a>
+      <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
+    </nav>
+    <div class="side-foot"><span id="footVersion">v1.2.0-2</span><br>fnOS · 单入口精简版</div>
+  </aside>
+  <div id="navOverlay" class="nav-overlay" aria-hidden="true"></div>
+
+  <main class="main">
+    <header class="hero">
+      <div><h1>设备工作台</h1><p>局域网文件互传 · 本机接收端 · 账号登录</p></div>
+      <div class="hero-chip" id="serviceChips">状态加载中…</div>
+    </header>
+
+    <section id="transfer" class="page active">
+      <div class="block-head"><span class="badge">01</span><h2>设备互传</h2><span class="hint">HyperConnect headless · 文件收发</span></div>
+      <div class="grid">
+        <div class="panel">
+          <div class="panel-head"><h3>发现的设备</h3><button id="refreshBtn" class="ghost">重新发现</button></div>
+          <div id="deviceCards" class="devices"><div class="empty">正在扫描设备…</div></div>
+        </div>
+        <div class="stack">
+          <div class="panel">
+            <h3>发送文件</h3>
+            <form id="sendForm">
+              <label>目标设备<select id="sendDevice"></select></label>
+              <label>文件路径（每行一个，NAS 上的绝对路径）<textarea id="sendPaths" rows="3" placeholder="/vol2/1000/照片/test.jpg"></textarea></label>
+              <div class="actions">
+                <button type="button" id="pickSendFiles" class="ghost">选择文件</button>
+                <button type="submit" class="primary">发送文件</button>
+              </div>
+            </form>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h3>传输状态</h3><span class="hint" id="recvPathLabel">接收目录加载中…</span></div>
+            <div id="transferStatus" class="transfer-card"><div class="transfer-line"><span class="transfer-dot"></span><b>空闲</b></div><div class="transfer-detail">等待发送或接收文件</div></div>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>接收目录</h3><span class="hint">收到的文件保存在这里</span></div>
+        <div id="receivedList" class="filelist">加载中…</div>
+      </div>
+    </section>
+
+    <section id="mixplay" class="page">
+      <div class="block-head"><span class="badge">02</span><h2>MiPlay 接收端</h2><span class="hint">仅本机后台服务 · Web 127.0.0.1 · 不对外</span></div>
+      <div class="grid">
+        <div class="panel">
+          <div class="panel-head"><h3>接收服务</h3></div>
+          <div id="mixStatus" class="kv">状态加载中…</div>
+          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。</p>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>广播名称</h3><label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label></div>
+          <label>设备名称（手机投音时显示）
+            <input id="mixplayName" type="text" maxlength="48" placeholder="NAS 设备名">
+          </label>
+          <div class="actions"><button id="saveAudio" class="primary">保存并重启接收端</button></div>
+          <p class="note" id="audioHint">关闭开关即停止 MiPlay 服务；文件互传不受影响。</p>
+        </div>
+      </div>
+      <div class="panel" id="mixOutputsPanel">
+        <div class="panel-head"><h3>输出设备（多选）</h3><button id="refreshMiplayOutputs" class="ghost">刷新设备</button></div>
+        <div id="miplayLoginHint" class="banner warn hidden">
+          <span id="miplayLoginText">请先在小米账号页扫码登录</span>
+          <a href="#account" id="gotoAccount" class="link-btn">前往小米账号页</a>
+        </div>
+        <div id="miplayMultiHint" class="banner warn hidden">
+          <span id="miplayMultiReason">当前未授权 MiPlay Pro，多选不会同时播放</span>
+        </div>
+        <div class="family-bar">
+          <label>家庭
+            <select id="familySelect"></select>
+          </label>
+        </div>
+        <div id="miplayOutputs" class="output-list"><div class="empty">加载中…</div></div>
+        <div id="localAudioBox" class="local-audio disabled">
+          <div class="local-audio-head"><b>本机声卡（可多选）</b><button id="refreshAudio" class="ghost">重新枚举</button></div>
+          <div id="localAudioList" class="audio-list"><div class="empty">加载中…</div></div>
+        </div>
+        <div class="actions"><button id="saveMiplayOutputs" class="primary">保存输出设备</button></div>
+        <p class="note">按小米家庭分组；同一时间只能选一个家庭的音箱，跨家庭勾选会自动取消。本机声卡可多选，只有勾选“本机”后才能改声卡。保存后立即生效。</p>
+      </div>
+    </section>
+
+    <section id="account" class="page">
+      <div class="block-head"><span class="badge">03</span><h2>小米账号</h2><span class="hint">应用内扫码登录 · 不依赖其它应用</span></div>
+      <div class="grid">
+        <div class="panel">
+          <div class="panel-head"><h3>登录状态</h3><button id="accountLogin" class="primary">扫码登录</button></div>
+          <div id="accountStatus" class="kv">状态加载中…</div>
+          <div class="actions"><button id="accountLogout" class="ghost">退出登录</button></div>
+          <p class="note">登录凭据只写入本应用数据目录；退出会清除 session 与证书。设备发现依赖同一个小米账号。</p>
+        </div>
+        <div class="panel">
+          <h3>扫码</h3>
+          <div id="qrPanel" class="qr-panel hidden">
+            <img id="accountQr" alt="小米登录二维码">
+            <p id="qrHint">用小米手机扫码并在手机上确认登录</p>
+            <button id="cancelQr" class="ghost">取消</button>
+          </div>
+          <div id="qrIdle" class="empty">点“扫码登录”生成二维码</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="settings" class="page">
+      <div class="block-head"><span class="badge">04</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
+      <div class="panel">
+        <div id="authStatus" class="banner hidden" role="status"></div>
+        <label>文件共享存放目录（HyperConnect 接收目录）
+          <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="actions">
+          <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
+          <button id="saveReceiveDir" class="primary">保存并重启</button>
+        </div>
+        <p class="note">点「飞牛目录选择并授权」会跳转到宿主目录选择器，选完自动回填并保存；若不在飞牛桌面宿主内，可直接在本输入框手填绝对路径作为兜底。</p>
+        <p class="note">必须是应用用户可读写的绝对路径。保存后自动创建、校验可写并重启服务；<b>旧目录中的文件不会搬迁</b>。也可在 fnOS「应用设置」里修改 wizard_receive_dir。</p>
+      </div>
+      <div class="panel" id="configPanel"></div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script type="module" src="app.js?v=20261217l"></script>
+</body>
+</html>

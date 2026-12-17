@@ -1,0 +1,46 @@
+[
+  {
+    "stepTitle": "面板配置",
+    "items": [
+      {
+        "type": "text",
+        "field": "WOC_VERSION",
+        "label": "镜像版本",
+        "initValue": "1.7.1"
+      },
+      {
+        "type": "text",
+        "field": "WOC_IMAGE_REGISTRY",
+        "label": "镜像加速地址",
+        "initValue": "ghcr.nju.edu.cn",
+        "helpText": "Registry 前缀，如 ghcr.io、ghcr.nju.edu.cn（南大镜像源）、docker.io、自建 Harbor；留空默认走 ghcr.nju.edu.cn 南大镜像源（国内连 docker.io 多超时）。"
+      },
+      {
+        "type": "text",
+        "field": "WOC_IMAGE_NAME",
+        "label": "微信实例镜像名",
+        "initValue": "gloridust/wechat-on-cloud:latest"
+      },
+      {
+        "type": "tips",
+        "helpText": "单网卡（推荐）：经宿主 NAT 出网，不挑网段，换机即用；微信备份到局域网共享不可用。\n双网卡：额外挂与 NAS 同网段网卡，保留微信备份到局域网共享。"
+      },
+      {
+        "type": "radio",
+        "field": "WOC_NET_MODE",
+        "label": "网络模式",
+        "initValue": "bridge",
+        "options": [
+          {
+            "label": "单网卡（推荐）",
+            "value": "bridge"
+          },
+          {
+            "label": "双网卡",
+            "value": "dual"
+          }
+        ]
+      }
+    ]
+  }
+]

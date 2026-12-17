@@ -1,0 +1,320 @@
+#!/bin/bash
+set -u
+
+APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/mike-woc}"
+# 运行区(@appdata)：只放日志 / PID / 临时运行文件（TRIM_PKGVAR）。
+# ⚠️ 配置与数据不放这里：@appdata 是内部区，用户不可见，且 fnOS 官方 data-share 才是
+#    对用户可见、可跨重装复用的位置。
+VAR_DIR="${TRIM_PKGVAR:-/vol1/@appdata/mike-woc}"
+LOG_FILE="${VAR_DIR}/panel.log"
+PID_FILE="${VAR_DIR}/panel.pid"
+PROXY_PID_FILE="${VAR_DIR}/proxy.pid"
+SYNC_PID_FILE="${VAR_DIR}/hosts-sync.pid"
+NODE_BIN="/var/apps/nodejs_v24/target/bin/node"
+TSX_LOADER_DIR="${APP_DIR}/server/node_modules/tsx/dist"
+
+die() {
+  echo "FATAL: $1" >&2
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "FATAL: $1" > "${TRIM_TEMP_LOGFILE}"
+  exit 1
+}
+
+# 面板 config/data 落 data-share（config/resource 已声明 → fnOS 自动建目录 + 授 Windows ACL）。
+# ⚠️ 别用 dirname "${TRIM_DATA_SHARE_PATHS}" 再拼路径：安装阶段 fnOS 给的是还没落卷的占位
+#    路径（/vol0/@appshare/...），拼出来的目录不存在也建不出来，静默失败 → 数据其实没落 share。
+# 正解：优先用 fnOS 自己维护的软链 /var/apps/<app>/shares/<name>（永远指向真实卷），
+# 退化再用 TRIM_DATA_SHARE_PATHS 首段（官方 ${VAR%%:*}，取首段，不是 dirname）。
+# 官方文档写 /var/apps/<app>/share/（单数），实测系统是 shares/（复数），以实测为准。
+# 本函数在四个生命周期脚本里各内联一份（卸载阶段 cmd/ 可能已被清，禁止 source 兄弟文件）。
+resolve_share_root() {
+  local _app="$1" _name="$2" _paths="$3" _c
+  for _c in "/var/apps/${_app}/shares/${_name}" "${_paths%%:*}"; do
+    [ -n "${_c}" ] || continue
+    case "${_c}" in /vol0/*) continue ;; esac
+    if [ -d "${_c}" ] || mkdir -p "${_c}" 2>/dev/null; then
+      printf '%s\n' "${_c}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# WOC_VAR_DIR 的语义保留为「显式覆盖」：显式设置时数据就落它（旧行为/自定义部署），
+# 未显式设置才走 data-share 解析。这样存量部署与自定义路径都不被强行搬家。
+if [ -n "${WOC_VAR_DIR:-}" ]; then
+  SHARE_ROOT="${WOC_VAR_DIR}"
+  echo "WOC_VAR_DIR 显式覆盖，面板数据落: ${SHARE_ROOT}" >&2
+else
+  SHARE_ROOT="$(resolve_share_root mike-woc wechat-on-cloud "${TRIM_DATA_SHARE_PATHS:-}")" \
+    || die "找不到 data-share 目录，请检查 config/resource 的 data-share 声明"
+fi
+
+# 面板 config/data 落 share 之下；PID 与日志留 @appdata（TRIM_PKGVAR）。
+DATA_DIR="${SHARE_ROOT}/data"
+
+mkdir -p "${VAR_DIR}" "${DATA_DIR}"
+
+# 活性判定改为 cmdline 模式扫描（不依赖 pid 文件——旧版 pid 文件只记 tsx wrapper，
+# 真实 server 是其子进程，wrapper 被杀后子进程孤儿化存活，pid 文件判定会失真）。
+# 模式用 "mike-woc/server/src/index.ts" 中段子串：兼容 TRIM_APPDEST 以
+# /vol2/@appcenter 或 /usr/local/apps/@appcenter symlink 形态出现的两种 cmdline。
+# 注：start 已改单进程直起（不再经 wrapper），PID_FILE 重新可信；本扫描仍是
+# 唯一判活依据（防 pid 复用与历史孤儿波）。
+PANEL_PATTERN="mike-woc/server/src/index.ts"
+PROXY_PATTERN="mike-woc/server/proxy.py"
+
+# 判活 = cmdline 命中模式 且 可执行文件真身是 NODE_BIN。
+# 禁止用 /proc/PID/comm 过滤：node v24 主线程 comm 是 "MainThread" 不是 "node"
+# （2026-09-23 实测），按 comm=node* 匹配会恒空 → stop 变 no-op → 进程杀不掉。
+panel_pids() {
+  local p exe
+  for p in $(pgrep -f "$PANEL_PATTERN" 2>/dev/null); do
+    [ "$p" = "$$" ] && continue
+    [ "$p" = "$PPID" ] && continue
+    exe=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
+    [ "$exe" = "$NODE_BIN" ] || continue   # 只认真身是本应用 node 的进程，防误杀 bash/调用方
+    echo "$p"
+  done
+}
+
+is_running() {
+  [ -n "$(panel_pids)" ]
+}
+
+# sock 探活：SOCK_PATH 有进程在 LISTEN 才算面板活着（判活不得只依赖 PID 存活——
+# A5 兜底：进程在但已崩死/未就绪时，fnOS keepalive 应能拉起新实例而非误报 running）。
+sock_alive() {
+  local sp="${SOCK_PATH:-${APP_DIR}/app.sock}"
+  [ -S "$sp" ] || return 1
+  "$NODE_BIN" -e '
+    const net = require("net");
+    const s = net.connect({ path: process.argv[1] });
+    s.setTimeout(1000);
+    s.on("connect", () => { s.destroy(); process.exit(0); });
+    s.on("error", () => process.exit(1));
+    s.on("timeout", () => { s.destroy(); process.exit(1); });
+  ' "$sp" 2>/dev/null
+}
+
+panel_alive() {
+  # 判活以 sock_alive 为准：app.sock 有进程 LISTEN 且能连通 = 面板活着。
+  # 旧写法 is_running && sock_alive 在 run-as=package + 系统级 node runtime 下失效——
+  # 应用用户读 /proc/PID/exe（node 二进制属 root）被反权限限制返回空 → exe 永不等于
+  # NODE_BIN → is_running 恒 false → panel_alive 恒 false → fnOS 误判启动失败并反复拉起。
+  # sock_alive 是真连通探测（socket 无进程监听则 connect 失败/超时），僵尸 sock 也过不了，
+  # 单独作为判活依据既可靠又免受 /proc/exe 跨用户读权限影响。is_running 仅保留给 stop 清场用。
+  sock_alive
+}
+
+# 彻底清场：TERM → 最多等 3s → 残留 -9 → 再等 1s。返回 0=已无残留。
+kill_panel_tree() {
+  local pids i
+  pids=$(panel_pids)
+  [ -z "$pids" ] && return 0
+  kill $pids 2>/dev/null
+  for i in 1 2 3 4 5 6; do
+    sleep 0.5
+    pids=$(panel_pids)
+    [ -z "$pids" ] && return 0
+  done
+  [ -n "$pids" ] && kill -9 $pids 2>/dev/null
+  sleep 1
+  [ -z "$(panel_pids)" ]
+}
+
+kill_proxy() {
+  local p comm
+  for p in $(pgrep -f "$PROXY_PATTERN" 2>/dev/null); do
+    comm=$(cat /proc/"$p"/comm 2>/dev/null) || continue
+    case "$comm" in python*) ;; *) continue ;; esac
+    kill "$p" 2>/dev/null
+  done
+}
+
+ensure_proxy() {
+  proxy_sock="${APP_DIR}/app.sock"
+  [ -S "$proxy_sock" ] && return 0
+  proxy_script="${APP_DIR}/server/proxy.py"
+  if [ -f "$proxy_script" ] && command -v python3 >/dev/null 2>&1; then
+    rm -f "$proxy_sock"
+    nohup python3 "$proxy_script" > "${VAR_DIR}/proxy.log" 2>&1 &
+    echo $! > "$PROXY_PID_FILE"
+  fi
+}
+
+# 宿主侧面板按容器名反代需 /etc/hosts 映射。实例重建/新建后 IP 会变，
+# 面板启动时刷一次，再加后台 30s 循环持续同步，避免新建实例 /etc/hosts 缺失。
+sync_woc_hosts() {
+  [ -w /etc/hosts ] || return 0
+  local hosts_file=/etc/hosts
+  local tmp
+  tmp=$(mktemp)
+  grep -v -E ' woc-wx-[0-9a-f]+$' "$hosts_file" > "$tmp"
+  for cid in $(docker ps -a --filter "name=woc-wx-" --format '{{.ID}}' 2>/dev/null); do
+    local ip name
+    # 优先取 woc-net 网络 IP（有内嵌 DNS，实例按名互访）
+    ip=$(docker inspect "$cid" --format '{{range $net, $conf := .NetworkSettings.Networks}}{{if eq $net "woc-net"}}{{.IPAddress}}{{end}}{{end}}' 2>/dev/null)
+    # 兜底：无 woc-net 时取首个非空 IP
+    [ -z "$ip" ] && ip=$(docker inspect "$cid" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' 2>/dev/null | tr ' ' '\n' | grep -v '^$' | head -1)
+    name=$(docker inspect "$cid" --format '{{.Name}}' 2>/dev/null | sed 's#^/##')
+    [ -n "$ip" ] && [ -n "$name" ] && echo "$ip $name" >> "$tmp"
+  done
+  cp "$hosts_file" "$hosts_file.bak_woc" 2>/dev/null
+  cat "$tmp" > "$hosts_file"
+  rm -f "$tmp"
+}
+
+# 方案 A：反代已改 docker.sock 实时查容器 IP，不再依赖 /etc/hosts 同步循环。
+# 仅保留启动时一次性刷新（兜底旧版本残留容器名条目）。循环已移除，根治：
+#   - 30s 盲窗（新实例创建后到下次同步之间不可达）
+#   - hosts 非原子写 + 无守护 + 重启丢失
+#   - hosts 同步循环对 dockerd 的高频 docker 调用（dockermgr 死锁隐患源之一）
+
+do_start() {
+  # start 幂等：真面板（进程在且 sock 在听）已活 → 直接成功返回，绝不清场重起
+  # （防 fnOS keepalive 与手工操作撞车导致的无谓重启波）。
+  if panel_alive; then
+    echo "Panel already running"
+    exit 0
+  fi
+  # 走到这里：要么全没活，要么"进程残活但 sock 不在听"（半死状态）。
+  # 后者必须先清场再起，否则新面板与僵尸进程抢 8080/sock。
+  kill_panel_tree || { echo "错误：仍有面板进程无法清除，拒绝带病双起" >&2; exit 1; }
+  kill_proxy
+  rm -f "$PID_FILE" "$SYNC_PID_FILE" "$PROXY_PID_FILE"
+  # 启动时立即同步一次 hosts（方案 A 兜底：清旧残留容器名条目，兼容旧面板版本）
+  sync_woc_hosts
+  export PORT="${PORT:-8080}"
+  export WOC_PANEL_PORT="${WOC_PANEL_PORT:-8080}"
+  export HOST="${HOST:-0.0.0.0}"
+  export SOCK_PATH="${SOCK_PATH:-${APP_DIR}/app.sock}"
+  # 方案 A 网关单入口：网关前缀必须与 ui/config 的 gatewayPrefix 一致（/app/<appname>）。
+  # appname=mike-woc 无点 → 前缀合法（官方要求公开路径避免点号）。后端 rewriteUrl 依赖此 env
+  # 剥掉网关保留的前缀，使经网关（带前缀）与本机探活（无前缀）两类请求命中同一路由。
+  export GATEWAY_PREFIX="${GATEWAY_PREFIX:-/app/mike-woc}"
+  export PANEL_DATA="${PANEL_DATA:-${DATA_DIR}/accounts.json}"
+  # 面板版本强制跟随 fnOS 包版本（TRIM_APPVER 去掉 -N 本地后缀），不继承 wizard 保存的旧值：
+  # fnOS 升级/重装会保留旧安装写入的 WOC_VERSION 环境变量（如 1.5.2），若用「未设置才默认」的
+  # :- 写法，旧值会覆盖，导致面板版本与实例镜像 tag 错配（1.7.1 面板 + 旧版镜像）。强制赋值
+  # 后面板与实例镜像 tag 始终与包版本一致，wizard 的「镜像版本」字段仅作展示。
+  export WOC_VERSION="$(echo "${TRIM_APPVER:-1.7.1-1}" | sed -E 's/-[0-9]+$//')"
+  export PANEL_ALLOWED_HOSTS="${PANEL_ALLOWED_HOSTS:-*.mike-hd123.fnos.net}"
+  # docker 权限检测：非 root 运行时若无 docker 组，实例管理不可用
+  if ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker 2>/dev/null; then
+    if [ "$(id -u)" != "0" ]; then
+      echo "警告：当前用户无 docker 权限，实例管理（创建/启停/删除容器）不可用。请将 wechat-on-cloud 加入 docker 组：sudo usermod -aG docker wechat-on-cloud" >&2
+    fi
+  fi
+  # 运行配置（应用设置页 wizard/config → settings.conf 持久化 → 每次启动自读）。
+  # 用户可在应用中心「设置 → 运行配置」改镜像地址/代理网络，保存后经 config_callback 重启生效，
+  # 无需重打包。settings.conf 读取放最后（系统会重写该文件，仅在进程 env 未注入时补位）。
+  if [ -f "${TRIM_PKGETC}/settings.conf" ]; then
+    # shellcheck source=/dev/null
+    . "${TRIM_PKGETC}/settings.conf"
+  fi
+  # 自读后仍留 :- 兜底链：env(显式) > settings.conf > 默认。WOC_VERSION 例外——仍强制跟随包版本。
+  export WOC_WECHAT_IMAGE="${WOC_WECHAT_IMAGE:-ghcr.nju.edu.cn/gloridust/wechat-on-cloud:latest}"
+  export WOC_DOCKER_NETWORK="${WOC_DOCKER_NETWORK:-}"
+  # 实例网络模式（1.7.1-6）：bridge=单网卡（只挂 woc-mgmt，经宿主 NAT 出网，不挑网段，默认）；
+  # dual=双网卡（woc-mgmt + woc-lan ipvlan，保留微信备份同广播域）。
+  # 空值时由面板 netMode() 跟随应用配置判定（已存在 woc-lan 视为 dual，全新部署视为 bridge），
+  # 所以这里默认留空，交由面板探测，避免误把存量双网卡降级成单网卡。
+  export WOC_NET_MODE="${WOC_NET_MODE:-}"
+  # 1.7.1-4 双网：幂等确保管理网桥 woc-mgmt（172.30.0.0/24）存在。
+  # 独立隔离段，与 woc-lan(192.168.5.x)、默认 bridge(172.17.x) 均不重叠。
+  # 宿主 systemd woc-mgmt.service 也会建，这里双保险（升级/重装/无 systemd 场景兜底）。
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    if ! docker network inspect woc-mgmt >/dev/null 2>&1; then
+      docker network create -d bridge --subnet=172.30.0.0/24 --gateway=172.30.0.1 \
+        -o com.docker.network.bridge.name=br-woc-mgmt woc-mgmt >/dev/null 2>&1 \
+        && echo "woc-mgmt 管理网桥已创建" >> "${VAR_DIR}/migrate.log" 2>/dev/null || true
+    fi
+  fi
+  # 默认数据父目录（bind 形态）：1.4.9-5 起导出给面板进程 —— 此前只有 install_callback
+  # 知道这个默认值，面板 env 里根本没有 → 孤儿 bind 目录（如删实例留下的
+  # woc-data-*）无固定扫描根。现在扫描集合 = 此 env ∪ settings.orphanScanDirs ∪
+  # store 历史实例 dataDir（docker.ts bindScanDirs()）。
+  export WOC_DATA_DIR="${WOC_DATA_DIR:-/vol2/1000/weixin}"
+  export STATIC_DIR="${APP_DIR}/web-dist"
+  mkdir -p "$(dirname "${PANEL_DATA}")"
+  # 幂等迁移（配方 C）：老布局把面板数据放在 @appshare 根目录（data 子目录 + JSON 文件），
+  # 现由 fnOS data-share 接管。只在「老位置有东西 且 新位置为空」时才 cp -a，源不删
+  # （留待用户或卸载清理）；重复启动不会覆盖、不会重复搬运。
+  # ⚠️ 同一性判定必须比物理路径（readlink -f）：SHARE_ROOT 常是软链
+  #    /var/apps/<app>/shares/<name> → /vol1/@appshare/<app>，与老路径字面不同但同体，
+  #    按字符串比较会把目录拷到自己身上。
+  migrate_legacy_panel_data() {
+    local _old_dir="${WOC_LEGACY_VAR_DIR:-/vol1/@appshare/wechat-on-cloud}"
+    local _old_data="${_old_dir}/data"
+    local _old_real _new_real
+    _old_real="$(readlink -f "$_old_dir" 2>/dev/null || printf '%s' "$_old_dir")"
+    _new_real="$(readlink -f "${SHARE_ROOT}" 2>/dev/null || printf '%s' "${SHARE_ROOT}")"
+    [ -n "$_old_real" ] && [ "$_old_real" = "$_new_real" ] && return 0   # 同体，无需迁移
+    if [ -d "$_old_data" ] && [ -n "$(ls -A "$_old_data" 2>/dev/null)" ]; then
+      if [ -z "$(ls -A "${DATA_DIR}" 2>/dev/null)" ]; then
+        cp -a "$_old_data/." "${DATA_DIR}/" 2>/dev/null \
+          && echo "migrated: $_old_data -> ${DATA_DIR}" >> "${VAR_DIR}/migrate.log" 2>/dev/null || true
+      fi
+    fi
+  }
+  migrate_legacy_panel_data
+  # 陈旧 sock 文件清掉（此时已无任何进程在听）；面板自己 listen 前也会再清一次。
+  rm -f "${SOCK_PATH}" 2>/dev/null
+  # A1（核心）：单进程直起，去掉 tsx wrapper —— 手工复刻 tsx cli 的 spawn argv
+  # （--require preflight.cjs + --import loader.mjs + 入口 .ts），2026-09-23 已
+  # 冒烟验证线上 node v24.15.0 可直跑。进程树从 2 层变 1 层，杀一即杀全，
+  # $! 即真 server PID，PID_FILE 语义恢复正确，从根上消灭孤儿化通道。
+  nohup "$NODE_BIN" \
+    --require "${TSX_LOADER_DIR}/preflight.cjs" \
+    --import "file://${TSX_LOADER_DIR}/loader.mjs" \
+    "${APP_DIR}/server/src/index.ts" >> "$LOG_FILE" 2>&1 &
+  echo $! > "$PID_FILE"
+  # 等就绪最多 10s（tsx 首次加载 + fastify listen）
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    panel_alive && break
+  done
+  ensure_proxy
+  if panel_alive; then
+    echo "===== panel start $(date '+%F %T') pid=$(cat "$PID_FILE" 2>/dev/null) =====" >> "$LOG_FILE" 2>/dev/null
+    echo "Panel started"
+  else
+    echo "===== panel start FAILED $(date '+%F %T') =====" >> "$LOG_FILE" 2>/dev/null
+    echo "Panel start failed"
+    exit 1
+  fi
+}
+
+case "${1:-}" in
+  start)
+    do_start
+    ;;
+  stop)
+    # 先杀干净再删 sock（旧版先删 sock 后杀进程，孤儿 server 会重新 listen
+    # 一个已删除路径的 sock，盘上留下「path 存在但无人应答」的僵尸套接字）。
+    if [ -f "$SYNC_PID_FILE" ]; then
+      sp=$(cat "$SYNC_PID_FILE" 2>/dev/null)
+      [ -n "$sp" ] && kill "$sp" 2>/dev/null
+      rm -f "$SYNC_PID_FILE"
+    fi
+    rm -f "$PROXY_PID_FILE"
+    kill_proxy
+    kill_panel_tree || echo "警告：仍有面板进程残留" >&2
+    rm -f "$PID_FILE"
+    rm -f "${APP_DIR}/app.sock" 2>/dev/null
+    ;;
+  restart)
+    # 显式 restart 分支：旧版走 *) exit 0 被静默吞掉，fnOS 下发 restart 会假成功。
+    "$0" stop
+    do_start
+    ;;
+  status)
+    # A5：判活 = 进程在 且 app.sock 有 LISTEN（不得只靠 PID 存活，也不得只靠
+    # sock 文件存在）。kill -9 后面板瞬间死亡时，此处返回 3 → fnOS keepalive
+    # 拉起的 do_start 因已无进程而正常清场重启，收敛成立。
+    panel_alive && exit 0 || exit 3
+    ;;
+  *)
+    exit 0
+    ;;
+esac

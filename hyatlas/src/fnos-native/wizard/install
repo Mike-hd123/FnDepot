@@ -1,0 +1,98 @@
+[
+  {
+    "stepTitle": "选择抽取模式与服务端口",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "HyAtlas 混元记忆 —— 先选抽取模式，再确认服务端口。\n\n• lite：不调 LLM 抽取；但向量仍走云端 Embedding（本版本已移除本地向量模型）。\n• pro：每次写入调用 LLM 抽取（需 LLM）。\n• ultra：pro + 定期慢路径整合 L5/L6（需 LLM，推荐）。"
+      },
+      {
+        "type": "radio",
+        "field": "HYATLAS_MODE",
+        "label": "抽取模式",
+        "initValue": "ultra",
+        "options": [
+          { "label": "lite — 不调 LLM 抽取（向量仍走云端）", "value": "lite" },
+          { "label": "pro — 每次写入抽取（需 LLM）", "value": "pro" },
+          { "label": "ultra — 抽取 + 慢路径整合 L5/L6（需 LLM，推荐）", "value": "ultra" }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "服务端口（本机回环，默认 19528）",
+        "initValue": "19528",
+        "rules": [
+          { "required": true, "message": "请输入端口" },
+          { "pattern": "^[0-9]{1,5}$", "message": "端口只能是 1–5 位数字" }
+        ]
+      }
+    ]
+  },
+  {
+    "stepTitle": "云端向量服务（必填）",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "本版本已移除包内本地向量模型，必须配置一个 OpenAI 兼容的云端 Embedding 服务；Base 与模型名必填。\n\n注意：向量化会把记忆文本发送到该服务；lite 模式只是不调 LLM 抽取，不代表文本完全不出机器。"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_EMBED_BASE",
+        "label": "Embedding Base URL",
+        "initValue": "",
+        "rules": [
+          { "required": true, "message": "请填写云端 Embedding Base URL" },
+          { "pattern": "^https?://.+", "message": "请填写 http(s):// 地址" }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_EMBED_MODEL",
+        "label": "Embedding 模型名",
+        "initValue": "BAAI/bge-m3",
+        "rules": [
+          { "required": true, "message": "请填写 Embedding 模型名" }
+        ]
+      },
+      {
+        "type": "password",
+        "field": "HYATLAS_EMBED_KEY",
+        "label": "Embedding API Key（按服务要求）",
+        "initValue": ""
+      }
+    ]
+  },
+  {
+    "stepTitle": "LLM 抽取（pro / ultra 需要）",
+    "items": [
+      {
+        "type": "tips",
+        "label": "",
+        "helpText": "lite 模式可全部留空，直接完成安装。\npro / ultra 可在这里填 LLM；也可以先留空，装完后到「应用设置」里补。三项不齐时服务会以 llm=unconfigured 启动，不会阻断安装。"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_LLM_BASE",
+        "label": "LLM Base URL（OpenAI 兼容）",
+        "initValue": "",
+        "helpText": "如 https://api.openai.com/v1 或 https://api.deepseek.com/v1"
+      },
+      {
+        "type": "text",
+        "field": "HYATLAS_LLM_MODEL",
+        "label": "LLM 模型名",
+        "initValue": "compress",
+        "helpText": "默认 compress；也可填 gpt-4o-mini / deepseek-chat 等"
+      },
+      {
+        "type": "password",
+        "field": "HYATLAS_LLM_KEY",
+        "label": "LLM API Key",
+        "initValue": ""
+      }
+    ]
+  }
+]

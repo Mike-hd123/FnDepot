@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "mike-hyper.panel": {
+      "title": "澎湃互联",
+      "icon": "images/icon-{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/mike-hyper",
+      "gatewaySocket": "app.sock",
+      "url": "/app/mike-hyper",
+      "allUsers": true
+    }
+  }
+}
