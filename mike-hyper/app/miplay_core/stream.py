@@ -92,8 +92,7 @@ class StreamServer:
         handler.send_response(200)
         handler.send_header("Content-Type", "audio/wav")
         handler.send_header("Cache-Control", "no-cache, no-store")
-        handler.send_header("Connection", "keep-alive")
-        handler.send_header("Transfer-Encoding", "chunked")
+        handler.send_header("Connection", "close")
         handler.send_header("Access-Control-Allow-Origin", "*")
         handler.end_headers()
         sub = self.fanout.subscribe(f"http:{handler.client_address[0]}:{id(handler)}")
@@ -101,6 +100,10 @@ class StreamServer:
             self._subs.add(sub)
             self.clients += 1
         try:
+            # 裸 WAV 流：先写标准 RIFF/WAVE 头，随后直接写 PCM 字节。
+            # 不用 Transfer-Encoding: chunked —— 嵌入式播放器（小米音箱）
+            # 对 chunked + 裸头发混合格式解析失败（"有反应但没声音"）。
+            # Connection: close 让对端读到 EOF；WAV 头的超长 data 字段表示流式未知长度。
             handler.wfile.write(wav_header(
                 self.cfg.sample_rate, self.cfg.channels, self.cfg.sample_width
             ))
@@ -109,7 +112,7 @@ class StreamServer:
                 chunk = sub.read(0.5)
                 if chunk is None:
                     continue
-                handler.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                handler.wfile.write(chunk)
                 handler.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
