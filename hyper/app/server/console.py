@@ -980,6 +980,130 @@ def save_miplay_outputs(outputs):
     return True, clean, multi_ok, warning
 
 
+def _miplay_venv_python():
+    """内置 MiPlay 的 venv 解释器；miservice 只装在这里，控制台解释器里没有。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cand = os.path.join(root, "mixplay", ".venv", "bin", "python")
+    return cand if os.path.isfile(cand) else ""
+
+
+def _miplay_device_list():
+    """向米家拉实时音箱列表（含 deviceID）。失败返回 (None, 原因)。"""
+    py = _miplay_venv_python()
+    if not py:
+        return None, "找不到内置 MiPlay 运行时（mixplay/.venv），无法向米家查询音箱"
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        r = subprocess.run([py, "-m", "miplay_core.cli", "devices",
+                            "--config", MIXPLAY_CONFIG],
+                           capture_output=True, text=True, timeout=60,
+                           cwd=root, check=False)
+    except Exception as e:
+        return None, "调用 MiPlay 设备列表失败：%s" % e
+    out = (r.stdout or "").strip()
+    start = out.find("[")
+    if start < 0:
+        tail = (r.stderr or "").strip().splitlines()[-3:]
+        return None, "米家设备列表不可用：%s" % (" / ".join(tail) or "无输出")
+    try:
+        data = json.loads(out[start:])
+    except Exception as e:
+        return None, "米家设备列表解析失败：%s" % e
+    return (data if isinstance(data, list) else []), ""
+
+
+def sync_miplay_targets():
+    """POST /api/miplay/sync-devices —— 把米家实时音箱列表合并进 config.json 的 targets。
+
+    只增不删：新音箱追加，已有条目刷新 device_id/name/hardware，
+    use_music_api / default_audio_id / channel_mode 等本机设置原样保留。
+    写盘前把 config.json 备份成 config.json.bak_<时间戳>。
+    返回 (ok, 新增列表, 错误原因)。
+    """
+    devices, err = _miplay_device_list()
+    if devices is None:
+        return False, [], err
+
+    path = MIXPLAY_CONFIG
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        return False, [], "读取 MiPlay 配置失败：%s" % e
+    if not isinstance(cfg, dict):
+        return False, [], "MiPlay 配置格式异常"
+
+    targets = cfg.get("targets")
+    targets = targets if isinstance(targets, list) else []
+    by_did = {}
+    for t in targets:
+        if isinstance(t, dict):
+            did = str(t.get("did") or t.get("id") or "").strip()
+            if did:
+                by_did[did] = t
+
+    added = []
+    changed = False
+    for d in devices:
+        if not isinstance(d, dict):
+            continue
+        did = str(d.get("did") or "").strip()
+        if not did:
+            continue
+        name = str(d.get("name") or did).strip()
+        device_id = str(d.get("device_id") or "").strip()
+        hardware = str(d.get("hardware") or "").strip()
+        cur = by_did.get(did)
+        if cur is None:
+            row = {
+                "id": did,
+                "did": did,
+                "name": name,
+                "airplay_name": name,
+                "enabled": True,
+                "device_id": device_id,
+                "hardware": hardware,
+                "use_music_api": False,
+                "default_audio_id": "",
+                "channel_mode": "stereo",
+            }
+            targets.append(row)
+            by_did[did] = row
+            added.append({"did": did, "name": name, "hardware": hardware})
+            changed = True
+            continue
+        for key, val in (("name", name), ("airplay_name", name),
+                         ("device_id", device_id), ("hardware", hardware)):
+            if val and str(cur.get(key) or "") != val:
+                cur[key] = val
+                changed = True
+
+    if not changed:
+        return True, [], ""
+
+    cfg["targets"] = targets
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as src, open(path + ".bak_" + stamp, "wb") as dst:
+                dst.write(src.read())
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            st = os.stat(path)
+            os.chmod(tmp, st.st_mode & 0o777)
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+    except Exception as e:
+        return False, [], "写入 MiPlay 配置失败：%s" % e
+    return True, added, ""
+
+
 def sync_account_to_miplay(cred):
     """把 userId/passToken 写入内置 MiPlay config.json 的 xiaomi.cookie 并重启子服务。
 
@@ -1385,6 +1509,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "outputs": clean,
                                "multiOutputSupported": bool(multi_ok),
                                "warning": warning})
+        if p == "/api/miplay/sync-devices":
+            ok, added, warning = sync_miplay_targets()
+            if not ok:
+                return self._json({"ok": False, "error": warning}, 400)
+            if added:
+                rok, rerr = restart_mixplay()
+                if not rok:
+                    return self._json({"ok": False, "added": added,
+                                       "error": "已同步音箱，但 MiPlay 重启失败：%s" % rerr}, 500)
+                msg = "已同步 %d 台新音箱，MiPlay 已重启" % len(added)
+            else:
+                msg = "已是最新，没有新音箱"
+            return self._json({"ok": True, "added": added, "message": msg})
         if p == "/api/miplay/name":
             data = self._body_json()
             name = str(data.get("name") or "").strip()

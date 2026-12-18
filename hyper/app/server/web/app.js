@@ -429,7 +429,12 @@ async function saveMiplayOutputs() {
   await loadMiplayOutputs();
 }
 
-$('#refreshMiplayOutputs').addEventListener('click', async () => { await loadMiplayOutputs(); toast('已刷新输出设备'); });
+$('#refreshMiplayOutputs').addEventListener('click', async () => {
+  const r = await api('/api/miplay/sync-devices', {method: 'POST'});
+  await loadMiplayOutputs();
+  if (!r.ok) toast('刷新设备失败：' + (r.error || '未知错误'), true);
+  else toast(r.message || '已刷新输出设备');
+});
 $('#saveMiplayOutputs').addEventListener('click', saveMiplayOutputs);
 $('#miplayOutputs').addEventListener('change', () => {
   const checked = Array.from(document.querySelectorAll('#miplayOutputs .out-cb:checked'));
