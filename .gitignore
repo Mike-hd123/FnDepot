@@ -21,8 +21,15 @@ agent2api/app/server/
 mike-hyper/app/mixplay/.venv/
 # Rust 构建产物与图标候选稿不入库
 mike-hyper/src/continuity-runtime-linux/target/
-mike-hyper/icon-candidates/
+hyper/icon-candidates/
 
 # Python 字节码缓存不入库
 __pycache__/
 *.pyc
+
+# 腾讯 MemHub 版打包代码暂存本地，不上库（2026-12-18 拍板）
+hymemory/
+
+# 本地虚拟环境与构建产物
+hyper/app/mixplay/.venv/
+hyper/src/continuity-runtime-linux/target/
