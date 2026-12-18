@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .config import DEFAULT_AUDIO_ID
+
 log = logging.getLogger("miplay_core.xiaomi")
 
 # 米家云端 2026-12 起对旧 UA 返回 -127 client withdraw；新版 iOS UA 可正常
@@ -30,6 +32,22 @@ def parse_cookie(cookie: str) -> dict[str, str]:
             if key:
                 result[key] = value.strip()
     return result
+
+
+def audio_id_for(target: Any) -> str:
+    """给每台音箱一个**独立**的 audio_id。
+
+    小米妙播按 audio_id 归组：多台共用同一个 audio_id（旧代码固定用
+    DEFAULT_AUDIO_ID）时，云端会把它们合成一个播放组，只有先开播的那台
+    真正出声，其余设备 player_get_status 显示"播放中"、position 也在走，
+    但不出声。实测家庭屏Mini 出声、智能音箱无声，就是这个原因。
+    这里按 did 派生一个稳定的 19 位数字，保证同一台设备每次一致、不同设备互不相同。
+    """
+    aid = str(getattr(target, "audio_id", "") or "").strip()
+    if aid and aid != DEFAULT_AUDIO_ID:
+        return aid
+    did = "".join(ch for ch in str(getattr(target, "did", "")) if ch.isdigit()) or "0"
+    return ("15" + did.zfill(17))[:19]
 
 
 def selected_dids(cfg: Any) -> set[str] | None:
@@ -214,14 +232,22 @@ class XiaomiController:
         if "/stream/live.wav" in stream:
             stream = stream.replace("/stream/live.wav",
                                     f"/stream/{did}/live.wav", 1)
-        if target.use_music_api:
+        # 一律走 player_play_music 并带**本机独立**的 audio_id。
+        # 共用 audio_id 时云端会把多台合成一个播放组：只有先开播的那台出声，
+        # 其余设备 status/position 都在走但没声音。详见 audio_id_for()。
+        aid = audio_id_for(target)
+        ok = False
+        try:
             ok = await self._mina.play_by_music_url(
-                device_id, stream, audio_id=target.audio_id
+                device_id, stream, audio_id=aid
             )
-        else:
+        except Exception as exc:
+            log.warning("speaker %s music-url push failed: %s",
+                        target.name or did, exc)
+        if not ok:
             ok = await self._mina.play_by_url(device_id, stream)
-        log.info("speaker %s play_url -> %s: %s", target.name or did,
-                 "/stream/…/live.wav", bool(ok))
+        log.info("speaker %s play_url -> %s (audio_id=%s): %s",
+                 target.name or did, "/stream/…/live.wav", aid, bool(ok))
         return bool(ok)
 
     async def set_volume(self, did: str, percent: int) -> bool:
