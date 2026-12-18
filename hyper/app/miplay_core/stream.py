@@ -93,13 +93,22 @@ class StreamServer:
     def _serve(self, handler: BaseHTTPRequestHandler) -> None:
         log.info("stream GET %s from %s", handler.path,
                  handler.client_address[0] if handler.client_address else "?")
+        sub = self.fanout.subscribe(f"http:{handler.client_address[0]}:{id(handler)}")
+        # 先等到第一块 PCM 再回 200。断流期间（用户已经停止投送）直接 404：
+        # 音箱拿到失败会退出播放，而"能打开、立刻 EOF"的流会让它一直停在
+        # “播放中”并每 2~4.5 秒重连一次，界面看起来像没停。
+        first = sub.read(0.4)
+        if first is None:
+            sub.close()
+            log.info("stream GET %s refused: no pcm", handler.path)
+            handler.send_error(404)
+            return
         handler.send_response(200)
         handler.send_header("Content-Type", "audio/wav")
         handler.send_header("Cache-Control", "no-cache, no-store")
         handler.send_header("Connection", "close")
         handler.send_header("Access-Control-Allow-Origin", "*")
         handler.end_headers()
-        sub = self.fanout.subscribe(f"http:{handler.client_address[0]}:{id(handler)}")
         with self._lock:
             self._subs.add(sub)
             self.clients += 1
@@ -111,6 +120,7 @@ class StreamServer:
             handler.wfile.write(wav_header(
                 self.cfg.sample_rate, self.cfg.channels, self.cfg.sample_width
             ))
+            handler.wfile.write(first)
             handler.wfile.flush()
             last_data = time.monotonic()
             while True:

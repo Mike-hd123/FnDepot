@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 澎湃互联 1.2.0-3 首次发版：局域网设备发现与文件互传；MiPlay 本机接收端（AirPlay 音频同步推送到本机声卡与多台小米音箱，支持多台同时出声）；应用内小米账号扫码登录，米家新加的音箱刷新后自动出现。
+changelog                  = 澎湃互联 1.2.0-3 首次发版：局域网设备发现与文件互传；MiPlay 本机接收端（AirPlay 音频同步推送到本机声卡与多台小米音箱，支持多台同时出声，停止投送后音箱自动退出播放）；应用内小米账号扫码登录，米家新加的音箱刷新后自动出现。

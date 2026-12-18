@@ -252,13 +252,42 @@ async def _serve_async(args: argparse.Namespace) -> int:
         所以必须由推流方在不再需要时显式 player_stop，而不是等手机端暂停。
         """
         from miplay_core.xiaomi import selected_dids
+        last_stray = 0.0
+        stray_tries: dict[str, int] = {}
+        stray_backoff: dict[str, float] = {}
         while not stop_event.is_set():
             await asyncio.sleep(1.0)
-            if not pushed_dids:
-                continue
             selected = selected_dids(cfg)
             age = receiver.state().get("last_frame_age_ms")
             live = age is not None and age < 1000
+            if not pushed_dids:
+                first_frame.clear()
+                # 停播后音箱会自己反复重连我们的 WAV 流（实测每 2~4.5 秒一次，
+                # 可持续数小时），只 player_stop 一次压不住。空闲时定期复核：
+                # 谁还在放我们推过的 audio_id，就再停一次。
+                if xiaomi is not None and not live:
+                    stray = (list(selected) if selected is not None
+                             else [t.did for t in cfg.targets if t.enabled and t.did])
+                    now = time.monotonic()
+                    if stray and now - last_stray >= 5.0:
+                        last_stray = now
+                        for did in stray:
+                            # 小米云偶尔会卡住"播放中"且 stop 无效，别无限重试：
+                            # 连试 6 次压不下去就退避 10 分钟再来一轮。
+                            if (stray_tries.get(did, 0) >= 6
+                                    and now - stray_backoff.get(did, 0.0) < 600.0):
+                                continue
+                            try:
+                                if await xiaomi.stop_if_ours(did):
+                                    LOG.info("speaker %s stray stop (no pcm)", did)
+                                    stray_tries[did] = 0
+                                    continue
+                            except Exception as exc:
+                                LOG.warning("speaker %s stray stop failed: %s", did, exc)
+                            stray_tries[did] = stray_tries.get(did, 0) + 1
+                            if stray_tries[did] >= 6:
+                                stray_backoff[did] = now
+                continue
             if selected is not None:
                 gone = [d for d in list(pushed_dids) if d not in selected]
                 if gone:

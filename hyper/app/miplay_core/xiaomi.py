@@ -276,6 +276,32 @@ class XiaomiController:
         device_id = target.device_id if target else str(did)
         return bool(await self._mina.player_stop(device_id))
 
+    async def stop_if_ours(self, did: str) -> bool:
+        """只在音箱还在放「我们推的那条流」时停它。
+
+        判据是 audio_id —— 我们给每台音箱派生的独立 audio_id 就写在
+        play_song_detail 里。用户自己在放小爱音乐时 audio_id 不同，不会误停。
+        用于压制停播后音箱反复重连 WAV 流、一直显示"播放中"的问题。
+        """
+        await self.ensure_login()
+        target = self._target(did)
+        if target is None or not target.device_id:
+            return False
+        aid = audio_id_for(target)
+        try:
+            status = await self._mina.player_get_status(target.device_id) or {}
+        except Exception as exc:
+            log.debug("speaker %s status check failed: %s", did, exc)
+            return False
+        detail = status.get("play_song_detail") or {}
+        if str(detail.get("audio_id") or "") != aid:
+            return False
+        try:
+            return bool(await self._mina.player_stop(target.device_id))
+        except Exception as exc:
+            log.debug("speaker %s stray stop failed: %s", did, exc)
+            return False
+
     async def fanout(self, url: str | None = None) -> dict[str, bool]:
         """Push the same stream to every enabled configured speaker."""
         selected = selected_dids(self.cfg)
