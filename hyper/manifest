@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.2.0-3：修复 MiPlay 声卡枚举只认 DEV=0 的问题；保存后重新加载声卡选择，避免页面回显旧配置。
+changelog                  = 1.2.0-3：修复 MiPlay 勾选多台音箱时只有一台出声（每台改用独立 audio_id，不再被云端合成一个播放组）；「刷新设备」改为真正同步米家音箱列表，米家新加的音箱可直接出现；修复声卡枚举只认 DEV=0、保存后页面回显旧配置。
