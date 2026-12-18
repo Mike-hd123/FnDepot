@@ -10,6 +10,7 @@ import logging
 import re
 import struct
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
@@ -33,9 +34,12 @@ def wav_header(sample_rate: int = 44100, channels: int = 2,
 class StreamServer:
     """Serves ``/stream/live.wav`` and ``/stream/<did>/live.wav``."""
 
-    def __init__(self, cfg: Any, fanout: Fanout):
+    def __init__(self, cfg: Any, fanout: Fanout, idle_timeout: float = 2.0):
         self.cfg = cfg
         self.fanout = fanout
+        # PCM 断流超过 idle_timeout 就主动关掉这条 HTTP 流：音箱读到 EOF 才会
+        # 退出"播放中"状态。否则连接一直挂着但没数据，音箱会永远显示在播放。
+        self.idle_timeout = float(idle_timeout)
         self._subs: set[Subscription] = set()
         self._lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
@@ -108,10 +112,17 @@ class StreamServer:
                 self.cfg.sample_rate, self.cfg.channels, self.cfg.sample_width
             ))
             handler.wfile.flush()
+            last_data = time.monotonic()
             while True:
                 chunk = sub.read(0.5)
                 if chunk is None:
+                    if time.monotonic() - last_data > self.idle_timeout:
+                        log.info("stream idle %.1fs, closing client %s",
+                                 self.idle_timeout,
+                                 handler.client_address[0] if handler.client_address else "?")
+                        break
                     continue
+                last_data = time.monotonic()
                 handler.wfile.write(chunk)
                 handler.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

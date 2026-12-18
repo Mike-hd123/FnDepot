@@ -112,13 +112,23 @@ class XiaomiController:
             has_service = isinstance(token.get("micoapi"), (list, tuple)) \
                 and len(token.get("micoapi")) == 2
             if not (token.get("userId") and has_service):
-                if not (self.cfg.xiaomi_username and self.cfg.xiaomi_password):
+                # 扫码登录只会写入 userId+passToken（没有账号密码、也没有 service
+                # token）。miservice 的 _serviceLogin 会带这两个 cookie 直接换
+                # serviceToken，所以这里必须放行；旧代码直接抛 "not logged in"，
+                # 结果扫码成功后音箱推送和音量仍然全部失败。
+                has_cookie_login = bool(
+                    token.get("userId") and token.get("passToken"))
+                if not has_cookie_login and not (
+                        self.cfg.xiaomi_username and self.cfg.xiaomi_password):
                     raise RuntimeError(
                         "Xiaomi account not logged in: provide a cookie/token store "
                         "or username+password"
                     )
                 if not await account.login("micoapi"):
-                    raise RuntimeError("Xiaomi login failed")
+                    raise RuntimeError(
+                        "Xiaomi login failed: %s"
+                        % (getattr(account, "_login_error", "") or "unknown")
+                    )
             self._account = account
             self._mina = MiNAService(account)
             log.info("Xiaomi cloud session ready (%d targets)",

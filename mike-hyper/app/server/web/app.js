@@ -714,7 +714,9 @@ $('#accountLogin').addEventListener('click', async () => {
   stopQr();
   const r = await api('/api/account/qr', {method: 'POST'});
   if (!r.ok) { toast('获取二维码失败：' + (r.error || '未知错误'), true); return; }
-  $('#accountQr').src = r.qr_url + '&t=' + Date.now();
+  // qr_url 是服务器根路径（/api/account/qr-image?...），经飞牛网关访问时页面
+  // 实际在 /app/mike-hyper/ 下，必须补 API_BASE，否则 <img> 404 显示不出二维码。
+  $('#accountQr').src = API_BASE + r.qr_url + '&t=' + Date.now();
   $('#qrHint').textContent = '用小米手机扫码并在手机上确认登录';
   $('#qrPanel').classList.remove('hidden');
   $('#qrIdle').classList.add('hidden');

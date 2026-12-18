@@ -130,7 +130,10 @@ async def _serve_async(args: argparse.Namespace) -> int:
         fanout.add_sink("local%d" % i, AlsaSink(device=dev,
                                                 command=cfg.alsa_command,
                                                 name="local%d" % i))
-    stream = StreamServer(cfg, fanout)
+    # PCM 断流 2 秒就关掉音箱的 HTTP 流，让它读到 EOF 退出播放态；
+    # 4 秒还没恢复就下发 player_stop 兜底（原来 30 秒太长，音箱会一直"在播放"）。
+    STREAM_IDLE_CLOSE_SECONDS = 2.0
+    stream = StreamServer(cfg, fanout, idle_timeout=STREAM_IDLE_CLOSE_SECONDS)
     stream.start()
     xiaomi = None
     if args.xiaomi:
@@ -144,12 +147,71 @@ async def _serve_async(args: argparse.Namespace) -> int:
     loop = asyncio.get_running_loop()
     first_frame = asyncio.Event()
     push_task: asyncio.Task | None = None
+    # 当前由本进程推给音箱的 did 集合；只有这里的 did 才会被本进程停掉，
+    # 不碰用户在别处播放的音箱。
+    pushed_dids: set[str] = set()
+    IDLE_STOP_SECONDS = 4.0
+
+    # 手机端拖音量时，miplay-bridge 会从 stdout 吐
+    # {"event":"volume","percent":N}；不接这个事件，手机会话的音量命令在本端
+    # 就被静默丢弃（音箱硬件音量不会变）。这里去抖后调云端 player_set_volume。
+    volume_task: asyncio.Task | None = None
+    pending_volume: int | None = None
+    VOLUME_DEBOUNCE_SECONDS = 0.12
+
+    async def flush_volume() -> None:
+        nonlocal pending_volume
+        try:
+            await asyncio.sleep(VOLUME_DEBOUNCE_SECONDS)
+            while pending_volume is not None and pushed_dids:
+                vol = pending_volume
+                pending_volume = None
+                for did in list(pushed_dids):
+                    try:
+                        ok = await xiaomi.set_volume(did, vol)
+                        LOG.info("speaker %s volume -> %d%%: %s", did, vol, ok)
+                    except Exception as exc:
+                        LOG.warning("speaker %s volume failed: %s", did, exc)
+                if pending_volume is not None:
+                    await asyncio.sleep(VOLUME_DEBOUNCE_SECONDS)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            LOG.warning("volume flush error: %s", exc)
+
+    def on_event(event: dict) -> None:
+        nonlocal volume_task, pending_volume
+        name = str(event.get("event") or event.get("type") or "")
+        if name != "volume" or xiaomi is None or not pushed_dids:
+            return
+        raw = event.get("percent")
+        if raw is None:
+            raw = event.get("volume")
+        try:
+            vol = max(0, min(100, int(raw)))
+        except (TypeError, ValueError):
+            return
+        pending_volume = vol
+        if volume_task is None or volume_task.done():
+            volume_task = loop.create_task(flush_volume())
+
+    async def stop_speakers(dids: list[str], reason: str) -> None:
+        for did in dids:
+            try:
+                ok = await xiaomi.stop(did)
+                LOG.info("speaker %s stop (%s): %s", did, reason, ok)
+            except Exception as exc:
+                LOG.warning("speaker %s stop failed (%s): %s", did, reason, exc)
+            pushed_dids.discard(did)
 
     async def push_speakers() -> None:
         """Push only after real PCM exists; retry failed speakers once."""
         url = stream.url()
         pushed = await xiaomi.fanout(url)
         LOG.info("speaker push: %s", json.dumps(pushed, ensure_ascii=False))
+        for did, ok in pushed.items():
+            if ok:
+                pushed_dids.add(str(did))
         # Only retry targets that fanout actually attempted; unselected
         # speakers in another home must never be touched.
         failed = [did for did, ok in pushed.items() if not ok]
@@ -161,6 +223,8 @@ async def _serve_async(args: argparse.Namespace) -> int:
             try:
                 ok = await xiaomi.play_url(did, url)
                 LOG.info("speaker %s retry: %s", did, ok)
+                if ok:
+                    pushed_dids.add(str(did))
             except Exception as exc:
                 LOG.error("speaker %s retry failed: %s", did, exc)
 
@@ -180,7 +244,45 @@ async def _serve_async(args: argparse.Namespace) -> int:
             first_frame.set()
             push_task = loop.create_task(push_after_first_frame())
 
-    receiver = MiPlayReceiver(cfg, on_audio_frame=on_frame)
+    async def speaker_guard() -> None:
+        """取消勾选或断流 30 秒后停掉我们推过的音箱。
+
+        音箱的 play_url 会话一旦建立，断流后它会反复重连我们的 WAV 流
+        （实测每 4.5 秒一次、持续数小时），用户暂停会被重连拉回播放态。
+        所以必须由推流方在不再需要时显式 player_stop，而不是等手机端暂停。
+        """
+        from miplay_core.xiaomi import selected_dids
+        while not stop_event.is_set():
+            await asyncio.sleep(1.0)
+            if not pushed_dids:
+                continue
+            selected = selected_dids(cfg)
+            age = receiver.state().get("last_frame_age_ms")
+            live = age is not None and age < 1000
+            if selected is not None:
+                gone = [d for d in list(pushed_dids) if d not in selected]
+                if gone:
+                    await stop_speakers(gone, "deselected")
+                # 播放中才勾选的音箱：补推一次，让"勾选"和"正在推流"状态一致；
+                # 没在推流时绝不推，否则音箱会空转进"播放中"。
+                if xiaomi is not None and live:
+                    missing = [d for d in selected if d not in pushed_dids]
+                    for did in missing:
+                        try:
+                            ok = await xiaomi.play_url(did)
+                            LOG.info("speaker %s late push: %s", did, ok)
+                            if ok:
+                                pushed_dids.add(str(did))
+                        except Exception as exc:
+                            LOG.warning("speaker %s late push failed: %s", did, exc)
+            if not pushed_dids:
+                first_frame.clear()
+                continue
+            if not live:
+                await stop_speakers(list(pushed_dids), "stream idle")
+                first_frame.clear()
+
+    receiver = MiPlayReceiver(cfg, on_audio_frame=on_frame, on_event=on_event)
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
@@ -199,14 +301,27 @@ async def _serve_async(args: argparse.Namespace) -> int:
         "xiaomi_push": "after-first-frame" if xiaomi else "disabled",
     }, ensure_ascii=False, indent=2), flush=True)
     try:
+        guard_task = asyncio.create_task(speaker_guard())
         while not stop_event.is_set():
             await asyncio.sleep(0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            guard_task.cancel()
+        except Exception:
+            pass
         await receiver.stop()
         if push_task is not None and not push_task.done():
             push_task.cancel()
+        if xiaomi is not None and pushed_dids:
+            try:
+                await asyncio.wait_for(
+                    stop_speakers(list(pushed_dids), "shutdown"),
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                LOG.warning("speaker stop on shutdown failed: %s", exc)
         stream.stop()
         fanout.close()
         if xiaomi is not None:
@@ -272,8 +387,14 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_status)
 
     args = parser.parse_args(argv)
+    # 排障用：MIKE_MIPLAY_VERBOSE=1 让常驻进程也输出 DEBUG（含 bridge stderr 原文），
+    # 不改 main 启动参数即可在 var/env 里临时打开；MIXPLAY_VERBOSE_DISCOVERY 一并透传。
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
+        level=logging.DEBUG if (
+            args.verbose
+            or (os.environ.get("MIKE_MIPLAY_VERBOSE") or "").strip().lower()
+            in ("1", "true", "yes")
+        ) else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     return args.func(args)
