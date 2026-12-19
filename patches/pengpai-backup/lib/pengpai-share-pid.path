@@ -1,9 +1,0 @@
-[Unit]
-Description=监测澎湃备份应用目录变化，启动/停止时收敛 shared 挂载
-
-[Path]
-PathChanged=/vol1/@appdata/pengpai.yueqihe
-Unit=pengpai-share-mount.service
-
-[Install]
-WantedBy=paths.target
