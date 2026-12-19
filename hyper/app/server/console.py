@@ -15,6 +15,9 @@ import grp
 import queue
 import re
 import secrets
+import select
+import shlex
+import signal
 import socket
 import struct
 import subprocess
@@ -59,6 +62,216 @@ ACCOUNT_UA = "MiHome/6.0.0 (Linux; Android 10) AppleWebKit/537.36"
 ACCOUNT_QR_TTL = 300
 MIPLAY_OUTPUTS_FILE = os.path.join(VAR_DIR, "miplay_outputs.json")
 MIPLAY_PRO_REASON = "需要 MiPlay Pro 授权才能多台同时播放"
+
+# ---------------- 设备控制（HyperClix 远程控制） ----------------
+# 独立的 Rust 守护进程 + 浏览器桥，跑在 127.0.0.1:REMOTE_PORT；
+# 控制台通过 /control/* 反代到它，保持单入口（18081）。
+REMOTE_DIR = os.environ.get("HCX_DIR") or os.path.join(APP_DIR, "remote")
+REMOTE_PORT = int(os.environ.get("HCX_PORT", "18082") or 18082)
+REMOTE_DATA = os.path.join(VAR_DIR, "hcx-data")
+REMOTE_LOG = os.path.join(VAR_DIR, "remote.log")
+REMOTE_PID = os.path.join(VAR_DIR, "remote.pid")
+REMOTE_ACCOUNTS = os.path.join(REMOTE_DATA, "hyperclix", "accounts")
+REMOTE_LOCK = threading.Lock()
+REMOTE_PROXY_PREFIX = "/control"
+
+
+def remote_bin(name):
+    return os.path.join(REMOTE_DIR, name)
+
+
+def remote_local_ip():
+    """投屏走局域网直连：优先沿用 MiPlay 的对外地址，其次自动探测。"""
+    for key in ("MIKE_MIPLAY_HOST", "TRIM_HOST_IP", "HOST_IP"):
+        value = (os.environ.get(key) or "").strip()
+        if value:
+            return value
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("223.5.5.5", 80))
+            return probe.getsockname()[0]
+    except OSError:
+        return ""
+
+
+def _remote_port_open(timeout=0.4):
+    try:
+        with socket.create_connection(("127.0.0.1", REMOTE_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _remote_pid():
+    try:
+        with open(REMOTE_PID, "r", encoding="utf-8") as f:
+            return int((f.read() or "").strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _remote_pid_alive():
+    pid = _remote_pid()
+    if pid <= 0:
+        return False
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmdline = f.read().decode("utf-8", "replace")
+    except OSError:
+        return False
+    return "hyperclix" in cmdline
+
+
+def _remote_accounts():
+    try:
+        return sorted(n for n in os.listdir(REMOTE_ACCOUNTS)
+                      if not n.startswith(".") and os.path.isdir(os.path.join(REMOTE_ACCOUNTS, n)))
+    except OSError:
+        return []
+
+
+def remote_status():
+    return {
+        "available": os.path.isfile(remote_bin("hyperclixd")) and os.path.isfile(remote_bin("hyperclix-web")),
+        "running": _remote_port_open(),
+        "port": REMOTE_PORT,
+        "ip": remote_local_ip(),
+        "accounts": _remote_accounts(),
+    }
+
+
+def _remote_stop_locked():
+    pid = _remote_pid()
+    if pid > 0:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pid, sig)
+            except OSError:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            for _ in range(16):
+                if not _remote_port_open():
+                    break
+                time.sleep(0.25)
+            if not _remote_port_open():
+                break
+    try:
+        os.unlink(REMOTE_PID)
+    except OSError:
+        pass
+
+
+def remote_stop():
+    with REMOTE_LOCK:
+        _remote_stop_locked()
+    return True, ""
+
+
+def remote_start():
+    """启动设备控制服务（幂等）。dbus-run-session 兜住守护进程与浏览器桥同一条会话总线。"""
+    with REMOTE_LOCK:
+        if _remote_port_open():
+            return True, ""
+        if not (os.path.isfile(remote_bin("hyperclixd")) and os.path.isfile(remote_bin("hyperclix-web"))):
+            return False, "设备控制运行时缺失：%s" % REMOTE_DIR
+        if not _remote_accounts():
+            return False, "还没有手机登录态：%s 下没有账号，请先导入" % REMOTE_ACCOUNTS
+        if _remote_pid_alive():
+            _remote_stop_locked()
+        logs = os.path.join(REMOTE_DATA, "logs")
+        os.makedirs(logs, exist_ok=True)
+        env = dict(os.environ)
+        for key in ("http_proxy", "https_proxy", "all_proxy",
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env.pop(key, None)
+        env["XDG_DATA_HOME"] = REMOTE_DATA
+        env.setdefault("HOME", VAR_DIR)
+        script = "\n".join([
+            "cd " + shlex.quote(REMOTE_DIR),
+            shlex.quote(remote_bin("hyperclixd")) + " --log-dir " + shlex.quote(logs)
+            + " >>" + shlex.quote(REMOTE_LOG) + " 2>&1 &",
+            "sleep 6",
+            "exec " + shlex.quote(remote_bin("hyperclix-web"))
+            + " --local-ip " + shlex.quote(remote_local_ip())
+            + " --port " + str(REMOTE_PORT),
+        ])
+        try:
+            proc = subprocess.Popen(["dbus-run-session", "--", "bash", "-c", script], env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            return False, "启动设备控制服务失败：%s" % exc
+        try:
+            with open(REMOTE_PID, "w", encoding="utf-8") as f:
+                f.write(str(proc.pid))
+        except OSError:
+            pass
+        for _ in range(40):
+            if _remote_port_open():
+                return True, ""
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        return _remote_port_open(), "设备控制服务启动超时（看 %s）" % REMOTE_LOG
+
+
+def _tunnel_websocket(handler, backend_port, rest, backend_host="127.0.0.1"):
+    """把 WebSocket 握手与后续字节原样对接到 backend（HTTP 头已由调用方解析完）。"""
+    try:
+        backend = socket.create_connection((backend_host, backend_port), timeout=10)
+    except OSError:
+        try:
+            handler.send_error(503, "websocket backend is not running")
+        except Exception:
+            pass
+        return
+    handler.close_connection = True
+    client = handler.connection
+    try:
+        lines = ["GET %s HTTP/1.1" % rest]
+        for key, value in handler.headers.items():
+            if key.lower() == "host":
+                continue
+            lines.append("%s: %s" % (key, value))
+        lines.append("Host: %s:%d" % (backend_host, backend_port))
+        backend.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace"))
+        backend.settimeout(15)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = backend.recv(4096)
+            if not chunk:
+                raise OSError("backend closed during handshake")
+            head += chunk
+            if len(head) > 65536:
+                raise OSError("handshake too large")
+        blob, leftover = head.split(b"\r\n\r\n", 1)
+        if b" 101 " not in blob.split(b"\r\n", 1)[0]:
+            raise OSError("backend refused websocket upgrade")
+        client.sendall(blob + b"\r\n\r\n")
+        if leftover:
+            client.sendall(leftover)
+        client.settimeout(None)
+        backend.settimeout(None)
+        peers = [client, backend]
+        while True:
+            ready, _, broken = select.select(peers, [], peers, 300)
+            if broken or not ready:
+                break
+            for src in ready:
+                data = src.recv(65536)
+                if not data:
+                    raise OSError("peer closed")
+                (backend if src is client else client).sendall(data)
+    except Exception:
+        pass
+    finally:
+        try:
+            backend.close()
+        except Exception:
+            pass
+
 
 
 def cmd_main_path():
@@ -1408,6 +1621,59 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _remote_target(self):
+        raw = urllib.parse.urlparse(self.path)
+        path = raw.path
+        if not (path == REMOTE_PROXY_PREFIX or path.startswith(REMOTE_PROXY_PREFIX + "/")):
+            return None
+        rest = path[len(REMOTE_PROXY_PREFIX):] or "/"
+        if raw.query:
+            rest += "?" + raw.query
+        return rest
+
+    def _proxy_remote_http(self, rest):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        headers = {}
+        for key, value in self.headers.items():
+            if key.lower() in {"host", "content-length", "connection", "upgrade",
+                               "transfer-encoding", "keep-alive"}:
+                continue
+            headers[key] = value
+        headers["Host"] = "127.0.0.1:%d" % REMOTE_PORT
+        headers["Connection"] = "close"
+        conn = http.client.HTTPConnection("127.0.0.1", REMOTE_PORT, timeout=60)
+        try:
+            conn.request(self.command, rest, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+        except Exception:
+            conn.close()
+            return self._json({"ok": False, "error": "设备控制服务未运行"}, 502)
+        try:
+            self.send_response(resp.status, resp.reason)
+            for key, value in resp.getheaders():
+                if key.lower() in {"connection", "transfer-encoding", "content-length", "keep-alive"}:
+                    continue
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        finally:
+            conn.close()
+
+    def _dispatch_remote(self):
+        rest = self._remote_target()
+        if rest is None:
+            return None
+        if (self.headers.get("Upgrade") or "").strip().lower() == "websocket":
+            _tunnel_websocket(self, REMOTE_PORT, rest)
+            return True
+        self._proxy_remote_http(rest)
+        return True
+
     def _body_json(self):
         n = int(self.headers.get("Content-Length", "0") or 0)
         if n <= 0 or n > 8 * 1024 * 1024:
@@ -1420,8 +1686,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
+        if self._dispatch_remote():
+            return
         if p == "/api/status":
-            return self._json(service_status())
+            data = service_status()
+            data["remote"] = remote_status()
+            return self._json(data)
         if p == "/api/devices":
             res = HC.call("interconnect.listDevices", {}, timeout=10)
             devices = res.get("devices") if isinstance(res.get("devices"), list) else HC.devices_cache
@@ -1478,12 +1748,24 @@ class Handler(BaseHTTPRequestHandler):
             res = HC.call("interconnect.getFeatureSettings", {}, timeout=6)
             return self._json({"ok": "_error" not in res, "settings": res.get("settings", {}),
                                "error": res.get("_error", "")})
+        if p == "/api/remote/status":
+            return self._json(remote_status())
         if p.startswith("/api/"):
             return self._json({"error": "unknown api"}, 404)
         return self._static(p)
 
     def do_POST(self):
         p = urllib.parse.urlparse(self.path).path
+        if self._dispatch_remote():
+            return
+        if p == "/api/remote/start":
+            ok, err = remote_start()
+            return self._json({"ok": ok, "error": err, "remote": remote_status()},
+                              200 if ok else 500)
+        if p == "/api/remote/stop":
+            ok, err = remote_stop()
+            return self._json({"ok": ok, "error": err, "remote": remote_status()},
+                              200 if ok else 500)
         if p == "/api/send":
             data = self._body_json()
             device_id = str(data.get("deviceId", "") or "")
@@ -1621,6 +1903,12 @@ class GatewayProxyHandler(BaseHTTPRequestHandler):
     def _proxy(self):
         raw_path = self.path or "/"
         prefix = "/app/mike-hyper"
+        # WebSocket 不能在 http.client 里转发：升级后改走原始 socket 隧道。
+        if (self.headers.get("Upgrade") or "").strip().lower() == "websocket":
+            rest = raw_path[len(prefix):] if raw_path.startswith(prefix) else raw_path
+            if not rest.startswith("/"):
+                rest = "/" + rest
+            return _tunnel_websocket(self, PORT, rest)
         # 网关入口不带尾斜杠时，相对资源会被解析到 /app/style.css；301 到带斜杠路径。
         if raw_path == prefix:
             self.send_response(301)

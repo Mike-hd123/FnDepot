@@ -10,6 +10,10 @@ nav{display:flex;flex-direction:column;gap:6px}.nav{position:relative;padding:11
 .hero{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:22px 26px;border-radius:20px;background:linear-gradient(120deg,#1d4ed8,#3b82f6 55%,#93c5fd);color:#fff;margin-bottom:20px;box-shadow:var(--shadow);flex-shrink:0}.hero h1{margin:0 0 6px;font-size:25px}.hero p{margin:0;font-size:13px;opacity:.9}.hero-chip{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;max-width:440px}
 .chip{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:6px 12px;font-size:12px;white-space:nowrap}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#fde68a}.dot.on{background:#86efac}
 .page{display:none;flex:1;min-height:0;overflow:auto;padding-right:4px}.page.active{display:block}.page .panel:last-child{margin-bottom:0}
+/* 卡片上边距统一：.grid 内的 panel 靠 gap 排，网格后面再跟卡片时补足间距 */
+.page>*+*{margin-top:16px}
+#remoteFrame{width:100%;height:calc(100vh - 340px);min-height:420px;border:0;border-radius:12px;background:#0b1220;display:block}
+#remoteFrame[hidden],#remotePlaceholder[hidden]{display:none}
 .block-head{display:flex;align-items:center;gap:10px;margin-bottom:14px}.block-head h2{font-size:19px;margin:0}.block-head .hint{margin-left:auto;color:var(--muted);font-size:12px}.badge{display:grid;place-items:center;width:26px;height:26px;border-radius:8px;background:#dbeafe;color:var(--blue);font-size:12px;font-weight:700}
 .grid{display:grid;grid-template-columns:1.05fr .95fr;gap:16px}.grid>*{min-width:0}.stack{display:flex;flex-direction:column;gap:16px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}.grid .panel{margin-bottom:0}.panel h3{margin:0 0 12px;font-size:15px}.panel-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.panel-head h3{margin:0}
@@ -44,6 +48,8 @@ button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8
   .hero-chip{max-width:360px}
 }
 @media(max-width:860px){
+  .page>*+*{margin-top:12px}
+  #remoteFrame{height:70vh;min-height:360px}
   body{height:auto;min-height:100vh;overflow-x:hidden;overflow-y:auto}
   body.nav-open{overflow:hidden}
   .app{height:auto;min-height:100vh;width:100%;max-width:100%;overflow-x:hidden;overflow-y:visible;flex-direction:column}

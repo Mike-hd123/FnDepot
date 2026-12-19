@@ -35,6 +35,7 @@ function esc(s) {
 function showPage(name) {
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
+  if (name === 'remote') ensureRemote();
 }
 document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e) => {
   e.preventDefault();
@@ -121,7 +122,8 @@ async function loadStatus() {
   const chip = (label, on) => `<span class="chip"><span class="dot ${on?'on':''}"></span>${label} ${on?'运行中':'未运行'}</span>`;
   $('#serviceChips').innerHTML = chip('控制台', s.web && s.web.running) +
     chip('HyperConnect', s.hyperconnect && s.hyperconnect.running) +
-    chip('MiPlay', s.mixplay && s.mixplay.running);
+    chip('MiPlay', s.mixplay && s.mixplay.running) +
+    chip('设备控制', s.remote && s.remote.running);
   $('#footVersion').textContent = 'v' + (s.version || '1.2.0-2');
   const m = s.mixplay || {};
   const a = s.audio || {};
@@ -302,12 +304,17 @@ function syncLocalAudioVisibility() {
 }
 $('#refreshAudio').addEventListener('click', async () => { await loadAudio(); toast('已重新枚举声卡'); });
 async function postAudio(enabled) {
-  const devices = Array.from(document.querySelectorAll('#localAudioList .audio-cb:checked'))
-    .map((el) => el.value);
-  const localEnabled = localSelected();
+  // 广播开关现在在「设置」页；若声卡列表尚未渲染出来，就不要提交空 devices，
+  // 否则会把已保存的声卡选择清空——交给后端沿用当前配置。
+  const boxes = document.querySelectorAll('#localAudioList .audio-cb');
+  const payload = {enabled};
+  if (boxes.length) {
+    payload.devices = Array.from(boxes).filter((el) => el.checked).map((el) => el.value);
+    payload.localEnabled = localSelected();
+  }
   const name = ($('#mixplayName') && $('#mixplayName').value.trim()) || '';
   const r = await api('/api/audio/device', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({devices, enabled, localEnabled})});
+    body: JSON.stringify(payload)});
   if (!r.ok) {
     toast('失败：' + (r.error || '未知错误'), true);
     await loadAudio();
@@ -504,6 +511,63 @@ async function saveAccountScope(scope) {
 $('#saveAccountScope').addEventListener('click', async () => {
   await saveAccountScope($('#accountScope').value);
 });
+
+// ---- 设备控制（HyperClix 远程控制）----
+let remoteAutoStarted = false;
+function renderRemote(r) {
+  const state = $('#remoteState');
+  if (!state) return;
+  r = r || {};
+  const accounts = r.accounts || [];
+  const parts = [r.available ? (r.running ? '运行中' : '未启动') : '运行时缺失'];
+  if (r.port) parts.push('127.0.0.1:' + r.port);
+  if (!accounts.length) parts.push('无手机登录态');
+  state.textContent = parts.join(' · ');
+  $('#remoteStart').disabled = !!r.running || !r.available || !accounts.length;
+  $('#remoteStop').disabled = !r.running;
+  $('#remoteReload').disabled = !r.running;
+  if (r.running && $('#remoteFrame').hidden) attachRemoteFrame();
+  if (!r.running && !$('#remoteFrame').hidden) detachRemoteFrame();
+}
+function attachRemoteFrame() {
+  const frame = $('#remoteFrame');
+  $('#remotePlaceholder').hidden = true;
+  frame.hidden = false;
+  // API_BASE 兼顾端口入口（/）与统一网关（/app/mike-hyper/）。
+  frame.src = API_BASE + '/control/?t=' + Date.now();
+}
+function detachRemoteFrame() {
+  const frame = $('#remoteFrame');
+  frame.hidden = true;
+  frame.src = 'about:blank';
+  const ph = $('#remotePlaceholder');
+  ph.hidden = false;
+  ph.textContent = '服务已停止，点「启动」重新连接';
+}
+async function ensureRemote() {
+  const st = await api('/api/remote/status');
+  renderRemote(st);
+  if (st.running || remoteAutoStarted || !st.available || !(st.accounts || []).length) return;
+  remoteAutoStarted = true;
+  $('#remoteState').textContent = '正在启动…';
+  const r = await api('/api/remote/start', {method: 'POST'});
+  renderRemote(r.remote || st);
+  if (!r.ok) toast('设备控制启动失败：' + (r.error || '未知错误'), true);
+}
+$('#remoteStart').addEventListener('click', async () => {
+  $('#remoteStart').disabled = true;
+  $('#remoteState').textContent = '正在启动…';
+  const r = await api('/api/remote/start', {method: 'POST'});
+  renderRemote(r.remote || (await api('/api/remote/status')));
+  toast(r.ok ? '设备控制已启动' : ('启动失败：' + (r.error || '未知错误')), !r.ok);
+});
+$('#remoteStop').addEventListener('click', async () => {
+  const r = await api('/api/remote/stop', {method: 'POST'});
+  renderRemote(r.remote || (await api('/api/remote/status')));
+  toast(r.ok ? '设备控制已停止' : ('停止失败：' + (r.error || '未知错误')), !r.ok);
+});
+$('#remoteReload').addEventListener('click', () => { attachRemoteFrame(); toast('已重新加载画面'); });
+
 const AUTH_STATE_KEY = 'mh-app-auth-state';
 const AUTH_MODE_KEY = 'mh-app-auth-mode';
 function setAuthStatus(msg, bad, hide) {

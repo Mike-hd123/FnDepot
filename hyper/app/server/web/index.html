@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联 · 精简版</title>
-<link rel="stylesheet" href="style.css?v=20261218a">
+<link rel="stylesheet" href="style.css?v=20261219b">
 </head>
 <body>
 <div class="app">
@@ -19,7 +19,8 @@
     </div>
     <nav id="sideNav">
       <a class="nav active" data-page="transfer" href="#transfer" title="设备互传"><i>⇄</i><span>设备互传</span></a>
-      <a class="nav" data-page="mixplay" href="#mixplay" title="MiPlay 接收端"><i>♪</i><span>MiPlay 接收端</span></a>
+      <a class="nav" data-page="mixplay" href="#mixplay" title="设备妙播"><i>♪</i><span>设备妙播</span></a>
+      <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>⧉</i><span>设备控制</span></a>
       <a class="nav" data-page="account" href="#account" title="小米账号"><i>◎</i><span>小米账号</span></a>
       <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
     </nav>
@@ -29,7 +30,7 @@
 
   <main class="main">
     <header class="hero">
-      <div><h1>设备工作台</h1><p>局域网文件互传 · 本机接收端 · 账号登录</p></div>
+      <div><h1>设备工作台</h1><p>局域网文件互传 · 设备妙播 · 设备控制 · 账号登录</p></div>
       <div class="hero-chip" id="serviceChips">状态加载中…</div>
     </header>
 
@@ -65,20 +66,12 @@
     </section>
 
     <section id="mixplay" class="page">
-      <div class="block-head"><span class="badge">02</span><h2>MiPlay 接收端</h2><span class="hint">仅本机后台服务 · Web 127.0.0.1 · 不对外</span></div>
+      <div class="block-head"><span class="badge">02</span><h2>设备妙播</h2><span class="hint">手机投音到本机 · 后台服务 127.0.0.1 · 不对外</span></div>
       <div class="grid">
         <div class="panel">
           <div class="panel-head"><h3>接收服务</h3></div>
           <div id="mixStatus" class="kv">状态加载中…</div>
-          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。</p>
-        </div>
-        <div class="panel">
-          <div class="panel-head"><h3>广播名称</h3><label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label></div>
-          <label>设备名称（手机投音时显示）
-            <input id="mixplayName" type="text" maxlength="48" placeholder="NAS 设备名">
-          </label>
-          <div class="actions"><button id="saveAudio" class="primary">保存并重启接收端</button></div>
-          <p class="note" id="audioHint">关闭开关即停止 MiPlay 服务；文件互传不受影响。</p>
+          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。广播开关与广播名称已移到「设置」页。</p>
         </div>
       </div>
       <div class="panel" id="mixOutputsPanel">
@@ -105,8 +98,25 @@
       </div>
     </section>
 
+    <section id="remote" class="page">
+      <div class="block-head"><span class="badge">03</span><h2>设备控制</h2><span class="hint">手机投屏与触控 · 局域网直连</span></div>
+      <div class="panel">
+        <div class="panel-head"><h3>控制服务</h3><span class="hint" id="remoteState">状态加载中…</span></div>
+        <div class="actions">
+          <button id="remoteStart" class="primary">启动</button>
+          <button id="remoteStop" class="ghost">停止</button>
+          <button id="remoteReload" class="ghost">重新加载画面</button>
+        </div>
+        <p class="note">服务按需启动，只监听本机 127.0.0.1:18082 并由控制台反代，不额外对外开端口。画面走局域网直连，手机端会显示「正在使用妙享桌面」，用完点「停止」即可释放手机侧会话。</p>
+      </div>
+      <div class="panel" id="remoteFramePanel">
+        <div id="remotePlaceholder" class="empty">点「启动」后在这里显示手机画面</div>
+        <iframe id="remoteFrame" title="设备控制" src="about:blank" hidden></iframe>
+      </div>
+    </section>
+
     <section id="account" class="page">
-      <div class="block-head"><span class="badge">03</span><h2>小米账号</h2><span class="hint">应用内扫码登录 · 不依赖其它应用</span></div>
+      <div class="block-head"><span class="badge">04</span><h2>小米账号</h2><span class="hint">应用内扫码登录 · 不依赖其它应用</span></div>
       <div class="grid">
         <div class="panel">
           <div class="panel-head"><h3>登录状态</h3><button id="accountLogin" class="primary">扫码登录</button></div>
@@ -127,7 +137,7 @@
     </section>
 
     <section id="settings" class="page">
-      <div class="block-head"><span class="badge">04</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
+      <div class="block-head"><span class="badge">05</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
       <div class="panel">
         <div id="authStatus" class="banner hidden" role="status"></div>
         <label>文件共享存放目录（HyperConnect 接收目录）
@@ -154,11 +164,19 @@
         </div>
         <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」只放宽账号比对，设备类型、DID 与签名校验照常执行；「关闭互传」会停止广播互传服务并拒绝所有传入连接，MiPlay 投屏接收不受影响。</p>
       </div>
+      <div class="panel">
+        <div class="panel-head"><h3>MiPlay 广播</h3><label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label></div>
+        <label>设备名称（手机投音时显示）
+          <input id="mixplayName" type="text" maxlength="48" placeholder="NAS 设备名">
+        </label>
+        <div class="actions"><button id="saveAudio" class="primary">保存并重启接收端</button></div>
+        <p class="note" id="audioHint">关闭开关即停止 MiPlay 服务；文件互传不受影响。</p>
+      </div>
       <div class="panel" id="configPanel"></div>
     </section>
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="app.js?v=20261219b"></script>
+<script type="module" src="app.js?v=20261219d"></script>
 </body>
 </html>
