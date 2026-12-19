@@ -839,16 +839,20 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
                     json!({"peer": peer.to_string(), "stage": format!("{:?}", hs.stage())}),
                 );
                 let idh = id_hash.clone();
-                if let Err(e) = serve_one_connection(
-                    stream,
-                    &mut hs,
-                    &mut count,
-                    &shutdown,
-                    &idh,
-                    &media_ctx,
-                ) {
-                    emit("serve_conn_error", json!({"error": format!("{e:#}")}));
-                }
+                let stop = shutdown.clone();
+                let ctx = media_ctx.clone();
+                // 每条连接一个线程。真机的手机/平板会长期挂心跳（每 5 秒一次），
+                // 单线程 accept 会被一条空闲连接堵死：其它设备连进来只发得出一帧
+                // cmd 54 就再也收不到应答，表现就是「设备从妙播列表里消失」。
+                thread::spawn(move || {
+                    let mut hs = hs;
+                    let mut count = count;
+                    if let Err(e) =
+                        serve_one_connection(stream, &mut hs, &mut count, &stop, &idh, &ctx)
+                    {
+                        emit("serve_conn_error", json!({"error": format!("{e:#}")}));
+                    }
+                });
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(200));

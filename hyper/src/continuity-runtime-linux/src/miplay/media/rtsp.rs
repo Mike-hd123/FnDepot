@@ -371,17 +371,40 @@ pub fn run_media_channel(
         serde_json::json!({"local": local, "peer": phone.to_string()}),
     );
     let mut sink = MediaSink::new(pcm_addr)?;
+    let mut parser = RtspParser::new();
     let mut buf = vec![0u8; 64 * 1024];
     let started = Instant::now();
     let mut last_report = Instant::now();
+    let mut rtp_packets: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
         match stream.read(&mut buf) {
             Ok(0) => {
-                emit("media_eof", serde_json::json!({"ts_bytes": sink.ts_bytes}));
+                emit("media_eof", serde_json::json!({"ts_bytes": sink.ts_bytes, "rtp": rtp_packets}));
                 break;
             }
             Ok(n) => {
-                sink.feed_ts(&buf[..n])?;
+                parser.push(&buf[..n]);
+                while let Some(item) = parser.next_item() {
+                    match item {
+                        // 真机在这条连接上发的是 RTSP `$` 交织帧，帧内是 RTP，
+                        // RTP 载荷才是 MPEG-TS（不是裸 TS 流）。
+                        RtspItem::Interleaved { payload, .. } => {
+                            rtp_packets += 1;
+                            let cc = payload.first().map(|b| (b & 0x0f) as usize).unwrap_or(0);
+                            let off = 12 + 4 * cc;
+                            if payload.len() > off {
+                                let body = &payload[off..];
+                                sink.feed_ts(body)?;
+                            }
+                        }
+                        RtspItem::Message(m) => {
+                            emit(
+                                "media_rtsp",
+                                serde_json::json!({"start": m.start, "cseq": m.cseq()}),
+                            );
+                        }
+                    }
+                }
                 if last_report.elapsed() >= Duration::from_secs(5) {
                     last_report = Instant::now();
                     emit(
@@ -391,6 +414,7 @@ pub fn run_media_channel(
                             "ts_bytes": sink.ts_bytes,
                             "adts_bytes": sink.adts_bytes,
                             "pcm_bytes": sink.pcm_bytes,
+                            "rtp_packets": rtp_packets,
                             "sample_rate": sink.sample_rate,
                             "channels": sink.channels,
                         }),
@@ -414,9 +438,25 @@ pub fn run_media_channel(
             "elapsed_s": started.elapsed().as_secs_f64().round(),
             "ts_bytes": sink.ts_bytes,
             "pcm_bytes": sink.pcm_bytes,
+            "rtp_packets": rtp_packets,
         }),
     );
     Ok(())
+}
+
+/// 起一个线程跑媒体通道（连回手机读裸 TS）。
+fn start_media_thread(
+    sock: ReservedPort,
+    phone: SocketAddrV4,
+    pcm: Option<SocketAddr>,
+    stop: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut log = |ev: &str, v: serde_json::Value| emit_line(ev, v);
+        if let Err(e) = run_media_channel(sock, phone, pcm, stop, &mut log) {
+            emit_line("media_error", serde_json::json!({"error": e.to_string()}));
+        }
+    });
 }
 
 /// 完整跑一遍：连手机 → RTSP 协商 → PLAY 后拉起媒体通道。
@@ -434,9 +474,9 @@ pub fn run_session(
     stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
 
     let image_sock = reserve_port(local_ip)?;
-    let mut multi_sock = reserve_port(local_ip)?;
+    let mut media_sock = Some(reserve_port(local_ip)?);
     let image_port = image_sock.port;
-    let multi_port = multi_sock.port;
+    let multi_port = media_sock.as_ref().map(|s| s.port).unwrap_or(0);
 
     let mut parser = RtspParser::new();
     let mut sent_options = false;
@@ -447,7 +487,6 @@ pub fn run_session(
     let mut rtp_packets: u64 = 0;
     let mut last_latency = Instant::now();
     let mut latency_cseq = 1000u32;
-    let mut media_started = false;
     let mut buf = vec![0u8; 32 * 1024];
 
     while !stop.load(Ordering::Relaxed) {
@@ -476,37 +515,32 @@ pub fn run_session(
                 RtspItem::Message(msg) => {
                     let cseq = msg.cseq();
                     if msg.is_response() {
+                        emit(
+                            "wfd_response",
+                            serde_json::json!({
+                                "start": msg.start,
+                                "cseq": cseq,
+                                "session": msg.session_id(),
+                                "transport": msg.header("Transport"),
+                            }),
+                        );
                         if msg.is_ok() && sent_setup && !sent_play && msg.session_id().is_some() {
                             session = msg.session_id().unwrap_or_default();
                             let body = build_play(phone.ip().to_owned(), 3, &session);
                             stream.write_all(body.as_bytes())?;
                             sent_play = true;
+                            // 真机在 PLAY 发出后约 0.4 秒就把媒体通道连上了，
+                            // 这里紧跟 PLAY 拉起，避免手机等不到接收端。
+                            if let Some(sock) = media_sock.take() {
+                                start_media_thread(sock, phone, pcm_addr, stop.clone());
+                            }
                             emit("wfd_play", serde_json::json!({"session": session}));
                         } else if msg.is_ok() && sent_play && !playing {
                             playing = true;
-                            emit("wfd_playing", serde_json::json!({"session": session}));
-                            if !media_started {
-                                media_started = true;
-                                let multi = std::mem::replace(
-                                    &mut multi_sock,
-                                    reserve_port(local_ip)?,
-                                );
-                                let st = stop.clone();
-                                let sink = pcm_addr;
-                                std::thread::spawn(move || {
-                                    let mut log = |ev: &str, v: serde_json::Value| {
-                                        emit_line(ev, v);
-                                    };
-                                    if let Err(e) =
-                                        run_media_channel(multi, phone, sink, st, &mut log)
-                                    {
-                                        emit_line(
-                                            "media_error",
-                                            serde_json::json!({"error": e.to_string()}),
-                                        );
-                                    }
-                                });
+                            if let Some(sock) = media_sock.take() {
+                                start_media_thread(sock, phone, pcm_addr, stop.clone());
                             }
+                            emit("wfd_playing", serde_json::json!({"session": session}));
                         }
                         continue;
                     }
@@ -529,15 +563,31 @@ pub fn run_session(
                         _ => build_ok(cseq, &[], Some("text/parameters"), ""),
                     };
                     stream.write_all(reply.as_bytes())?;
+                    let body_text = msg.body_text();
+                    let body_show: String = body_text
+                        .chars()
+                        .filter(|c| c.is_ascii_graphic() || *c == '\n' || *c == ' ' || *c == ':')
+                        .take(200)
+                        .collect();
                     emit(
                         "wfd_reply",
-                        serde_json::json!({"method": method, "cseq": cseq}),
+                        serde_json::json!({"method": method, "cseq": cseq, "body": body_show}),
                     );
 
                     if method == "OPTIONS" && !sent_options {
                         sent_options = true;
                         let body = build_options(1);
                         stream.write_all(body.as_bytes())?;
+                    }
+                    // 真机在收到带 wfd_presentation_URL 的 SET_PARAMETER 之后、
+                    // 还没做 SETUP 时就已经把媒体通道连上了（抓包 0.073s vs 0.088s）。
+                    // 连晚了手机就一直不推流，所以这里提前连。
+                    if method == "SET_PARAMETER"
+                        && msg.body_text().contains("wfd_presentation_URL")
+                    {
+                        if let Some(sock) = media_sock.take() {
+                            start_media_thread(sock, phone, pcm_addr, stop.clone());
+                        }
                     }
                     if method == "SET_PARAMETER"
                         && msg.body_text().contains("wfd_trigger_method")
@@ -554,7 +604,7 @@ pub fn run_session(
                 }
             }
         }
-        if playing && last_latency.elapsed() >= Duration::from_secs(1) {
+        if playing && last_latency.elapsed() >= Duration::from_millis(300) {
             last_latency = Instant::now();
             latency_cseq = latency_cseq.wrapping_add(1);
             let body = build_video_latency(latency_cseq, 0, rtp_packets);
