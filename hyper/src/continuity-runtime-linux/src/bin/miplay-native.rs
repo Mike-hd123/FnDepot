@@ -71,6 +71,10 @@ struct Args {
     /// 只做控制通道：跳过 mDNS 发现与 Lyra 握手，直接守着 8899 等手机连进来。
     /// 这是真实拓扑（手机是客户端），也是验证净室帧解析的唯一可行入口。
     control_only: bool,
+    /// 发送端模式：把音频推给这台音箱（`ip:port`，通常 8899）。
+    push_target: String,
+    /// 发送端 WFD RTSP 监听端口（`wfd://` 里给音箱的那个）。
+    push_port: u16,
     /// Skip the mDNS responder (default: respond in --control-only mode).
     no_advertise: bool,
     /// Explicit LAN IPv4 to advertise; otherwise auto-detected.
@@ -92,6 +96,8 @@ impl Default for Args {
             interface_name: String::new(),
             self_test: false,
             self_test_seconds: 2.0,
+            push_target: String::new(),
+            push_port: 37777,
             help: false,
             data_dir: None,
             session: None,
@@ -161,6 +167,14 @@ fn parse_args() -> Args {
             "--name" => args.name = take_value!(it, "--name"),
             "--dev" => args.dev = take_value!(it, "--dev"),
             "--expected-ip" => args.expected_ip = take_value!(it, "--expected-ip"),
+            "--push" => args.push_target = take_value!(it, "--push"),
+            "--push-port" => {
+                let raw = take_value!(it, "--push-port");
+                match raw.parse() {
+                    Ok(p) => args.push_port = p,
+                    Err(_) => eprintln!("[miplay-native] invalid --push-port: {raw:?}"),
+                }
+            }
             "--pcm-host" => args.pcm_host = take_value!(it, "--pcm-host"),
             "--pcm-port" => {
                 let raw = take_value!(it, "--pcm-port");
@@ -1163,6 +1177,38 @@ fn serve_one_connection(
     }
 }
 
+/// 发送端模式：本机当投流源，把音频推给真实音箱。
+fn run_push_mode(args: &Args, stop: Arc<AtomicBool>) -> anyhow::Result<&'static str> {
+    use mi_continuity_linux::miplay::source::{run_push, PushOptions};
+    let speaker: std::net::SocketAddrV4 = args
+        .push_target
+        .parse()
+        .map_err(|e| anyhow::anyhow!("--push 需要 ip:port：{e}"))?;
+    let local_ip = interface_ipv4(&args.interface_name)
+        .or(args.advertise_ip)
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let id_seed = if args.idm_instance_id.trim().is_empty() {
+        args.lyra_instance_id.clone()
+    } else {
+        args.idm_instance_id.clone()
+    };
+    let opts = PushOptions {
+        speaker,
+        local_ip,
+        wfd_port: args.push_port,
+        source_name: if args.name.is_empty() {
+            "NAS".to_owned()
+        } else {
+            args.name.clone()
+        },
+        model: "MiPlay Source".to_owned(),
+        bt_mac: "00000000000000000000000000000000".to_owned(),
+    };
+    let _ = idm_short_id(&id_seed);
+    run_push(&opts, stop, |ev, f| emit(ev, f))?;
+    Ok("push-stopped")
+}
+
 fn run_control_only(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static str> {
     anyhow::ensure!(
         args.control_port != 0,
@@ -1231,6 +1277,8 @@ fn main() {
     }
     let result = if args.self_test {
         self_test_pcm(&args, &shutdown)
+    } else if !args.push_target.is_empty() {
+        run_push_mode(&args, stop)
     } else if args.serve {
         run_serve(&args, shutdown)
     } else if args.control_only {
