@@ -24,8 +24,8 @@ use mi_continuity_linux::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    io::{self, BufRead, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         Arc,
@@ -66,6 +66,8 @@ struct Args {
     control_key_hex: String,
     /// 是否与手机属于同一小米账号（影响 isSameAccount 应答）。
     same_account: bool,
+    /// 净室接收端模式：advertise 自己 + 守 8899，跑明文握手到能力协商完成。
+    serve: bool,
     /// 只做控制通道：跳过 mDNS 发现与 Lyra 握手，直接守着 8899 等手机连进来。
     /// 这是真实拓扑（手机是客户端），也是验证净室帧解析的唯一可行入口。
     control_only: bool,
@@ -99,6 +101,7 @@ impl Default for Args {
             control_port: 8899,
             control_key_hex: String::new(),
             same_account: false,
+            serve: false,
             control_only: false,
             no_advertise: false,
             advertise_ip: None,
@@ -209,6 +212,7 @@ fn parse_args() -> Args {
             }
             "--control-key" => args.control_key_hex = take_value!(it, "--control-key"),
             "--same-account" => args.same_account = true,
+            "--serve" => args.serve = true,
             "--control-only" => args.control_only = true,
             "--no-advertise" => args.no_advertise = true,
             "--advertise-ip" => {
@@ -254,6 +258,7 @@ fn print_help() {
     println!("  --control-port N         control listener port, default 8899, 0 disables");
     println!("  --control-key HEX        AES session key (16/24/32 bytes hex); omitted = observe-only");
     println!("  --same-account           answer isSameAccount with 1 (requires --control-key)");
+    println!("  --serve                  clean-room receiver: advertise + plaintext handshake on 8899");
     println!("  --control-only           serve the control channel only; skip mDNS + Lyra handshake");
     println!("  --no-advertise           do not run the mDNS responder in --control-only mode");
     println!("  --advertise-ip IP        LAN IPv4 to advertise (auto-detected by default)");
@@ -694,6 +699,182 @@ fn run_receive(
 /// 而 `run_receive` 走的是 Lyra 的「拨出去」流程，两者方向相反。
 /// 这个入口专门用来在真机上验证控制帧解析：手机连上来，我们把收到的每一帧
 /// 原样上报，有密钥就解密并应答，没密钥就只报长度与计数。
+/// 起 mDNS 广播线程（`--control-only` 与 `--serve` 共用）。
+///
+/// 不广播的话手机在妙播里看不到净室接收端；`--no-advertise` 可关掉，
+/// 便于与第三方桥接并存时只保留一套广播。
+fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
+    if args.no_advertise {
+        return;
+    }
+    let ipv4 = args.advertise_ip.unwrap_or_else(|| {
+        local_ipv4_interfaces()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Ipv4Addr::new(127, 0, 0, 1))
+    });
+    let lyra_instance = args.lyra_instance_id.trim().to_ascii_uppercase();
+    if lyra_instance.len() != 8 || !lyra_instance.bytes().all(|b| b.is_ascii_hexdigit()) {
+        emit(
+            "advertise_error",
+            json!({"error": "--lyra-instance-id must be 8 hex digits (e.g. DEADBEEF)"}),
+        );
+        return;
+    }
+    // MIKE_DEVICE_NAME / MIKE_DEV 允许不改启动参数就换广播身份。
+    let name = std::env::var("MIKE_DEVICE_NAME")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if args.name.is_empty() {
+                "MePro".to_owned()
+            } else {
+                args.name.clone()
+            }
+        });
+    let dev = std::env::var("MIKE_DEV")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| args.dev.trim().to_owned());
+    let id_hash: String = lyra_instance.chars().take(4).collect();
+    thread::spawn(move || {
+        match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev) {
+            Ok(mut adv) => {
+                if let Err(e) = adv.serve(shutdown, |n, f| emit(n, f)) {
+                    emit("advertise_error", json!({"error": e.to_string()}));
+                }
+            }
+            Err(e) => emit("advertise_error", json!({"error": e.to_string()})),
+        }
+    });
+}
+
+/// 净室接收端模式：advertise 自己 + 守 8899，跑**明文握手**到能力协商完成。
+///
+/// 握手顺序见 `miplay::control::handshake_server`（cmd 54→55/40→41→34→0→34/34/1）。
+/// 到 `AuthPending` 后 cmd 2/3 的 `authMsg` 需要会话密钥，来源未解，
+/// 本模式**只记录不响应**，用来观察手机在缺少认证应答时的真实行为。
+fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static str> {
+    anyhow::ensure!(
+        args.control_port != 0,
+        "--serve requires a non-zero --control-port"
+    );
+    let addr = format!("0.0.0.0:{}", args.control_port);
+    let listener = TcpListener::bind(&addr)?;
+    listener.set_nonblocking(true)?;
+    // 本端上报的 did：默认用真机取样里第三方桥接报的那个 14 位数字，
+    // 可用 MIKE_SERVE_DID 覆盖。
+    let did = std::env::var("MIKE_SERVE_DID")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "09439343079670".to_owned());
+    emit(
+        "serve_listening",
+        json!({"addr": addr, "did": did, "advertise": !args.no_advertise}),
+    );
+    spawn_advertiser(args, shutdown.clone());
+
+    let mut hs = mi_continuity_linux::miplay::control::handshake_server::ServerHandshake::new(did);
+    let mut count: u32 = 0;
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                emit(
+                    "serve_peer",
+                    json!({"peer": peer.to_string(), "stage": format!("{:?}", hs.stage())}),
+                );
+                if let Err(e) = serve_one_connection(stream, &mut hs, &mut count, &shutdown) {
+                    emit("serve_conn_error", json!({"error": format!("{e:#}")}));
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                emit("serve_accept_error", json!({"error": e.to_string()}));
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+    Ok("serve-stopped")
+}
+
+/// 处理一条控制连接：按 9 字节外层包裹取帧，喂握手状态机，把应答写回。
+fn serve_one_connection(
+    mut stream: TcpStream,
+    hs: &mut mi_continuity_linux::miplay::control::handshake_server::ServerHandshake,
+    count: &mut u32,
+    shutdown: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    use mi_continuity_linux::miplay::control::{handshake_server::Stage, outer};
+    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+    let _ = stream.set_nodelay(true);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                emit(
+                    "serve_peer_closed",
+                    json!({"stage": format!("{:?}", hs.stage())}),
+                );
+                return Ok(());
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        loop {
+            let Some((head, body, used)) = outer::take(&buf) else {
+                break;
+            };
+            buf.drain(..used);
+            let encrypted = body.starts_with(&[0x00, 0x07, 0x01, 0xe0]);
+            emit(
+                "serve_frame",
+                json!({
+                    "cid": head.cid,
+                    "outer": head.outer,
+                    "count": head.count,
+                    "len": body.len(),
+                    "encrypted": encrypted,
+                    "stage": format!("{:?}", hs.stage()),
+                }),
+            );
+            let replies = hs.on_frame(head.cid, &body);
+            if replies.is_empty() && hs.stage() == Stage::AuthPending {
+                emit(
+                    "serve_auth_pending",
+                    json!({
+                        "cid": head.cid,
+                        "len": body.len(),
+                        "note": "cmd 2/3 needs the session key; observe-only",
+                    }),
+                );
+            }
+            for r in replies {
+                let wire = outer::encode(r.cid, head.outer, *count, &r.body)?;
+                *count = count.wrapping_add(1);
+                stream.write_all(&wire)?;
+                emit(
+                    "serve_reply",
+                    json!({"cid": r.cid, "outer": head.outer, "len": r.body.len()}),
+                );
+            }
+        }
+    }
+}
+
 fn run_control_only(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static str> {
     anyhow::ensure!(
         args.control_port != 0,
@@ -716,57 +897,7 @@ fn run_control_only(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'
         server.has_key()
     );
 
-    // mDNS responder: without this the phone cannot see the clean-room
-    // receiver in 妙播.  SO_REUSEPORT lets the original bridge keep running
-    // during the measurement; the two packet sets are told apart by AppData.
-    if !args.no_advertise {
-        let ipv4 = args.advertise_ip.unwrap_or_else(|| {
-            local_ipv4_interfaces()
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| Ipv4Addr::new(127, 0, 0, 1))
-        });
-        let lyra_instance = args.lyra_instance_id.trim().to_ascii_uppercase();
-        if lyra_instance.len() != 8 || !lyra_instance.bytes().all(|b| b.is_ascii_hexdigit()) {
-            emit(
-                "advertise_error",
-                json!({"error": "--lyra-instance-id must be 8 hex digits (e.g. DEADBEEF)"}),
-            );
-        } else {
-            // MIKE_DEVICE_NAME wins over --name so a deployment can rename the
-            // advertised peer without touching the launcher.
-            let name = std::env::var("MIKE_DEVICE_NAME")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| {
-                    if args.name.is_empty() {
-                        "MePro".to_owned()
-                    } else {
-                        args.name.clone()
-                    }
-                });
-            // MIKE_DEV wins over --dev so the advertised device type can be
-            // switched without touching the launcher.
-            let dev = std::env::var("MIKE_DEV")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| args.dev.trim().to_owned());
-            let id_hash: String = lyra_instance.chars().take(4).collect();
-            let adv_shutdown = shutdown.clone();
-            thread::spawn(move || {
-                match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev) {
-                    Ok(mut adv) => {
-                        if let Err(e) = adv.serve(adv_shutdown, |n, f| emit(n, f)) {
-                            emit("advertise_error", json!({"error": e.to_string()}));
-                        }
-                    }
-                    Err(e) => emit("advertise_error", json!({"error": e.to_string()})),
-                }
-            });
-        }
-    }
+    spawn_advertiser(args, shutdown.clone());
 
     server.serve(|name, fields| emit(name, fields))?;
     Ok("control-only-stopped")
@@ -812,6 +943,8 @@ fn main() {
     }
     let result = if args.self_test {
         self_test_pcm(&args, &shutdown)
+    } else if args.serve {
+        run_serve(&args, shutdown)
     } else if args.control_only {
         run_control_only(&args, shutdown)
     } else {

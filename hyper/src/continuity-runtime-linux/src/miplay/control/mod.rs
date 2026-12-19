@@ -7,6 +7,7 @@
 pub mod command;
 pub mod frame;
 pub mod handshake_server;
+pub mod outer;
 pub mod plain;
 pub mod reply;
 pub mod server;
