@@ -56,6 +56,9 @@ _SHARE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(M
 DEFAULT_RECEIVE_DIR = os.path.join(_SHARE_ROOT, "share")
 HC_DATA_DIR = os.environ.get("HC_DATA_DIR") or os.path.join(VAR_DIR, "hc-data")
 HC_ACCOUNT_DIR = os.path.join(HC_DATA_DIR, "hyperconnect-continuity")
+# 音箱推流（MiNA）用的数据目录与命令行入口
+SPEAKER_DIR = os.path.join(VAR_DIR, "music")
+SPEAKER_BIN = os.path.join(APP_DIR, "bin", "mh-speaker")
 ACCOUNT_DEVICE_ID_FILE = os.path.join(VAR_DIR, "account-device-id")
 ACCOUNT_BASE_URL = "https://account.xiaomi.com"
 ACCOUNT_UA = "MiHome/6.0.0 (Linux; Android 10) AppleWebKit/537.36"
@@ -603,6 +606,8 @@ def account_poll(sid):
         # 复用同一份小米登录：把 userId/passToken 写入内置 妙播 并重启子服务使其生效。
         # 不打印/不回显凭证；同步失败不影响 HC 登录结果。
         mp_ok, mp_warning = sync_account_to_miplay(cred)
+        # 同一次扫码顺手把音箱（micoapi）令牌也换出来，省得再扫一次。
+        sp_ok, sp_warning = sync_account_to_speaker(cred)
         with ACCOUNT_LOCK:
             ACCOUNT_SESSIONS.pop(sid, None)
         return {
@@ -613,6 +618,8 @@ def account_poll(sid):
             "error": res.get("_error", ""),
             "miplaySynced": bool(mp_ok),
             "miplayWarning": mp_warning or "",
+            "speakerReady": bool(sp_ok),
+            "speakerWarning": sp_warning or "",
         }
     if state in ("expired", "failed"):
         with ACCOUNT_LOCK:
@@ -1430,6 +1437,50 @@ def sync_account_to_miplay(cred):
     ok, err = restart_mixplay()
     if not ok:
         return False, "登录态已写入，但 妙播 重启失败：%s" % err
+    return True, ""
+
+
+def sync_account_to_speaker(cred):
+    """把账号级 passToken 交给 mh-speaker，换出 micoapi 令牌供音箱推流使用。
+
+    音箱（MiNA）要的是 sid=micoapi 的 serviceToken，而 passToken 是账号级的：
+    同一次扫码就能派生，不用为音箱再扫一次。凭证不打印、不写日志。
+    返回 (ok, warning)。
+    """
+    uid = str(cred.get("userId") or "").strip()
+    pt = str(cred.get("passToken") or "").strip()
+    if not uid or not pt:
+        return False, "缺少 userId/passToken，音箱推流未就绪"
+    if not os.path.isfile(SPEAKER_BIN):
+        return False, "包内没有 mh-speaker，音箱推流未就绪"
+    try:
+        os.makedirs(SPEAKER_DIR, mode=0o700, exist_ok=True)
+        path = os.path.join(SPEAKER_DIR, "pass-token.json")
+        tmp = "%s.tmp.%d" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"userId": uid, "passToken": pt}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        return False, "写入音箱登录态失败，请检查数据目录权限"
+
+    env = dict(os.environ)
+    env["MH_MUSIC_DIR"] = SPEAKER_DIR
+    try:
+        done = subprocess.run(
+            [SPEAKER_BIN, "mint", "micoapi"],
+            capture_output=True, text=True, timeout=90, env=env,
+        )
+    except Exception:
+        return False, "换音箱令牌超时"
+    if done.returncode != 0:
+        # 只按错误码给提示，不回显子进程输出（避免任何凭证片段进日志）
+        tail = (done.stderr or "").strip()
+        if any(code in tail for code in ("70016", "70014", "87001")):
+            return False, "音箱令牌未就绪：小米要求重新扫码验证"
+        return False, "换音箱令牌失败（账号可能未开通小爱音箱服务）"
     return True, ""
 
 
