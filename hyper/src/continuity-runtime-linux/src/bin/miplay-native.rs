@@ -894,6 +894,10 @@ fn serve_one_connection(
                 body.clone()
             };
 
+            // 明文可读时带上内容，便于实现后续命令的应答（cmd 30/88/26 等）。
+            let inner_text = String::from_utf8_lossy(&inner);
+            let printable = inner_text.chars().all(|c| c.is_ascii_graphic() || c == '\n' || c == '\t' || c == ' ')
+                && !inner.is_empty();
             emit(
                 "serve_frame",
                 json!({
@@ -903,6 +907,7 @@ fn serve_one_connection(
                     "len": body.len(),
                     "sealed": sealed,
                     "inner_len": inner.len(),
+                    "inner_text": if printable { inner_text.chars().take(400).collect::<String>() } else { String::new() },
                     "stage": format!("{:?}", hs.stage()),
                 }),
             );
