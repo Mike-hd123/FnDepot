@@ -480,3 +480,106 @@ offset 9..   = 密文（16 的倍数）
 | MPEG-TS → ADTS → PCM | ✅ 真机 85.85 秒 | ts.rs，10d8f6b |
 
 **卡点**：cmd 2/3 的 session key 来源需要继续逆向，纯静态字符串分析已到瓶颈。
+
+## 11. 全部破解（真机数据逐项验证）
+
+以下每一项都用两次真机投流的实际字节验证过，不再有猜测成分。
+
+### 11.1 authKey 推导
+
+```
+authKey = lowercase_hex(MD5(map(recvIP + recvPort + sendIP + sendPort)))
+map：数字 '0'..'9' 映射成 'a'..'j'
+顺序：对端音箱地址（:8899）在前，本端发送方地址在后
+```
+
+两次投流实测：
+
+| 会话 | 拼接串 | 映射后 | MD5 | 真机 auth_key |
+|---|---|---|---|---|
+| run1 | `192.168.5.2` `8899` `192.168.5.192` `43214` | `bjc.bgi.f.ciijjbjc.bgi.f.bjcedcbe` | `40b5111a1ad5d58202b210ecfd47b95f` | `40b5111a1ad5d58202b210ecfd47b95f` ✅ |
+| run2 | `192.168.5.2` `8899` `192.168.5.192` `42272` | `bjc.bgi.f.ciijjbjc.bgi.f.bjcecchc` | `24973c51dad2269c0a2322a9d288bf98` | `24973c51dad2269c0a2322a9d288bf98` ✅ |
+
+**这解释了为什么之前试遍 md5(did)/md5(ssecurity) 全部失败** —— key 来自 TCP 四元组地址，与设备身份无关。
+
+### 11.2 控制帧加密
+
+```
+AES-128-CBC
+key = authKey 的前 16 个 ASCII 字节
+IV  = 上一帧密文的末 16 字节（收 / 发两个方向各自独立维护一条链）
+```
+
+验证：`cmd=3 in` 用 `IV=上帧密文末16B` 解密，首块即得到 OPack 头 `03 61 63 6b 1e 00 00 00 68` ✅
+
+### 11.3 SafetyData 信封
+
+```
+offset 0..4  = 00 07 01 e0
+offset 4     = pad（PKCS#7 风格填充字节数，实测 15/2/11/12/13）
+offset 5..9  = integrity（u32 大端）
+offset 9..   = 密文（16 的倍数）
+```
+
+**之前把 offset 5..9 当成 "mid/每帧不同" 是错的**，它是 integrity 校验值。
+
+### 11.4 integrity 算法
+
+CRC32 变体：多项式 `0x04C11DB7`、初值 `0xFFFFFFFF`、每项表值做 `swap_bytes`，
+**只覆盖密文部分**（不含 pad 与 integrity 字段自身）。
+
+四条真机帧验证：
+
+| 帧 | integrity 字段 | 计算值 |
+|---|---|---|
+| cmd=2 out | `b1660dd8` | `b1660dd8` ✅ |
+| cmd=2 in | `85cf9842` | `85cf9842` ✅ |
+| cmd=3 in | `31967a88` | `31967a88` ✅ |
+| cmd=3 out | `9c6a4983` | `9c6a4983` ✅ |
+
+### 11.5 OPack 内层包装（修正此前理解）
+
+```
+tagLen:u8 | tag("cmd"/"ack",3 字节) | valueType:u8(=0x1e=30) | len:u32 大端 | json
+```
+
+**之前把 `1e 00 00 00 78` 理解成「u32 LE 固定 30 + 单字节长度」是错的**：
+`1e` 是 valueType 单字节，`00 00 00 78` 是 **u32 大端长度 = 120**。
+
+验证：`cmd=0` 的 wire_body 去掉 9 字节 OPack 头后，剩余正好 120 字节 JSON ✅
+
+### 11.6 认证流程
+
+```
+0x1401 (cmd 0/1)  能力协商：authAlgorithmTypes/authKeyTypes/aesKeyTypes（明文）
+0x1402 (cmd 2)    双方各发 {"authMsg": <32 hex 随机>}（加密）
+0x1403 (cmd 3)    回 {"authMsgAck": hex(HMAC(authKey_ascii32, 对方authMsg)), "result": "0"}
+```
+
+哈希算法由 `0x1401` 的 `authAlgorithmType` 决定：`1=MD5`、`2=SHA1`、`4=SHA256`。
+本端实测协商结果是 `4`（SHA256），公式 `HMAC-SHA256(authKey_ascii32, authMsg_ascii)`
+两次投流均与 `expected_auth_ack` 逐字节一致。
+
+认证完成后所有 8899 控制帧都用 SafetyData 信封加密；**RTSP/RTP 媒体流保持独立明文连接**。
+
+## 12. 结论：纯自研可行，不依赖任何第三方二进制
+
+至此协议已完整闭环，**不需要 mixplay 的 bridge 做认证代理**。
+
+原因：
+- 上一轮 MiXPlay（专有软件，LICENSE 明确禁止再分发/逆向）**不能进商店包**，所以
+  「让 bridge 处理 cmd 2/3 再导出 session key」这条路对商店分发不可行
+- 现在 authKey / CBC 链 / integrity / OPack / HMAC 全部有了可独立实现的公式，
+  且每项都用真机字节验证过
+
+外部参考实现（仅用于交叉核对，**不复制其代码**）：
+
+| 仓库 | 授权 | 用途 |
+|---|---|---|
+| `JasirVoriya/cozyting` | AGPL-3.0 | 其 `core/src/auth/safety.rs` 的模块注释是完整协议规范；本仓库的公式已用真机数据独立验证 |
+| `SUlTlUS/MiPlayForWindows` | 无授权声明 | 只能读 `docs/miplay-research.md` 的思路，代码不可复用 |
+| `rosienosiesie/FusionPlay-Android` | AGPL-3.0 | 同为协议实现参考 |
+| `CakeAL/mi-connect-lite` | 待查 | mDNS 发现层 |
+
+协议格式属于事实性信息，不构成版权作品；本实现基于网络层黑盒观察 + 真机字节验证，
+未复制上述仓库的源代码。
