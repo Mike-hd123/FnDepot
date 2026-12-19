@@ -100,6 +100,8 @@ class MiPlayReceiver:
         self._last_frame_at = 0.0
         self.last_event: dict[str, Any] = {}
         self.playback_state = "idle"
+        self._restarts = 0
+        self._restart_task: asyncio.Task | None = None
 
     @property
     def is_running(self) -> bool:
@@ -108,16 +110,23 @@ class MiPlayReceiver:
     async def start(self) -> bool:
         if self._running:
             return True
+        self._running = True
+        return await self._spawn()
+
+    async def _spawn(self) -> bool:
+        """拉起桥接进程。首次 start() 与看门狗重启都会走这里。"""
         if not self.bin_path:
             self._last_error = "miplay-bridge binary not found"
             log.error("%s (set bridge_bin or MIKE_MIPLAY_BRIDGE_BIN)", self._last_error)
             return False
         try:
             identity = load_or_create_identity(self.cfg.identity_path)
-            self._pcm_server = await asyncio.start_server(
-                self._handle_pcm_client, self.cfg.pcm_host, self.cfg.pcm_port
-            )
-            self._pcm_port = self._pcm_server.sockets[0].getsockname()[1]
+            # PCM 服务只在首次创建，重启桥接时复用同一端口，避免下游断连。
+            if self._pcm_server is None:
+                self._pcm_server = await asyncio.start_server(
+                    self._handle_pcm_client, self.cfg.pcm_host, self.cfg.pcm_port
+                )
+                self._pcm_port = self._pcm_server.sockets[0].getsockname()[1]
             cmd = [
                 self.bin_path,
                 "--name", self.cfg.device_name,
@@ -138,6 +147,9 @@ class MiPlayReceiver:
                 cmd += ["--data-dir", data_dir]
             if session_file:
                 cmd += ["--session", session_file]
+            # 桥接的 Lyra 会话到期会以 rc=0 正常退出；默认 300s 会让设备
+            # 5 分钟后从手机列表消失，必须显式拉长。
+            cmd += ["--session-seconds", str(int(getattr(self.cfg, "session_seconds", 86400)))]
             if not data_dir or not session_file:
                 log.warning(
                     "bridge identity incomplete (data_dir=%r session=%r); "
@@ -145,7 +157,6 @@ class MiPlayReceiver:
                     data_dir, session_file)
             log.info("starting miplay-bridge on pcm %s:%d (name=%s)",
                      self.cfg.pcm_host, self._pcm_port, self.cfg.device_name)
-            self._running = True
             self._last_error = ""
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -228,9 +239,32 @@ class MiPlayReceiver:
                 log.debug("bridge stdout ignored: %s", exc)
         if self._running:
             rc = getattr(self._proc, "returncode", None)
-            self._last_error = f"bridge exited unexpectedly (rc={rc})"
-            log.error("%s — check control port %s", self._last_error,
-                      getattr(self.cfg, "control_port", 8899))
+            self._last_error = f"bridge exited (rc={rc})"
+            log.warning("%s — scheduling restart (control port %s)", self._last_error,
+                        getattr(self.cfg, "control_port", 8899))
+            if not self._restart_task or self._restart_task.done():
+                self._restart_task = asyncio.create_task(self._watchdog())
+
+    async def _watchdog(self) -> None:
+        """桥接退出后自动重启。
+
+        自研桥接的 Lyra 会话到期（--session-seconds）、网卡切换等都会让它
+        以 rc=0 正常退出；不重启的话设备会从手机列表里静默消失。
+        """
+        backoff = float(getattr(self.cfg, "restart_backoff_seconds", 3.0))
+        while self._running:
+            await asyncio.sleep(backoff)
+            if not self._running:
+                return
+            if self._proc is not None and self._proc.returncode is None:
+                return
+            self._restarts += 1
+            log.info("restarting miplay-bridge (attempt %d)", self._restarts)
+            try:
+                if await self._spawn():
+                    return
+            except Exception as exc:
+                log.warning("bridge restart failed: %s: %s", type(exc).__name__, exc)
 
     async def _read_stderr(self) -> None:
         if not self._proc or not self._proc.stderr:
@@ -268,6 +302,9 @@ class MiPlayReceiver:
     async def stop(self) -> None:
         was_running = self._running
         self._running = False
+        if self._restart_task and not self._restart_task.done():
+            self._restart_task.cancel()
+        self._restart_task = None
         for task in self._tasks:
             task.cancel()
         self._tasks.clear()

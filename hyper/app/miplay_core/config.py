@@ -157,6 +157,11 @@ class Config:
     # account::Session（含 serviceToken）。两者都由 HyperConnect 侧维护，直接复用。
     device_data_dir: str = ""
     session_file: str = ""
+    # 自研桥接的 Lyra 会话时长（秒）。桥接到期会以 rc=0 正常退出，
+    # 默认 300 秒会让设备 5 分钟后从手机列表里消失，这里拉到 24 小时。
+    session_seconds: int = 86400
+    # 桥接意外退出后的重启间隔（秒），由 receiver 的看门狗使用。
+    restart_backoff_seconds: float = 3.0
 
     # PCM format (miplay-bridge emits 44.1k / 16-bit / stereo)
     sample_rate: int = DEFAULT_SAMPLE_RATE
@@ -192,6 +197,8 @@ class Config:
         self.pcm_chunk_bytes = max(512, int(self.pcm_chunk_bytes))
         self.ring_seconds = max(0.1, float(self.ring_seconds))
         self.stream_bind_port = max(0, int(self.stream_bind_port))
+        self.session_seconds = max(60, min(86400, int(self.session_seconds)))
+        self.restart_backoff_seconds = max(1.0, float(self.restart_backoff_seconds))
         self.alsa_devices = [str(x).strip() for x in (self.alsa_devices or [])
                              if str(x).strip()]
         if not self.alsa_devices and self.alsa_enabled:
