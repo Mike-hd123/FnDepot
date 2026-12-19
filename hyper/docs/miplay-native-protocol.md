@@ -344,3 +344,58 @@ bridge 侧 PCM 接收端收到 **9,882,152 字节**（48 kHz/16-bit/stereo ≈ 5
 - `latency_feedback_started`：`rtp_clock_hz:90000`、`interval_ms:250`、`arrival_residual_ms:19.9`
 - `media_key_selected`：`encrypted_media_expected:false`、`key_fingerprint:null`、`key_session_id:null`
 - `audio_format`：`codec:"AAC-LC"`、`sample_rate:48000`、`channels:2`、`transport:"RTP/MP2T/TCP"`
+
+## 8. 媒体流实测：明文 MPEG-TS，无需解密
+
+从 `capture.pcap`（5.3 MB）解出两条 TCP 通道，并确认媒体载荷**完全明文**。
+
+### 8.1 两条通道的方向
+
+| 通道 | 连接 | 包数 | 用途 |
+|---|---|---|---|
+| 控制 | 手机 `192.168.5.192:47350` → NAS `:8899`（**手机主动连**） | 1503+1332 | 握手、能力协商、心跳、命令 |
+| 媒体 | NAS `:54652` → 手机 `:43443`（**NAS 主动连**），数据由手机推入 | 3458+4247 | RTP/MPEG-TS 音频 |
+
+⇒ 控制通道由手机发起，媒体通道由 NAS 发起后再由手机灌数据。接收端必须主动连手机的媒体端口，
+端口号来自握手阶段（待定位具体命令）。
+
+### 8.2 媒体载荷字节（TCP payload 开头）
+
+```
+24 00 05 30 80 a1 00 00 00 00 00 00 de ad be ef
+47 40 00 11 00 00 b0 0d 00 00 c3 00 00 00 01 e1 00 2d f6 52 95 ff ff ...   ← PAT
+47 41 00 11 00 02 b0 12 00 01 c3 00 00 f0 00 f0 00 0f f1 00 f0 00 a4 27 ... ← PMT
+47 50 00 20 b7 10 03 34 df fe 9c ff ff ...                                  ← PID 0x1000
+47 51 00 10 00 00 01 c0 02 bb 84 80 07 21 00 01 00 01 ff ff ff f9 4c 80 ... ← PID 0x1010 + ADTS
+```
+
+| 特征 | 值 | 含义 |
+|---|---|---|
+| 魔数 | `de ad be ef` | 流前缀标记 |
+| 同步字节 | `47` | 标准 MPEG-TS，188 字节/包 |
+| PAT | `47 40 00 11` | PID 0，PUSI=1 |
+| PMT | `47 41 00 11` | PID 0x0100，声明 stream_type `0x0f` + PID `0x0f1` |
+| 音频 PID | `0x0f1` | stream_type 0x0F = **AAC ADTS** |
+| ADTS 头 | `ff f9 4c 80` | MPEG-4 AAC，非 CRC，48 kHz 采样率索引 3，声道配置 2 |
+| 其余 PID | `0x1000`、`0x1010` | 非音频（元数据/时钟），可忽略 |
+
+⇒ **媒体不加密**（与 7.1 的 `encrypted_media_expected:false` 一致），接收端不需要任何 key，
+按标准 MPEG-TS demux → 取 PID 0x0f1 → 拼 ADTS → ffmpeg 转 s16le 48 kHz 2ch 即可。
+
+### 8.3 修订后的工作量
+
+| 项 | 原估（第 5 节） | 现在 |
+|---|---|---|
+| RTSP `SetMirrorKey` | 3–5 人日 🔴 | **0**（不存在） |
+| media AES-CBC | 1.5–2 人日 🔴 | **0**（明文） |
+| MPEG-TS demux + ADTS 拼接 | 未列 | 0.5 人日（标准） |
+| 控制通道握手（server 角色，含 cmd 0/1 明文协商与 cmd 2/3 加密认证） | 4–5 人日 | 2–3 人日（明文协商已解） |
+| 媒体通道建立（主动连手机端口） | 未列 | 0.5 人日（端口来源待定位） |
+| 时钟同步 / 延迟反馈 | 2 人日 | 1 人日 |
+| **合计** | **12–16 人日，2 个阻塞** | **4–5 人日，0 阻塞** |
+
+### 8.4 仍未确认
+
+1. 媒体端口 `43443` 由哪条命令告知（怀疑 cmd=31 的 233 字节响应，或 cmd=26/27）
+2. cmd=2/3 的认证算法（`authAlgorithmType:4`）与 `aesKeyType:1` 的 key 派生方式
+3. `key_scope`（21 字符）语义
