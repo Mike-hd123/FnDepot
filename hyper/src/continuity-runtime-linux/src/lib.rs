@@ -13,6 +13,7 @@ pub mod http;
 pub mod mdns;
 pub mod miplay;
 pub mod message_center;
+pub mod music;
 pub mod networking;
 pub mod private;
 pub mod scrcpy;

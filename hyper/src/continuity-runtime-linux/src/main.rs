@@ -353,7 +353,7 @@ fn enroll_account_background(state: Arc<Mutex<RuntimeState>>) {
         }) {
             s
         } else {
-            match account::login_with_passtoken(&user_id, c_user_id.as_deref(), &pass_token) {
+            match account::login_with_passtoken(&user_id, c_user_id.as_deref(), &pass_token, "miconnect") {
                 Ok(s) => {
                     if let Err(err) = account::account_certificate(&s, &dir.join("lv2-cert.pem")) {
                         eprintln!("[Continuity] lv2Cert enrollment failed: {err:#}");

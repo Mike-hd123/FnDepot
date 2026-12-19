@@ -1,0 +1,193 @@
+//! 小爱音箱云端控制（MiNA / micoapi）。
+//!
+//! 音箱自己拉流播放靠的是云端下发：这里给云端一个 URL，云端再让音箱去取。
+//! 需要 `sid=micoapi` 的 serviceToken —— 由账号级 passToken 派生（见 account.rs）。
+//!
+//! 两条下发路径：
+//! - `player_play_url`：老硬件，直接给 URL
+//! - `player_play_music`：新硬件（如家庭屏Mini x4b），要包一层曲目结构
+
+use crate::{account::Session, http};
+use serde_json::{json, Value};
+
+const BASE: &str = "https://api2.mina.mi.com";
+const UA: &str = "MiHome/6.0 (Linux; Android 10)";
+/// 触屏音箱显示封面/歌词用的兜底曲目 id（石进《夜的钢琴曲五》）
+pub const DEFAULT_AUDIO_ID: &str = "1674538785546746632";
+const DEFAULT_CP_ID: &str = "355454500";
+
+/// 触屏型号：必须走 player_play_music
+const MUSIC_API_MODELS: &[&str] = &["x4b", "x08c", "x10a", "l05b", "l05c", "lx01", "lx04", "lx05", "l06a"];
+
+pub struct Mina {
+    pub user_id: String,
+    pub service_token: String,
+}
+
+impl Mina {
+    pub fn from_session(session: &Session) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            session.sid == "micoapi",
+            "会话 sid 必须是 micoapi（当前 {}），先跑 mint 换令牌",
+            session.sid
+        );
+        Ok(Self {
+            user_id: session.user_id.clone(),
+            service_token: session.service_token.clone(),
+        })
+    }
+
+    fn cookies(&self) -> String {
+        format!("userId={}; serviceToken={}", self.user_id, self.service_token)
+    }
+
+    fn request_id() -> String {
+        use rand::{distributions::Alphanumeric, Rng};
+        let tail: String = rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(30)
+            .map(char::from)
+            .collect();
+        format!("app_ios_{tail}")
+    }
+
+    fn get(&self, path: &str) -> anyhow::Result<Value> {
+        let url = format!("{BASE}{path}{}requestId={}", if path.contains('?') { "&" } else { "?" }, Self::request_id());
+        let cookie = self.cookies();
+        let response = http::request(&url, None, &[("Cookie", &cookie), ("User-Agent", UA)], 20)?;
+        anyhow::ensure!(response.status == 200, "MiNA GET {path} HTTP {}", response.status);
+        Ok(serde_json::from_slice(&response.body)?)
+    }
+
+    fn post(&self, path: &str, payload: &Value) -> anyhow::Result<Value> {
+        let url = format!("{BASE}{path}");
+        let cookie = self.cookies();
+        let body = payload.to_string();
+        let response = http::request(
+            &url,
+            Some(body.as_bytes()),
+            &[
+                ("Cookie", &cookie),
+                ("User-Agent", UA),
+                ("Content-Type", "application/json"),
+            ],
+            25,
+        )?;
+        anyhow::ensure!(response.status == 200, "MiNA POST {path} HTTP {}", response.status);
+        Ok(serde_json::from_slice(&response.body)?)
+    }
+
+    /// 调音箱上的一个 ubus 方法，返回云端给的完整结果。
+    pub fn ubus(&self, device_id: &str, method: &str, path: &str, message: &Value) -> anyhow::Result<Value> {
+        let payload = json!({
+            "deviceId": device_id,
+            "message": message.to_string(),
+            "method": method,
+            "path": path,
+            "requestId": Self::request_id(),
+        });
+        self.post("/remote/ubus", &payload)
+    }
+
+    /// 账号下的音箱列表。
+    pub fn device_list(&self) -> anyhow::Result<Vec<Value>> {
+        let value = self.get("/admin/v2/device_list?master=0")?;
+        anyhow::ensure!(value.get("code").and_then(Value::as_i64).unwrap_or(1) == 0, "device_list: {value}");
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// 让音箱去拉 `url` 播放。硬件型号不同，云端走的方法也不同。
+    pub fn play(&self, device_id: &str, url: &str, audio_id: &str, model: Option<&str>) -> anyhow::Result<Value> {
+        let music_api = model
+            .map(|m| {
+                let m = m.to_ascii_lowercase();
+                MUSIC_API_MODELS.iter().any(|x| m.contains(x))
+            })
+            .unwrap_or(false);
+        if music_api {
+            self.play_by_music_url(device_id, url, audio_id)
+        } else {
+            self.play_by_url(device_id, url)
+        }
+    }
+
+    pub fn play_by_url(&self, device_id: &str, url: &str) -> anyhow::Result<Value> {
+        self.ubus(
+            device_id,
+            "player_play_url",
+            "mediaplayer",
+            &json!({ "url": url, "type": 1, "media": "app_ios" }),
+        )
+    }
+
+    pub fn play_by_music_url(&self, device_id: &str, url: &str, audio_id: &str) -> anyhow::Result<Value> {
+        let music = json!({
+            "payload": {
+                "audio_type": "MUSIC",
+                "audio_items": [{
+                    "item_id": {
+                        "audio_id": audio_id,
+                        "cp": { "album_id": "-1", "episode_index": 0, "id": DEFAULT_CP_ID, "name": "xiaowei" }
+                    },
+                    "stream": { "url": url }
+                }],
+                "list_params": { "listId": "-1", "loadmore_offset": 0, "origin": "xiaowei", "type": "MUSIC" }
+            },
+            "play_behavior": "REPLACE_ALL"
+        });
+        self.ubus(
+            device_id,
+            "player_play_music",
+            "mediaplayer",
+            &json!({ "startaudioid": audio_id, "music": music.to_string() }),
+        )
+    }
+
+    pub fn play_operation(&self, device_id: &str, action: &str) -> anyhow::Result<Value> {
+        self.ubus(
+            device_id,
+            "player_play_operation",
+            "mediaplayer",
+            &json!({ "action": action, "media": "app_ios" }),
+        )
+    }
+
+    pub fn set_volume(&self, device_id: &str, volume: u32) -> anyhow::Result<Value> {
+        self.ubus(
+            device_id,
+            "player_set_volume",
+            "mediaplayer",
+            &json!({ "volume": volume.min(100), "media": "app_ios" }),
+        )
+    }
+
+    pub fn say(&self, device_id: &str, text: &str) -> anyhow::Result<Value> {
+        self.ubus(device_id, "text_to_speech", "mibrain", &json!({ "text": text }))
+    }
+}
+
+/// 从 device_list 的结果里挑一台：按名字模糊匹配，找不到就用硬件型号。
+pub fn pick_device<'a>(devices: &'a [Value], wanted: Option<&str>) -> anyhow::Result<&'a Value> {
+    let matches = |device: &Value, needle: &str| {
+        let name = device.get("name").and_then(Value::as_str).unwrap_or_default();
+        name.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    };
+    if let Some(needle) = wanted {
+        if let Some(found) = devices.iter().find(|d| matches(d, needle)) {
+            return Ok(found);
+        }
+        // 也可能是直接传了 deviceID
+        if let Some(found) = devices
+            .iter()
+            .find(|d| d.get("deviceID").and_then(Value::as_str) == Some(needle))
+        {
+            return Ok(found);
+        }
+        anyhow::bail!("没找到匹配 “{needle}” 的音箱");
+    }
+    devices.first().ok_or_else(|| anyhow::anyhow!("账号下没有音箱"))
+}

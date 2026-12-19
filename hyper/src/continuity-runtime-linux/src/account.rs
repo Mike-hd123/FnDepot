@@ -74,15 +74,22 @@ fn decimal(value: &Value) -> anyhow::Result<String> {
     }
 }
 
-/// Exchange (userId, passToken) from Electron's Xiaomi SSO for an authenticated `miconnect` session.
+/// Exchange (userId, passToken) from Electron's Xiaomi SSO for an authenticated session.
+///
+/// passToken 是账号级凭据：同一个 passToken 可以为不同 sid 各换一张 serviceToken，
+/// 比如 miconnect（澎湃互联自身）和 micoapi（小爱音箱播放）。
 pub fn login_with_passtoken(
     user_id: &str,
     c_user_id: Option<&str>,
     pass_token: &str,
+    sid: &str,
 ) -> anyhow::Result<Session> {
     let cookie = format!("userId={user_id}; passToken={pass_token}");
+    let login_url = format!(
+        "https://account.xiaomi.com/pass/serviceLogin?_locale=zh_CN&_snsNone=true&sid={sid}&_json=true"
+    );
     let r = http::request(
-        "https://account.xiaomi.com/pass/serviceLogin?_locale=zh_CN&_snsNone=true&sid=miconnect&_json=true",
+        &login_url,
         None,
         &[
             ("Cookie", &cookie),
@@ -157,7 +164,7 @@ pub fn login_with_passtoken(
         .unwrap_or_else(|| user_id.to_owned());
 
     Ok(Session {
-        sid: "miconnect".into(),
+        sid: sid.into(),
         user_id: uid,
         c_user_id: c_uid,
         ssecurity: security.into(),
@@ -362,5 +369,26 @@ pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result
 pub fn read_session(path: &Path) -> anyhow::Result<Session> {
     let session: Session = serde_json::from_slice(&std::fs::read(path)?)?;
     anyhow::ensure!(session.sid == "miconnect" && !session.user_id.is_empty());
+    Ok(session)
+}
+
+/// 各 sid 的会话文件路径：miconnect 沿用旧的 session.json，其余用 session-<sid>.json。
+pub fn session_path(directory: &Path, sid: &str) -> std::path::PathBuf {
+    if sid == "miconnect" {
+        directory.join("session.json")
+    } else {
+        directory.join(format!("session-{sid}.json"))
+    }
+}
+
+/// 读指定 sid 的会话（多个服务可以并存，各存一份）。
+pub fn read_session_for(path: &Path, sid: &str) -> anyhow::Result<Session> {
+    let session: Session = serde_json::from_slice(&std::fs::read(path)?)?;
+    anyhow::ensure!(
+        session.sid == sid && !session.user_id.is_empty(),
+        "session at {} is for sid={}",
+        path.display(),
+        session.sid
+    );
     Ok(session)
 }
