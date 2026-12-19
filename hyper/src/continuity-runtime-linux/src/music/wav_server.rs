@@ -4,7 +4,8 @@
 //! - 头里的 `data` 长度写成 0x7FFFFF00（假长度），音箱就会一直读
 //! - 采样率固定 44100 / 16bit / 立体声，内部从 48k 线性重采样
 //!
-//! 任何时刻可以有多个客户端连上来，读的是同一份环形缓冲。
+//! 多台音箱会同时连上来，所以缓冲是**广播式**的：每个客户端自己记读到的位置，
+//! 谁都拿得到同一份数据，不会互相抢字节。落后太多的客户端直接从当前位置接上。
 
 use std::{
     collections::VecDeque,
@@ -19,44 +20,76 @@ const OUT_RATE: u32 = 44_100;
 const OUT_CHANNELS: u16 = 2;
 const FAKE_DATA_SIZE: u32 = 0x7FFF_FF00;
 
+struct Ring {
+    data: VecDeque<u8>,
+    /// `data[0]` 对应的绝对位置
+    start: u64,
+    capacity: usize,
+}
+
+impl Ring {
+    fn written(&self) -> u64 {
+        self.start + self.data.len() as u64
+    }
+
+    fn push(&mut self, pcm: &[u8]) {
+        self.data.extend(pcm.iter().copied());
+        while self.data.len() > self.capacity {
+            let drop = self.data.len() - self.capacity;
+            self.data.drain(..drop);
+            self.start += drop as u64;
+        }
+    }
+
+    fn read(&self, position: u64, want: usize) -> (Vec<u8>, u64) {
+        // 落后太多就跳过（不重放，保持实时）
+        let position = position.max(self.start).min(self.written());
+        let available = (self.written() - position) as usize;
+        let take = want.min(available);
+        let skip = (position - self.start) as usize;
+        let bytes = self.data.iter().skip(skip).take(take).copied().collect();
+        (bytes, position + take as u64)
+    }
+}
+
 pub struct LiveStream {
     input_rate: u32,
-    buffer: Mutex<VecDeque<u8>>,
+    ring: Mutex<Ring>,
     ready: Condvar,
 }
 
 impl LiveStream {
     pub fn new(input_rate: u32) -> Arc<Self> {
+        // 留 4 秒，够所有客户端起步
+        let capacity = (input_rate as usize) * OUT_CHANNELS as usize * 2 * 4;
         Arc::new(Self {
             input_rate,
-            buffer: Mutex::new(VecDeque::new()),
+            ring: Mutex::new(Ring {
+                data: VecDeque::new(),
+                start: 0,
+                capacity,
+            }),
             ready: Condvar::new(),
         })
     }
 
     /// 灌入 48k（或其它）立体声 16bit PCM。
     pub fn push(&self, pcm: &[u8]) {
-        let mut buffer = self.buffer.lock().unwrap();
-        // 只留最近 4 秒，防止没有客户端时无限涨
-        let cap = (self.input_rate as usize) * OUT_CHANNELS as usize * 2 * 4;
-        buffer.extend(pcm.iter().copied());
-        while buffer.len() > cap {
-            buffer.pop_front();
-        }
+        let mut ring = self.ring.lock().unwrap();
+        ring.push(pcm);
         self.ready.notify_all();
     }
 
-    fn take(&self, want: usize) -> Vec<u8> {
-        let mut buffer = self.buffer.lock().unwrap();
-        if buffer.len() < want {
+    fn wait_read(&self, position: u64, want: usize) -> (Vec<u8>, u64) {
+        let mut ring = self.ring.lock().unwrap();
+        if ring.written() <= position {
             let (next, _) = self
                 .ready
-                .wait_timeout(buffer, Duration::from_millis(200))
+                .wait_timeout(ring, Duration::from_millis(200))
                 .unwrap();
-            buffer = next;
+            ring = next;
         }
-        let take = want.min(buffer.len());
-        buffer.drain(..take).collect()
+        ring.read(position, want)
     }
 
     fn header(&self) -> Vec<u8> {
@@ -78,7 +111,7 @@ impl LiveStream {
         head
     }
 
-    /// 起一个 HTTP 服务，所有路径都返回同一条流。
+    /// 起一个 HTTP 服务，所有路径都返回同一条流；每台音箱各占一个线程。
     pub fn serve(self: &Arc<Self>, addr: SocketAddr) -> anyhow::Result<thread::JoinHandle<()>> {
         let listener = TcpListener::bind(addr)?;
         let stream = Arc::clone(self);
@@ -94,7 +127,6 @@ impl LiveStream {
     }
 
     fn handle(&self, mut conn: TcpStream) -> anyhow::Result<()> {
-        // 把请求头读掉（只要拿到 GET 行就够了）
         let mut head = [0u8; 1024];
         let _ = conn.read(&mut head)?;
         conn.set_nodelay(true).ok();
@@ -108,10 +140,16 @@ impl LiveStream {
         )?;
         conn.write_all(&self.header())?;
 
+        // 新客户端从“当前最新”开始，避免一上来先补一大段积压
+        let mut position = {
+            let ring = self.ring.lock().unwrap();
+            ring.written()
+        };
         let chunk = (self.input_rate as usize / 10) * OUT_CHANNELS as usize * 2; // 约 100ms
         let ratio = OUT_RATE as f64 / self.input_rate as f64;
         loop {
-            let raw = self.take(chunk);
+            let (raw, next) = self.wait_read(position, chunk);
+            position = next;
             if raw.is_empty() {
                 continue;
             }
@@ -188,6 +226,31 @@ mod tests {
         for _ in 0..20 {
             stream.push(&vec![0u8; 48_000 * 4]);
         }
-        assert!(stream.buffer.lock().unwrap().len() <= 48_000 * 4 * 4);
+        assert!(stream.ring.lock().unwrap().data.len() <= 48_000 * 4 * 4);
+    }
+
+    #[test]
+    fn two_readers_get_the_same_bytes() {
+        let stream = LiveStream::new(48_000);
+        let pcm: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        stream.push(&pcm);
+        let (a, pos_a) = stream.wait_read(0, 40_000);
+        let (b, pos_b) = stream.wait_read(0, 40_000);
+        assert_eq!(a, pcm, "第一个客户端拿到全部数据");
+        assert_eq!(b, pcm, "第二个客户端也拿到同一份，不被抢走");
+        assert_eq!(pos_a, 40_000);
+        assert_eq!(pos_b, 40_000);
+    }
+
+    #[test]
+    fn slow_reader_skips_forward() {
+        let stream = LiveStream::new(48_000);
+        // 灌超过缓冲容量，旧数据被挤掉
+        for _ in 0..10 {
+            stream.push(&vec![1u8; 48_000 * 4]);
+        }
+        let (bytes, position) = stream.wait_read(0, 16);
+        assert_eq!(bytes.len(), 16, "落后太多时直接从最新位置接上");
+        assert!(position > 0);
     }
 }

@@ -16,8 +16,10 @@ const UA: &str = "MiHome/6.0 (Linux; Android 10)";
 pub const DEFAULT_AUDIO_ID: &str = "1674538785546746632";
 const DEFAULT_CP_ID: &str = "355454500";
 
-/// 触屏型号：必须走 player_play_music
-const MUSIC_API_MODELS: &[&str] = &["x4b", "x08c", "x10a", "l05b", "l05c", "lx01", "lx04", "lx05", "l06a"];
+/// 云端是否接受（ubus 回包 code=0）
+fn code_ok(value: &Value) -> bool {
+    value.get("code").and_then(Value::as_i64).unwrap_or(-1) == 0
+}
 
 pub struct Mina {
     pub user_id: String,
@@ -110,19 +112,20 @@ impl Mina {
             .unwrap_or_default())
     }
 
-    /// 让音箱去拉 `url` 播放。硬件型号不同，云端走的方法也不同。
-    pub fn play(&self, device_id: &str, url: &str, audio_id: &str, model: Option<&str>) -> anyhow::Result<Value> {
-        let music_api = model
-            .map(|m| {
-                let m = m.to_ascii_lowercase();
-                MUSIC_API_MODELS.iter().any(|x| m.contains(x))
-            })
-            .unwrap_or(false);
-        if music_api {
-            self.play_by_music_url(device_id, url, audio_id)
-        } else {
-            self.play_by_url(device_id, url)
+    /// 让音箱去拉 `url` 播放。
+    ///
+    /// 实测：`player_play_music` 触屏（x4b）和非触屏（oh2）都吃，`player_play_url`
+    /// 只有部分型号响应。所以先走 music，云端明确拒绝再退回 url。
+    pub fn play(&self, device_id: &str, url: &str, audio_id: &str) -> anyhow::Result<Value> {
+        let music = self.play_by_music_url(device_id, url, audio_id)?;
+        if code_ok(&music) {
+            return Ok(music);
         }
+        let fallback = self.play_by_url(device_id, url)?;
+        if code_ok(&fallback) {
+            return Ok(fallback);
+        }
+        anyhow::bail!("两条下发路径都被拒：music={music} url={fallback}")
     }
 
     pub fn play_by_url(&self, device_id: &str, url: &str) -> anyhow::Result<Value> {
@@ -180,12 +183,27 @@ impl Mina {
     }
 }
 
+/// 一台设备是否匹配这个关键字：名字模糊、deviceID 精确、米家 did（miotDID）精确。
+pub fn device_matches(device: &Value, needle: &str) -> bool {
+    let field = |key: &str| device.get(key).and_then(Value::as_str).unwrap_or_default();
+    if field("deviceID") == needle || field("miotDID") == needle {
+        return true;
+    }
+    let needle = needle.to_ascii_lowercase();
+    field("name").to_ascii_lowercase().contains(&needle)
+}
+
+/// 按关键字筛出所有匹配的设备（多台同时推流用）。
+pub fn devices_matching<'a>(devices: &'a [Value], needle: &str) -> Vec<&'a Value> {
+    devices
+        .iter()
+        .filter(|device| device_matches(device, needle))
+        .collect()
+}
+
 /// 从 device_list 的结果里挑一台：按名字模糊匹配，找不到就用硬件型号。
 pub fn pick_device<'a>(devices: &'a [Value], wanted: Option<&str>) -> anyhow::Result<&'a Value> {
-    let matches = |device: &Value, needle: &str| {
-        let name = device.get("name").and_then(Value::as_str).unwrap_or_default();
-        name.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
-    };
+    let matches = |device: &Value, needle: &str| device_matches(device, needle);
     if let Some(needle) = wanted {
         if let Some(found) = devices.iter().find(|d| matches(d, needle)) {
             return Ok(found);

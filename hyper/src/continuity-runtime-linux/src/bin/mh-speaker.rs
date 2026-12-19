@@ -42,7 +42,9 @@ fn usage() -> ! {
          \x20 mh-speaker qr                      扫码绑定账号（打印二维码内容后轮询）\n\
          \x20 mh-speaker mint [sid]              用 passToken 换令牌，默认 micoapi\n\
          \x20 mh-speaker devices                 列出账号下的音箱\n\
-         \x20 mh-speaker push <url> [名字/did]   让音箱去拉这个 URL 播放\n\
+         \x20 mh-speaker push <url> [音箱]        让音箱去拉这个 URL 播放
+         \x20                                 [音箱] 可以是 @selected（界面勾选的）、\n\
+         \x20                                 @all、或逗号分隔的名字/did\n\
          \x20 mh-speaker stop|play|pause [名字/did]\n\
          \x20 mh-speaker volume <0-100> [名字/did]\n\
          \x20 mh-speaker say <文本> [名字/did]\n\
@@ -108,29 +110,46 @@ fn main() -> anyhow::Result<()> {
                 "push" | "volume" | "say" => (args.get(1), args.get(2)),
                 _ => (None, args.get(1)),
             };
-            let device = mina::pick_device(&devices, target.map(String::as_str))?;
-            let did = device
-                .get("deviceID")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("设备缺少 deviceID"))?;
-            let model = device.get("hardware").and_then(|v| v.as_str());
-            let result = match command {
-                "push" => {
-                    let url = payload.ok_or_else(|| anyhow::anyhow!("push 需要 URL"))?;
-                    client.play(did, url, mina::DEFAULT_AUDIO_ID, model)?
-                }
-                "stop" => client.play_operation(did, "stop")?,
-                "play" => client.play_operation(did, "play")?,
-                "pause" => client.play_operation(did, "pause")?,
-                "volume" => {
-                    let level: u32 = payload
-                        .ok_or_else(|| anyhow::anyhow!("volume 需要 0-100"))?
-                        .parse()?;
-                    client.set_volume(did, level)?
-                }
-                _ => client.say(did, payload.ok_or_else(|| anyhow::anyhow!("say 需要文本"))?)?,
+            let url = if command == "push" {
+                Some(payload.ok_or_else(|| anyhow::anyhow!("push 需要 URL"))?.to_owned())
+            } else {
+                None
             };
-            println!("{command} -> {} : {result}", device.get("name").and_then(|v| v.as_str()).unwrap_or(did));
+            // push / stop 支持一次多台：@selected（界面勾选的）、@all、或逗号分隔的名字/did
+            let targets = if matches!(command, "push" | "stop") {
+                resolve_targets(&devices, target.map(String::as_str))?
+            } else {
+                vec![mina::pick_device(&devices, target.map(String::as_str))?]
+            };
+            let mut failures = 0usize;
+            for device in targets {
+                let did = device
+                    .get("deviceID")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("设备缺少 deviceID"))?;
+                let name = device.get("name").and_then(|v| v.as_str()).unwrap_or(did);
+                let outcome = match command {
+                    "push" => client.play(did, url.as_deref().unwrap_or_default(), mina::DEFAULT_AUDIO_ID),
+                    "stop" => client.play_operation(did, "stop"),
+                    "play" => client.play_operation(did, "play"),
+                    "pause" => client.play_operation(did, "pause"),
+                    "volume" => {
+                        let level: u32 = payload
+                            .ok_or_else(|| anyhow::anyhow!("volume 需要 0-100"))?
+                            .parse()?;
+                        client.set_volume(did, level)
+                    }
+                    _ => client.say(did, payload.ok_or_else(|| anyhow::anyhow!("say 需要文本"))?),
+                };
+                match outcome {
+                    Ok(result) => println!("{command} -> {name} : {result}"),
+                    Err(err) => {
+                        failures += 1;
+                        eprintln!("{command} -> {name} 失败：{err}");
+                    }
+                }
+            }
+            anyhow::ensure!(failures == 0, "{failures} 台音箱下发失败");
             Ok(())
         }
         "serve" => {
@@ -160,6 +179,52 @@ fn main() -> anyhow::Result<()> {
             }
         }
         _ => usage(),
+    }
+}
+
+/// 解析要下发哪些音箱：@selected=界面勾选的、@all=全部、否则按名字/did（可逗号分隔）。
+fn resolve_targets<'a>(
+    devices: &'a [serde_json::Value],
+    spec: Option<&str>,
+) -> anyhow::Result<Vec<&'a serde_json::Value>> {
+    match spec {
+        None => Ok(vec![mina::pick_device(devices, None)?]),
+        Some("@all") => Ok(devices.iter().collect()),
+        Some("@selected") => {
+            let path = std::env::var("MH_OUTPUTS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| data_dir().join("../miplay_outputs.json"));
+            let text = std::fs::read_to_string(&path)
+                .map_err(|err| anyhow::anyhow!("读不到界面勾选（{}）：{err}", path.display()))?;
+            let value: serde_json::Value = serde_json::from_str(&text)?;
+            let wanted: Vec<String> = value
+                .get("outputs")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let picked: Vec<&serde_json::Value> = devices
+                .iter()
+                .filter(|device| wanted.iter().any(|w| mina::device_matches(device, w)))
+                .collect();
+            anyhow::ensure!(
+                !picked.is_empty(),
+                "界面勾选里没有匹配上的音箱（{wanted:?}）"
+            );
+            Ok(picked)
+        }
+        Some(spec) => {
+            let mut picked: Vec<&serde_json::Value> = Vec::new();
+            for needle in spec.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+                let mut found = mina::devices_matching(devices, needle);
+                anyhow::ensure!(!found.is_empty(), "没找到匹配 “{needle}” 的音箱");
+                picked.append(&mut found);
+            }
+            Ok(picked)
+        }
     }
 }
 
