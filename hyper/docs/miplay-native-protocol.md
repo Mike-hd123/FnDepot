@@ -399,3 +399,84 @@ bridge 侧 PCM 接收端收到 **9,882,152 字节**（48 kHz/16-bit/stereo ≈ 5
 1. 媒体端口 `43443` 由哪条命令告知（怀疑 cmd=31 的 233 字节响应，或 cmd=26/27）
 2. cmd=2/3 的认证算法（`authAlgorithmType:4`）与 `aesKeyType:1` 的 key 派生方式
 3. `key_scope`（21 字符）语义
+
+## 9. 认证机制（真机验证两次投流）
+
+### 9.1 认证公式已破解
+
+```
+auth_ack = HMAC-SHA256(key=auth_key_ascii, msg=own_auth_message_ascii)
+```
+
+第一次投流（`bridge_run1.log`）：
+
+| 字段 | 值 |
+|---|---|
+| `auth_key` | `40b5111a1ad5d58202b210ecfd47b95f`（32 hex 字符，ASCII 直接当 HMAC key） |
+| `own_auth_message` | `7ffbfebc38cc6438cb990736cd5e1aec` |
+| `expected_auth_ack` | `69147aafdbc9e849b60b738f2e4011059cad9ce0bf2753c9c6e5186ce65efb03` |
+
+Python 计算 `HMAC-SHA256(b"40b5111a1ad5d58202b210ecfd47b95f", b"7ffbfebc38cc6438cb990736cd5e1aec")` 得
+`69147aafdbc9e849b60b738f2e4011059cad9ce0bf2753c9c6e5186ce65efb03`，与 `expected_auth_ack` **完全一致**。
+
+第二次投流同样验证通过（`auth_key=24973c51…`, `own_auth_message=3e94fe0b…`,
+`expected_auth_ack=45dd43f3…`）。
+
+### 9.2 auth_key 每次会话都变，但手机总能算出正确 ack
+
+两次对比：
+
+```
+run 1: auth_key = 40b5111a1ad5d58202b210ecfd47b95f
+run 2: auth_key = 24973c51dad2269c0a2322a9d288bf98   ← 每次不同，会话随机
+```
+
+手机每次都能给出正确 ack（`matches: true`）→ 手机知道本端生成的 `auth_key`。
+
+### 9.3 auth_key 传输点未知
+
+尝试过的明文派生都不对：`md5/sha(did)`、`md5/sha(peer_did)`、`md5/sha(did+peer_did)`、
+`md5/sha(did_hash)`、`md5/sha(instance_id)`、`md5/sha(lyra_id)`、`md5/sha(media_device_id)`、
+`ssecurity`、`sid`、`userId`、`cUserId`、`serviceToken[:40]`、`privateKey(b64)`、常见字符串（`lyra`
+/`miplay`/`MePro` 等）。
+
+**结论**：auth_key 是本端会话随机数（`secrets.token_hex(16)` 风格），必须通过某条帧传给手机。
+
+**候选路径（未验证）**：
+
+1. 在 `cmd=2` 的密文里（bridge 生成 auth_key → 用某把 key 加密 cmd 2 传给手机 → 手机解密拿到 → 用它算 ack）
+2. 在能力协商 `cmd=0/1` 之外的某个明文字段里
+3. 在 did 之外通过云端下发给同账号设备
+
+### 9.4 控制通道 `000701e0` 帧的 session key
+
+结构（两次投流均成立）：
+
+```
+offset 0..4  = 00 07 01 e0
+offset 4     = PKCS#7 填充字节数（实测 15/2/11/12/13）
+offset 5..9  = 每帧不同的 4 字节（疑似 nonce/计数器）
+offset 9..   = 密文（16 的倍数）
+```
+
+验证 session key 是否 = `auth_key`：
+
+- 用 `auth_key` 二进制（AES-128，16B）与 ASCII（AES-256，32B）解 `cmd=3 in`，反推 IV 后完整解
+- 结果：`ct[16:48]` **不可打印** → key 或算法不对
+- **说明**：控制通道加密的 session key ≠ auth_key，是两条独立的密钥
+
+## 10. 自研接收端当前状态
+
+| 模块 | 状态 | 验证数据 |
+|---|---|---|
+| mDNS advertise（`_lyra-mdns`/`_mi-connect`） | ✅ 工作 | 手机发出 39 次 lyra 查询 |
+| 控制通道外层包裹（`24 outer cid count len`） | ✅ 与真机逐字节一致 | 修复后手机从 cmd 41 后断开 → 走到 cmd 2 |
+| 明文能力协商（cmd 0/1） | ✅ 编解码 + 状态机 + 单测 | 7f34b49, 9eab41d |
+| 握手状态机（cmd 54→55/40→41→34→0→1） | ✅ | 真机走通，`serve_frame/reply` 日志 |
+| 认证公式（HMAC-SHA256） | ✅ | 两次投流验证一致 |
+| 控制通道 `000701e0` session key 来源 | ❌ 未知 | 不是 auth_key，逆向需要 gdb 或 IDA |
+| auth_key 传输方式 | ❌ 未知 | 可能在 cmd 2 密文里 |
+| 媒体通道连接（NAS→手机:43443） | ⚠️ 已验证可收 | 但端口来源未定 |
+| MPEG-TS → ADTS → PCM | ✅ 真机 85.85 秒 | ts.rs，10d8f6b |
+
+**卡点**：cmd 2/3 的 session key 来源需要继续逆向，纯静态字符串分析已到瓶颈。
