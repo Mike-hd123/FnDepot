@@ -927,8 +927,9 @@ fn serve_one_connection(
                         }
                     }
                 }
-                // 收到 cmd 2 后回 cmd 3
-                if head.cid == 2 && !auth_done {
+                // 真机顺序是「本端 cmd2 → 对端 cmd2 → 对端 cmd3 → 本端 cmd3」：
+                // 收到对端 cmd2 时只记下它的 authMsg，等它的 cmd3 到了再回本端 cmd3。
+                if head.cid == 3 && !auth_done {
                     if let (Some(k), Some(c)) = (auth_key.as_deref(), cipher_out.as_mut()) {
                         if let Ok(payload) = auth.build_ack_payload(k) {
                             if let Ok(opack) = plain::encode(&PlainFrame::ack(payload)) {

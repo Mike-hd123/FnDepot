@@ -34,8 +34,10 @@ pub const OUTER_LEN: usize = 9;
 pub const MAX_BODY: usize = 255;
 /// 普通帧的 outer_type。
 pub const OUTER_TYPE_NORMAL: u8 = 0x00;
-/// 能力协商帧（cmd 0 / cmd 1）的 outer_type。
+/// 能力协商与 SafetyAuth 帧（cmd 0..3）的 outer_type。
 pub const OUTER_TYPE_CAPS: u8 = 0x14;
+/// cmd 22 / 23 的 outer_type。
+pub const OUTER_TYPE_SYNC: u8 = 4;
 
 /// 解出的外层头。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,12 +48,19 @@ pub struct OuterHeader {
     pub body_len: usize,
 }
 
-/// 能力协商类命令（cmd 0/1）用 OUTER_TYPE_CAPS，其余用 NORMAL。
+/// 命令字 → outer_type，按真机全量统计（`docs/miplay-native-protocol.md` 第 11.7 节）。
+///
+/// ```text
+/// cmd 0 / 1     = 0x14（能力协商，明文）
+/// cmd 2 / 3     = 0x14（SafetyAuth，加密）  ← 曾经错按 0 发，手机收到直接断开
+/// cmd 22 / 23   = 4
+/// 其余          = 0
+/// ```
 pub fn outer_type_for(cid: u16) -> u8 {
-    if cid <= 1 {
-        OUTER_TYPE_CAPS
-    } else {
-        OUTER_TYPE_NORMAL
+    match cid {
+        0 | 1 | 2 | 3 => OUTER_TYPE_CAPS,
+        22 | 23 => OUTER_TYPE_SYNC,
+        _ => OUTER_TYPE_NORMAL,
     }
 }
 
@@ -141,6 +150,10 @@ mod tests {
     fn caps_frames_use_outer_type_20() {
         assert_eq!(outer_type_for(0), OUTER_TYPE_CAPS);
         assert_eq!(outer_type_for(1), OUTER_TYPE_CAPS);
+        assert_eq!(outer_type_for(2), OUTER_TYPE_CAPS);
+        assert_eq!(outer_type_for(3), OUTER_TYPE_CAPS);
+        assert_eq!(outer_type_for(22), OUTER_TYPE_SYNC);
+        assert_eq!(outer_type_for(23), OUTER_TYPE_SYNC);
         assert_eq!(outer_type_for(34), OUTER_TYPE_NORMAL);
         assert_eq!(outer_type_for(54), OUTER_TYPE_NORMAL);
 
