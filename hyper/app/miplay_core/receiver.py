@@ -1,6 +1,6 @@
 """Lifecycle wrapper around the external Rust ``miplay-bridge`` binary.
 
-This module does not implement MiPlay discovery, pairing or encryption: it
+This module does not implement 妙播 discovery, pairing or encryption: it
 launches the native adapter, supplies a stable receiver identity, accepts raw
 PCM on a local TCP socket, and forwards JSON events parsed from stdout.
 """

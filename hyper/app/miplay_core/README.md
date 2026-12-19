@@ -1,6 +1,6 @@
-# miplay_core — MiPlay 最小接收内核
+# miplay_core — 妙播最小接收内核
 
-只做三件事：**接收 MiPlay 音源 → 本机声卡播放 → 推给 N 台米家音箱同时播放**。
+只做三件事：**接收妙播音源 → 本机声卡播放 → 推给 N 台米家音箱同时播放**。
 不携带 AirPlay / DLNA / 网页控制台 / 多房间组控 / 任何授权判定逻辑。
 本目录是**独立源码模块**，不改 `app/server/console.py`、不改运行时、不参与打包；
 现有 `mixplay.cli serve` 保持原样，直到控制台显式切换到本模块。
@@ -21,7 +21,7 @@
 ## 数据流
 
 ```
-手机 HyperOS 妙播  ──(MiPlay 私有发现/握手/加密)──>  miplay-bridge (Rust, 外部进程)
+手机 HyperOS 妙播  ──(妙播私有发现/握手/加密)──>  bin/miplay-rust-bridge (自研 Rust 进程)
                                                      │ --pcm-host/--pcm-port
                                                      ▼ TCP PCM 44.1k/16bit/2ch
                                           receiver.py ── on_audio_frame(bytes)
@@ -42,7 +42,7 @@
 
 | 项目 | 处理方式 |
 |---|---|
-| MiPlay 发现、握手、加密、SDK 协议 | **复用外部 `miplay-bridge` 二进制**，本模块不重写、不内嵌协议实现 |
+| 妙播发现、握手、加密、SDK 协议 | **由包内自研 `bin/miplay-rust-bridge` 承担**（源码在 `src/continuity-runtime-linux`），本模块不内嵌协议实现 |
 | 接收端身份（idm/lyra/media） | 按原语义自己实现：首次生成、之后从 `miplay_identity.json` 复用，避免手机端路由失效 |
 | PCM 分发 / 延迟吸收 | 自己实现的最小环形缓冲与订阅游标；不引入完整 `AudioHub` 及其组控/授权路径 |
 | 本机播放 | `aplay -D <device> -q -t raw -f cd -`，启动前做零字节打开探针 |
@@ -130,7 +130,7 @@ PYTHONPATH=app python3 -m miplay_core.cli mock --sinks 3 --seconds 5 \
 # 本机声卡单路（合成音，Ctrl-C 停止）
 PYTHONPATH=app python3 -m miplay_core.cli mock --sinks 0 --alsa default --seconds 10
 
-# 真实 MiPlay 接收 + 本机声卡 + WAV 出口（需先停旧 mixplay 服务）
+# 真实妙播接收 + 本机声卡 + WAV 出口
 PYTHONPATH=/vol2/@appcenter/mike-hyper/mixplay/.venv/lib/python3.12/site-packages:app \
   python3 -m miplay_core.cli serve --config /path/to/miplay_core.json
 
@@ -185,6 +185,6 @@ unset MIPLAY_ENGINE           # 仅当前 shell；持久回滚仍要删 env 里�
 - `console.py` 在 core 模式：`/api/status` 多出 `engine=core`；
   `/api/miplay/outputs` 返回本机 + 已配置 targets，且多路播放不再受授权判定限制。
   旧模式的接口结构与行为完全不变。
-- 回滚不需要改运行时目录、不需要卸载/重装；只动 `$VAR/env` 一行并重启 MiPlay 子服务。
+- 回滚不需要改运行时目录、不需要卸载/重装；只动 `$VAR/env` 一行并重启妙播子服务。
 - 隔离验证可用 `MIXPLAY_DATA_DIR=<等价 mixplay 数据根>` 临时改配置根（默认仍是 share/mixplay），
   配合 `TRIM_PKGVAR` / `RECEIVE_DIR` 指向临时目录即可在不碰现役服务的情况下试启停。

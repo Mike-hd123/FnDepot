@@ -81,7 +81,7 @@
           <a href="#account" id="gotoAccount" class="link-btn">前往小米账号页</a>
         </div>
         <div id="miplayMultiHint" class="banner warn hidden">
-          <span id="miplayMultiReason">当前未授权 MiPlay Pro，多选不会同时播放</span>
+          <span id="miplayMultiReason"></span>
         </div>
         <div class="family-bar">
           <label>家庭
@@ -162,15 +162,15 @@
         <div class="actions">
           <button id="saveAccountScope" class="primary">保存</button>
         </div>
-        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」只放宽账号比对，设备类型、DID 与签名校验照常执行；「关闭互传」会停止广播互传服务并拒绝所有传入连接，MiPlay 投屏接收不受影响。</p>
+        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」只放宽账号比对，设备类型、DID 与签名校验照常执行；「关闭互传」会停止广播互传服务并拒绝所有传入连接，妙播投屏接收不受影响。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>MiPlay 广播</h3><label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label></div>
+        <div class="panel-head"><h3>妙播广播</h3><label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label></div>
         <label>设备名称（手机投音时显示）
           <input id="mixplayName" type="text" maxlength="48" placeholder="NAS 设备名">
         </label>
         <div class="actions"><button id="saveAudio" class="primary">保存并重启接收端</button></div>
-        <p class="note" id="audioHint">关闭开关即停止 MiPlay 服务；文件互传不受影响。</p>
+        <p class="note" id="audioHint">关闭开关即停止妙播服务；文件互传不受影响。</p>
       </div>
       <div class="panel" id="configPanel"></div>
     </section>

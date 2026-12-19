@@ -1,4 +1,4 @@
-"""Configuration for the minimal MiPlay kernel.
+"""Configuration for the minimal 妙播 kernel.
 
 All values can come from one JSON file, and every frequently changed value
 has an environment override.  Secret values are read but never logged.
@@ -142,9 +142,9 @@ class TargetConfig:
 
 @dataclass
 class Config:
-    # MiPlay discovery / receiver
+    # 妙播 discovery / receiver
     host: str = "0.0.0.0"
-    device_name: str = "MiPlay Receiver"
+    device_name: str = "妙播 Receiver"
     interface_name: str = ""
     bridge_bin: str = ""
     pcm_host: str = "127.0.0.1"

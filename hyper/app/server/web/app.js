@@ -122,7 +122,7 @@ async function loadStatus() {
   const chip = (label, on) => `<span class="chip"><span class="dot ${on?'on':''}"></span>${label} ${on?'运行中':'未运行'}</span>`;
   $('#serviceChips').innerHTML = chip('控制台', s.web && s.web.running) +
     chip('HyperConnect', s.hyperconnect && s.hyperconnect.running) +
-    chip('MiPlay', s.mixplay && s.mixplay.running) +
+    chip('妙播', s.mixplay && s.mixplay.running) +
     chip('设备控制', s.remote && s.remote.running);
   $('#footVersion').textContent = 'v' + (s.version || '1.2.0-2');
   const m = s.mixplay || {};
@@ -333,7 +333,7 @@ async function postAudio(enabled) {
 $('#saveAudio').addEventListener('click', () => postAudio($('#mixEnabled').checked));
 $('#mixEnabled').addEventListener('change', (e) => postAudio(e.target.checked));
 
-// ---- MiPlay 多输出设备 ----
+// ---- 妙播多输出设备 ----
 let miplayOutputsData = null;
 
 async function loadMiplayOutputs() {
@@ -404,7 +404,7 @@ async function loadMiplayOutputs() {
   const loginText = $('#miplayLoginText');
   if (loginText) {
     loginText.textContent = d.loggedIn !== false ? '' :
-      (d.appLoggedIn ? '澎湃互联已登录，但 MiPlay 播放引擎还未同步；请重新扫码一次' : '请先在小米账号页扫码登录');
+      (d.appLoggedIn ? '澎湃互联已登录，但妙播播放引擎还未同步；请重新扫码一次' : '请先在小米账号页扫码登录');
   }
   $('#miplayLoginHint').classList.toggle('hidden', d.loggedIn !== false);
   updateMultiHint(d.multiOutputSupported !== false);
@@ -414,7 +414,7 @@ function updateMultiHint(supported) {
   const count = document.querySelectorAll('#miplayOutputs .out-cb:checked').length;
   const show = !supported && count > 1;
   $('#miplayMultiHint').classList.toggle('hidden', !show);
-  $('#miplayMultiReason').textContent = '当前未授权 MiPlay Pro，多选不会同时播放；请只保留一个目标';
+  $('#miplayMultiReason').textContent = '当前引擎不支持多台同时播放；请只保留一个目标';
 }
 
 function applyFamilyFilter() {
@@ -431,7 +431,7 @@ async function saveMiplayOutputs() {
     body: JSON.stringify({outputs})});
   if (!r || r.ok === false) { toast('保存失败：' + ((r && r.error) || '未知错误'), true); return; }
   if (r.warning) toast('已保存。' + r.warning);
-  else if (r.multiOutputSupported === false) toast('已保存。当前未授权 MiPlay Pro，多选不会同时播放');
+  else if (r.multiOutputSupported === false) toast('已保存。当前引擎不支持多台同时播放');
   else toast(r.message || '输出设备已保存');
   await loadMiplayOutputs();
 }
@@ -488,7 +488,7 @@ async function loadConfig() {
   $('#configPanel').innerHTML =
     `<div><span>版本</span><b>${esc(c.version || '-')}</b></div>` +
     `<div><span>控制台监听</span><b>0.0.0.0:${esc(c.port || '-')}（单入口）</b></div>` +
-    `<div><span>MiPlay 内部 Web</span><b>${esc(c.mixplay_bind || '127.0.0.1')}（不对外）</b></div>` +
+    `<div><span>妙播内部 Web</span><b>${esc(c.mixplay_bind || '127.0.0.1')}（不对外）</b></div>` +
     `<div><span>文件互传</span><b>设备发现 · 发送文件 · 接收文件/目录</b></div>`;
 }
 async function saveReceiveDir(v) {

@@ -124,6 +124,10 @@ fi
 for f in app/pylibs app/miplay_core app/bin/miplay-rust-bridge; do
   [ -e "$STAGING/$f" ] || die "缺少自研 MiPlay 运行时组件 $f"
 done
+
+# ---- 2.2 清掉 Python 字节码缓存（本机开发编译会留下 __pycache__/.pyc）----
+find "$STAGING/app" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+find "$STAGING/app" -name "*.pyc" -delete 2>/dev/null || true
 [ -f ICON.PNG ] && cp ICON.PNG "$STAGING/"
 [ -f ICON_256.PNG ] && cp ICON_256.PNG "$STAGING/"
 
@@ -172,6 +176,7 @@ case "$FPK_LIST" in *app.tgz*) echo "✅ app.tgz 在包内" ;; *) die "缺 app.t
 case "$INNER_LIST" in *ui/config*) echo "✅ ui/config 在 app.tgz 内层" ;; *) die "app.tgz 内无 ui/config" ;; esac
 case "$INNER_LIST" in *"$MAIN_BIN"*) echo "✅ 主程序 $MAIN_BIN 在 app.tgz 内" ;; *) die "app.tgz 内无 $MAIN_BIN" ;; esac
 case "$INNER_LIST" in *.bak*|*~*|*.orig*) die "app.tgz 内含备份文件" ;; *) echo "✅ app.tgz 无备份污染" ;; esac
+case "$INNER_LIST" in *__pycache__*|*.pyc) die "app.tgz 内含 Python 字节码缓存" ;; *) echo "✅ app.tgz 无 pycache 污染" ;; esac
 
 # 许可证闸门：包内不得出现第三方 MiPlay 专有发行版任何残留（商店审核红线）
 case "$INNER_LIST" in

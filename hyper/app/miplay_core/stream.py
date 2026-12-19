@@ -1,7 +1,7 @@
 """Tiny chunked HTTP WAV egress for XiaoAi speakers.
 
 Each GET registers its own fanout subscription, so a slow/paused speaker only
-accumulates ring drops and never stalls the MiPlay producer or other sinks.
+accumulates ring drops and never stalls the 妙播 producer or other sinks.
 """
 
 from __future__ import annotations

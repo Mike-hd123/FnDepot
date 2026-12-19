@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """澎湃互联 Web 控制台后端（Python 标准库，无第三方依赖）。
 
-- 监听 0.0.0.0，供 fnOS 应用中心 port 入口访问；MiPlay 内部 Web 仍只监听 127.0.0.1。
+- 监听 0.0.0.0，供 fnOS 应用中心 port 入口访问；妙播 内部 Web 仍只监听 127.0.0.1。
 - 与 HyperConnect headless 保持一条长连接（Rust 端 headless 只 accept 一次），
   按 JSON-RPC id 复用；控制连接断开时调用 cmd/main hc-restart 重建。
 - 接收目录来自 RECEIVE_DIR 环境变量（cmd/main 从 $VAR/env 注入），不写死。
@@ -61,7 +61,7 @@ ACCOUNT_BASE_URL = "https://account.xiaomi.com"
 ACCOUNT_UA = "MiHome/6.0.0 (Linux; Android 10) AppleWebKit/537.36"
 ACCOUNT_QR_TTL = 300
 MIPLAY_OUTPUTS_FILE = os.path.join(VAR_DIR, "miplay_outputs.json")
-MIPLAY_PRO_REASON = "需要 MiPlay Pro 授权才能多台同时播放"
+MULTI_OUTPUT_UNSUPPORTED_REASON = "当前引擎不支持多台同时播放"
 
 # ---------------- 设备控制（HyperClix 远程控制） ----------------
 # 独立的 Rust 守护进程 + 浏览器桥，跑在 127.0.0.1:REMOTE_PORT；
@@ -81,7 +81,7 @@ def remote_bin(name):
 
 
 def remote_local_ip():
-    """投屏走局域网直连：优先沿用 MiPlay 的对外地址，其次自动探测。"""
+    """投屏走局域网直连：优先沿用 妙播 的对外地址，其次自动探测。"""
     for key in ("MIKE_MIPLAY_HOST", "TRIM_HOST_IP", "HOST_IP"):
         value = (os.environ.get(key) or "").strip()
         if value:
@@ -600,7 +600,7 @@ def account_poll(sid):
             "passToken": cred["passToken"],
             "nickName": cred.get("nickName") or None,
         }, timeout=12)
-        # 复用同一份小米登录：把 userId/passToken 写入内置 MiPlay 并重启子服务使其生效。
+        # 复用同一份小米登录：把 userId/passToken 写入内置 妙播 并重启子服务使其生效。
         # 不打印/不回显凭证；同步失败不影响 HC 登录结果。
         mp_ok, mp_warning = sync_account_to_miplay(cred)
         with ACCOUNT_LOCK:
@@ -647,7 +647,7 @@ def account_logout():
     return {"ok": "_error" not in res, "error": res.get("_error", "")}
 
 
-# ---------- MiPlay 本机声卡（ALSA）枚举 / 校验 / 配置 ----------
+# ---------- 妙播 本机声卡（ALSA）枚举 / 校验 / 配置 ----------
 def _run_cmd(argv, timeout=4):
     return subprocess.run(argv, capture_output=True, text=True,
                           timeout=timeout, check=False)
@@ -714,7 +714,7 @@ def enumerate_audio_devices():
 
 
 def save_miplay_name(name):
-    """只改 MiPlay config.json 的 local_speaker.airplay_name。"""
+    """只改 妙播 config.json 的 local_speaker.airplay_name。"""
     n = str(name or "").strip()
     if not n or len(n) > 48 or any(c in n for c in "\r\n\t"):
         return False, "名称需为 1–48 字符且不能含换行/制表符"
@@ -788,14 +788,14 @@ def write_user_error(message):
         return
     try:
         with open(path, "w", encoding="utf-8") as f:
-            f.write("MiPlay 声卡配置失败：%s\n" % message)
+            f.write("妙播 声卡配置失败：%s\n" % message)
     except Exception:
         pass
 
 
 def save_audio_device(devices, enabled, local_enabled=True, validate=True,
                       skip_validate=()):
-    """原子写 MiPlay config.json 的 local_speaker；devices 可多选。"""
+    """原子写 妙播 config.json 的 local_speaker；devices 可多选。"""
     if isinstance(devices, str):
         devices = [devices]
     clean = []
@@ -850,7 +850,7 @@ def stop_mixplay():
         write_user_error(err)
         return False, err
     if r.returncode != 0:
-        err = "MiPlay 停用失败：%s" % (r.stderr or r.stdout or "").strip()[-200:]
+        err = "妙播 停用失败：%s" % (r.stderr or r.stdout or "").strip()[-200:]
         write_user_error(err)
         return False, err
     return True, ""
@@ -949,15 +949,15 @@ def restart_mixplay():
         write_user_error(err)
         return False, err
     if r.returncode != 0:
-        err = "MiPlay 重启失败（%s）：%s" % (r.returncode, (r.stderr or r.stdout or "").strip()[-300:])
+        err = "妙播 重启失败（%s）：%s" % (r.returncode, (r.stderr or r.stdout or "").strip()[-300:])
         write_user_error(err)
         return False, err
     return True, ""
 
 
-# ---------- 内置 MiPlay：内部 API 客户端 + 多输出聚合 ----------
+# ---------- 内置 妙播：内部 API 客户端 + 多输出聚合 ----------
 def _mixplay_web_password():
-    """读取内置 MiPlay 内部 Web 密码；仅用于 Bearer 鉴权，绝不回显/写日志。"""
+    """读取内置 妙播 内部 Web 密码；仅用于 Bearer 鉴权，绝不回显/写日志。"""
     pw_file = os.path.join(MIXPLAY_CONF_DIR, "web_password")
     try:
         with open(pw_file, "r", encoding="utf-8") as f:
@@ -966,7 +966,7 @@ def _mixplay_web_password():
             return pw
     except Exception:
         pass
-    # 兜底：从 config.json 读取（MiPlay 亦支持 web_password 字段）
+    # 兜底：从 config.json 读取（妙播 亦支持 web_password 字段）
     try:
         with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
             cfg = json.load(f)
@@ -979,7 +979,7 @@ def _mixplay_web_password():
 
 
 def _mixplay_internal_api(path, method="GET", payload=None, timeout=8):
-    """调内置 MiPlay 内部 API（127.0.0.1:MIXPLAY_PORT + Bearer）。
+    """调内置 妙播 内部 API（127.0.0.1:MIXPLAY_PORT + Bearer）。
 
     返回 (ok, data, error)；任何失败都结构化返回，不抛异常、不打印密码/凭证。
     """
@@ -1000,9 +1000,9 @@ def _mixplay_internal_api(path, method="GET", payload=None, timeout=8):
         return True, data, ""
     except urllib.error.HTTPError as e:
         # 不读/不打印响应体，避免任何潜在 credential 泄漏
-        return False, None, "MiPlay 内部 API HTTP %d" % e.code
+        return False, None, "妙播 内部 API HTTP %d" % e.code
     except Exception as e:
-        return False, None, "MiPlay 内部 API 不可用：%s" % e
+        return False, None, "妙播 内部 API 不可用：%s" % e
 
 
 def _load_miplay_outputs():
@@ -1121,7 +1121,7 @@ def _core_miplay_outputs():
 
 
 def miplay_outputs():
-    """GET /api/miplay/outputs —— 聚合内置 MiPlay 的账号/音箱/Pro 状态。
+    """GET /api/miplay/outputs —— 聚合内置 妙播 的账号/音箱/Pro 状态。
 
     未登录 / 未运行 / 无音箱 / 取数失败，一律返回 ok:true + 空 speakers + warning，不抛 500。
     """
@@ -1143,25 +1143,25 @@ def miplay_outputs():
         "speakers": [],
         "selected": [],
         "multiOutputSupported": False,
-        "multiOutputReason": MIPLAY_PRO_REASON,
+        "multiOutputReason": MULTI_OUTPUT_UNSUPPORTED_REASON,
         "warning": "",
     }
     selected = _load_miplay_outputs()
     result["selected"] = selected
     ok, data, err = _mixplay_internal_api("/api/setting?need_device_list=true", timeout=8)
     if not ok or not isinstance(data, dict):
-        result["warning"] = err or "内置 MiPlay 暂不可用，未能加载米家音箱"
+        result["warning"] = err or "内置 妙播 暂不可用，未能加载米家音箱"
         return result
 
     xiaomi = data.get("xiaomi") if isinstance(data.get("xiaomi"), dict) else {}
     result["loggedIn"] = bool(xiaomi.get("has_credentials") or xiaomi.get("cookie"))
     if not result["loggedIn"] and result["appLoggedIn"]:
-        result["warning"] = "澎湃互联已登录，但 MiPlay 播放引擎还未同步；请在小米账号页重新扫码一次"
+        result["warning"] = "澎湃互联已登录，但 妙播 播放引擎还未同步；请在小米账号页重新扫码一次"
 
     status = data.get("status") if isinstance(data.get("status"), dict) else {}
     is_pro = bool(status.get("is_pro", data.get("is_pro", False)))
     result["multiOutputSupported"] = is_pro
-    result["multiOutputReason"] = "" if is_pro else MIPLAY_PRO_REASON
+    result["multiOutputReason"] = "" if is_pro else MULTI_OUTPUT_UNSUPPORTED_REASON
 
     speakers = []
     devices = data.get("device_list")
@@ -1186,7 +1186,7 @@ def miplay_outputs():
         })
     result["speakers"] = speakers
 
-    # 首次无本地选择时，用 MiPlay group.member_dids 初始化（始终含本机声卡）
+    # 首次无本地选择时，用 妙播 group.member_dids 初始化（始终含本机声卡）
     if not selected:
         group = data.get("group") if isinstance(data.get("group"), dict) else {}
         mids = group.get("member_dids") if isinstance(group.get("member_dids"), list) else []
@@ -1197,15 +1197,15 @@ def miplay_outputs():
         s["selected"] = s["id"] in sel_set
 
     if not result["loggedIn"]:
-        result["warning"] = ("澎湃互联已登录，但 MiPlay 播放引擎还未同步；请在小米账号页重新扫码一次"
+        result["warning"] = ("澎湃互联已登录，但 妙播 播放引擎还未同步；请在小米账号页重新扫码一次"
                              if result["appLoggedIn"] else "小米账号未登录，未加载米家音箱")
     elif not speakers:
-        result["warning"] = "已登录，但未发现米家音箱（可在 MiPlay 内刷新设备）"
+        result["warning"] = "已登录，但未发现米家音箱（可在 妙播 内刷新设备）"
     return result
 
 
 def save_miplay_outputs(outputs):
-    """POST /api/miplay/outputs —— 保存选择并尽量同步到 MiPlay group.member_dids。"""
+    """POST /api/miplay/outputs —— 保存选择并尽量同步到 妙播 group.member_dids。"""
     try:
         clean = _save_miplay_outputs(outputs)
     except Exception as e:
@@ -1229,20 +1229,20 @@ def save_miplay_outputs(outputs):
         multi_ok = bool(status.get("is_pro", data.get("is_pro", False)))
         dids = [x for x in clean if x != "local_speaker"]
         if multi_ok:
-            # Pro：热更新 MiPlay 播放组（/api/group/members 不触发重启）
+            # Pro：热更新 妙播 播放组（/api/group/members 不触发重启）
             gok, _gdata, gerr = _mixplay_internal_api(
                 "/api/group/members", method="POST",
                 payload={"member_dids": dids}, timeout=6)
             if not gok:
-                warning = "选择已保存，但同步 MiPlay 播放组失败：%s" % gerr
+                warning = "选择已保存，但同步妙播播放组失败：%s" % gerr
         else:
-            warning = "选择已保存，但" + MIPLAY_PRO_REASON + "，当前仅本机声卡可播放"
+            warning = "选择已保存，但" + MULTI_OUTPUT_UNSUPPORTED_REASON + "，当前仅本机声卡可播放"
     else:
-        warning = "选择已保存到本机，但 MiPlay 不可用，未能同步播放组：%s" % (err or "未知错误")
+        warning = "选择已保存到本机，但妙播不可用，未能同步播放组：%s" % (err or "未知错误")
     return True, clean, multi_ok, warning
 
 
-# MiPlay 内核解释器候选：优先 fnOS 自带 python312（manifest 的 install_dep_apps 已声明），
+# 妙播 内核解释器候选：优先 fnOS 自带 python312（manifest 的 install_dep_apps 已声明），
 # 不再依赖第三方发行版自带的 venv。
 _MIPLAY_PYTHON_CANDIDATES = (
     "/var/apps/python312/target/bin/python3",
@@ -1251,7 +1251,7 @@ _MIPLAY_PYTHON_CANDIDATES = (
 
 
 def _miplay_venv_python():
-    """MiPlay 内核解释器：fnOS python312 + app/pylibs 里的开源依赖。"""
+    """妙播 内核解释器：fnOS python312 + app/pylibs 里的开源依赖。"""
     for cand in _MIPLAY_PYTHON_CANDIDATES:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
@@ -1264,7 +1264,7 @@ def _miplay_venv_python():
 
 
 def _miplay_env(root):
-    """让 MiPlay 内核只用包内开源依赖（app/pylibs），并保留原 PYTHONPATH。"""
+    """让 妙播 内核只用包内开源依赖（app/pylibs），并保留原 PYTHONPATH。"""
     env = dict(os.environ)
     parts = [root, os.path.join(root, "pylibs")]
     if env.get("PYTHONPATH"):
@@ -1287,7 +1287,7 @@ def _miplay_device_list():
                            capture_output=True, text=True, timeout=60,
                            cwd=root, env=_miplay_env(root), check=False)
     except Exception as e:
-        return None, "调用 MiPlay 设备列表失败：%s" % e
+        return None, "调用 妙播 设备列表失败：%s" % e
     out = (r.stdout or "").strip()
     start = out.find("[")
     if start < 0:
@@ -1317,9 +1317,9 @@ def sync_miplay_targets():
         with open(path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     except Exception as e:
-        return False, [], "读取 MiPlay 配置失败：%s" % e
+        return False, [], "读取 妙播 配置失败：%s" % e
     if not isinstance(cfg, dict):
-        return False, [], "MiPlay 配置格式异常"
+        return False, [], "妙播 配置格式异常"
 
     targets = cfg.get("targets")
     targets = targets if isinstance(targets, list) else []
@@ -1388,12 +1388,12 @@ def sync_miplay_targets():
             pass
         os.replace(tmp, path)
     except Exception as e:
-        return False, [], "写入 MiPlay 配置失败：%s" % e
+        return False, [], "写入 妙播 配置失败：%s" % e
     return True, added, ""
 
 
 def sync_account_to_miplay(cred):
-    """把 userId/passToken 写入内置 MiPlay config.json 的 xiaomi.cookie 并重启子服务。
+    """把 userId/passToken 写入内置 妙播 config.json 的 xiaomi.cookie 并重启子服务。
 
     只写 cookie（userId=...; passToken=...），不写账号密码；凭证不打印、不写日志。
     返回 (ok, warning)。
@@ -1401,7 +1401,7 @@ def sync_account_to_miplay(cred):
     uid = str(cred.get("userId") or "").strip()
     pt = str(cred.get("passToken") or "").strip()
     if not uid or not pt:
-        return False, "缺少 userId/passToken，未同步到 MiPlay"
+        return False, "缺少 userId/passToken，未同步到 妙播"
     cookie = "userId=%s; passToken=%s" % (uid, pt)
     try:
         os.makedirs(MIXPLAY_CONF_DIR, exist_ok=True)
@@ -1425,11 +1425,11 @@ def sync_account_to_miplay(cred):
         os.replace(tmp, MIXPLAY_CONFIG)
     except Exception:
         # 不回显异常内容（可能含配置片段/凭证），只给笼统提示
-        return False, "写入 MiPlay 登录态失败，请检查配置目录权限"
+        return False, "写入 妙播 登录态失败，请检查配置目录权限"
 
     ok, err = restart_mixplay()
     if not ok:
-        return False, "登录态已写入，但 MiPlay 重启失败：%s" % err
+        return False, "登录态已写入，但 妙播 重启失败：%s" % err
     return True, ""
 
 
@@ -1524,7 +1524,7 @@ def core_pid():
 def miplay_engine():
     """Report the engine that is actually selected/running.
 
-    A temporary ``MIPLAY_ENGINE=core`` switch only restarts the MiPlay
+    A temporary ``MIPLAY_ENGINE=core`` switch only restarts the 妙播
     sub-service, not this long-lived web process, so the live core PID takes
     precedence over the web process' startup environment.
     """
@@ -1747,7 +1747,7 @@ class Handler(BaseHTTPRequestHandler):
                     "device": "default", "enabled": True, "online": True},
                     "speakers": [], "selected": [],
                     "multiOutputSupported": engine == "core",
-                    "multiOutputReason": "" if engine == "core" else MIPLAY_PRO_REASON,
+                    "multiOutputReason": "" if engine == "core" else MULTI_OUTPUT_UNSUPPORTED_REASON,
                     "warning": "读取输出设备失败：%s" % e})
         if p == "/api/config":
             return self._json({"version": VERSION, "port": PORT,
@@ -1850,10 +1850,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             if enabled:
                 ok, err = restart_mixplay()
-                msg = "声卡已保存，MiPlay 子服务已重启"
+                msg = "声卡已保存，妙播 子服务已重启"
             else:
                 ok, err = stop_mixplay()
-                msg = "MiPlay 接收端已停用"
+                msg = "妙播 接收端已停用"
             if not ok:
                 return self._json({"ok": False, "error": err}, 500)
             return self._json({"ok": True, "devices": devices, "enabled": enabled,
@@ -1875,8 +1875,8 @@ class Handler(BaseHTTPRequestHandler):
                 rok, rerr = restart_mixplay()
                 if not rok:
                     return self._json({"ok": False, "added": added,
-                                       "error": "已同步音箱，但 MiPlay 重启失败：%s" % rerr}, 500)
-                msg = "已同步 %d 台新音箱，MiPlay 已重启" % len(added)
+                                       "error": "已同步音箱，但 妙播 重启失败：%s" % rerr}, 500)
+                msg = "已同步 %d 台新音箱，妙播 已重启" % len(added)
             else:
                 msg = "已是最新，没有新音箱"
             return self._json({"ok": True, "added": added, "message": msg})
@@ -1889,7 +1889,7 @@ class Handler(BaseHTTPRequestHandler):
             ok, err = restart_mixplay()
             if not ok:
                 return self._json({"ok": False, "error": err}, 500)
-            return self._json({"ok": True, "name": name, "message": "MiPlay 名称已保存并重启生效"})
+            return self._json({"ok": True, "name": name, "message": "妙播 名称已保存并重启生效"})
         if p == "/api/account/qr":
             try:
                 sid, s = account_start()

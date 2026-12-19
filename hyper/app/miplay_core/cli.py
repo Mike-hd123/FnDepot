@@ -1,4 +1,4 @@
-"""CLI / runnable demo for the minimal MiPlay kernel.
+"""CLI / runnable demo for the minimal 妙播 kernel.
 
 Run from the project root with ``PYTHONPATH=app python3 -m miplay_core.cli ...``
 or directly with ``python3 app/miplay_core/cli.py ...``.
@@ -319,7 +319,7 @@ async def _serve_async(args: argparse.Namespace) -> int:
             pass
     ok = await receiver.start()
     if not ok:
-        LOG.error("MiPlay receiver failed to start: %s", receiver.state()["last_error"])
+        LOG.error("妙播 receiver failed to start: %s", receiver.state()["last_error"])
         stream.stop()
         fanout.close()
         return 1
@@ -399,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--record", metavar="RAW_FILE", help="also dump raw PCM to a file")
     p.set_defaults(func=cmd_mock)
 
-    p = subs.add_parser("serve", help="run MiPlay receiver + local ALSA + WAV egress")
+    p = subs.add_parser("serve", help="run 妙播 receiver + local ALSA + WAV egress")
     p.add_argument("--config")
     p.add_argument("--alsa-device")
     p.add_argument("--name", help="override broadcast name")

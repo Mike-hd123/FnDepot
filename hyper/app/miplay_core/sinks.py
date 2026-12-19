@@ -62,7 +62,7 @@ class FileSink(Sink):
 class AlsaSink(Sink):
     """One local ALSA output via ``aplay -t raw -f cd``.
 
-    ``-f cd`` is 44.1 kHz / signed 16-bit / stereo, matching the MiPlay PCM.
+    ``-f cd`` is 44.1 kHz / signed 16-bit / stereo, matching the 妙播 PCM.
     The blocking pipe lives in its own fanout pump thread, so a stalled sound
     card cannot block other sinks.
     """
