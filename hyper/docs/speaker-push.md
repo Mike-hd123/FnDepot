@@ -66,3 +66,20 @@ $B stop 家庭屏Mini
 - ✅ `qr` 能拿到真实 `loginUrl`（`sid=mijia`）
 - ✅ 无会话时 `devices` 给出可操作的中文提示
 - ⏳ 待验证：扫码后 `mint` 是否拿到 micoapi 令牌、音箱是否真的出声（需要真实账号授权一次）
+
+## 自动下发（投流到 NAS 就让勾选的音箱跟着放）
+
+```
+手机妙播 ──投流──▶ 接收端(miplay_core) ──PCM──▶ 分发口 :39005
+                                                  │
+                          mh-speaker serve --pcm 127.0.0.1:39005
+                                                  │
+                                     live.wav (8099) + 自动 push @selected
+                                                  ▼
+                                          勾选的音箱各自拉流
+```
+
+- 接收端新增 PCM 分发口（`pcm_fanout_port`，默认 39005），把每帧 PCM 广播给订阅者；写失败自动踢掉，不影响主流。
+- `console.py` 启动时拉起 `mh-speaker serve 8099 --pcm 127.0.0.1:39005`（pidfile 防重），登录成功后再拉一次。
+- 收到 PCM 即节流触发 `AUTO_PUSH`（8 秒一次上限），按 `miplay_outputs.json` 的勾选并发下发。
+- 补偿延迟读 `music/sync-offsets.json`（米家 did → 毫秒），以 `?d=` 拼到 URL 上。

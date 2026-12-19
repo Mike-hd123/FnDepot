@@ -118,6 +118,10 @@ class MiPlayReceiver:
         self._proc: asyncio.subprocess.Process | None = None
         self._pcm_server: asyncio.AbstractServer | None = None
         self._pcm_port = 0
+        # 分发口：把收到的 PCM 再广播给订阅者（音箱推流用）
+        self._fanout_server: asyncio.AbstractServer | None = None
+        self._fanout_port = 0
+        self._fanout_writers: set[asyncio.StreamWriter] = set()
         self._tasks: list[asyncio.Task] = []
         self._running = False
         self._connected = False
@@ -154,6 +158,12 @@ class MiPlayReceiver:
                     self._handle_pcm_client, self.cfg.pcm_host, self.cfg.pcm_port
                 )
                 self._pcm_port = self._pcm_server.sockets[0].getsockname()[1]
+            if self._fanout_server is None:
+                self._fanout_server = await asyncio.start_server(
+                    self._handle_fanout_client, self.cfg.pcm_host, self.cfg.pcm_fanout_port
+                )
+                self._fanout_port = self._fanout_server.sockets[0].getsockname()[1]
+                log.info("PCM 分发口 0.0.0.0:%s（音箱推流订阅）", self._fanout_port)
             cmd = [
                 self.bin_path,
                 "--name", self.cfg.device_name,
@@ -228,6 +238,7 @@ class MiPlayReceiver:
                 self._last_frame_at = time.monotonic()
                 if self.on_audio_frame:
                     self.on_audio_frame(chunk)
+                self._broadcast(chunk)
         except (ConnectionResetError, asyncio.CancelledError):
             pass
         except Exception as exc:
@@ -241,6 +252,31 @@ class MiPlayReceiver:
             except Exception:
                 pass
             log.info("miplay-bridge PCM disconnected from %s", peer)
+
+    def _broadcast(self, chunk: bytes) -> None:
+        """把 PCM 广播给所有订阅者；写失败的直接踢掉，不影响主流。"""
+        for writer in list(self._fanout_writers):
+            try:
+                writer.write(chunk)
+            except Exception:
+                self._fanout_writers.discard(writer)
+
+    async def _handle_fanout_client(self, reader: asyncio.StreamReader,
+                                    writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        self._fanout_writers.add(writer)
+        log.info("PCM 分发订阅接入 %s（当前 %d）", peer, len(self._fanout_writers))
+        try:
+            while self._running and await reader.read(1024):
+                pass
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            self._fanout_writers.discard(writer)
+            try:
+                writer.close()
+            except Exception:
+                pass
 
     async def _read_stdout(self) -> None:
         if not self._proc or not self._proc.stdout:
@@ -370,6 +406,19 @@ class MiPlayReceiver:
             except Exception:
                 pass
             self._pcm_server = None
+        if self._fanout_server is not None:
+            for writer in list(self._fanout_writers):
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            self._fanout_writers.clear()
+            try:
+                self._fanout_server.close()
+                await self._fanout_server.wait_closed()
+            except Exception:
+                pass
+            self._fanout_server = None
         self.playback_state = "idle"
         if was_running:
             log.info("miplay-bridge stopped")

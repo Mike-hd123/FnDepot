@@ -171,6 +171,37 @@ impl LiveStream {
     }
 }
 
+/// 作为客户端连到上游 PCM 源（接收端的广播口），把收到的字节灌进流里。
+/// 连不上就重试；每次拿到数据都回调一次（用于开播自动下发）。
+pub fn pcm_client(
+    stream: Arc<LiveStream>,
+    addr: SocketAddr,
+    on_activity: Arc<dyn Fn() + Send + Sync>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buffer = vec![0u8; 65_536];
+        loop {
+            match TcpStream::connect(addr) {
+                Ok(mut conn) => {
+                    conn.set_nodelay(true).ok();
+                    loop {
+                        match conn.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(count) => {
+                                stream.push(&buffer[..count]);
+                                on_activity();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(_) => thread::sleep(Duration::from_secs(2)),
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    })
+}
+
 /// 从 HTTP 请求行里取 `?d=<毫秒>`，上限 3.5 秒（环形缓冲 4 秒）。
 fn parse_delay_ms(request: &str) -> u32 {
     let Some(query) = request.split_whitespace().nth(1).and_then(|path| path.split_once('?').map(|(_, q)| q)) else {

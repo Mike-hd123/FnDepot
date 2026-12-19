@@ -59,6 +59,9 @@ HC_ACCOUNT_DIR = os.path.join(HC_DATA_DIR, "hyperconnect-continuity")
 # 音箱推流（MiNA）用的数据目录与命令行入口
 SPEAKER_DIR = os.path.join(VAR_DIR, "music")
 SPEAKER_BIN = os.path.join(APP_DIR, "bin", "mh-speaker")
+SPEAKER_STREAM_PORT = int(os.environ.get("MH_SPEAKER_STREAM_PORT") or "8099")
+SPEAKER_FANOUT_PORT = int(os.environ.get("MH_PCM_FANOUT_PORT") or "39005")
+SPEAKER_PIDFILE = os.path.join(SPEAKER_DIR, "stream.pid")
 ACCOUNT_DEVICE_ID_FILE = os.path.join(VAR_DIR, "account-device-id")
 ACCOUNT_BASE_URL = "https://account.xiaomi.com"
 ACCOUNT_UA = "MiHome/6.0.0 (Linux; Android 10) AppleWebKit/537.36"
@@ -608,6 +611,8 @@ def account_poll(sid):
         mp_ok, mp_warning = sync_account_to_miplay(cred)
         # 同一次扫码顺手把音箱（micoapi）令牌也换出来，省得再扫一次。
         sp_ok, sp_warning = sync_account_to_speaker(cred)
+        if sp_ok:
+            start_speaker_stream()
         with ACCOUNT_LOCK:
             ACCOUNT_SESSIONS.pop(sid, None)
         return {
@@ -1484,6 +1489,50 @@ def sync_account_to_speaker(cred):
     return True, ""
 
 
+def speaker_stream_running():
+    try:
+        with open(SPEAKER_PIDFILE, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip() or "0")
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def start_speaker_stream():
+    """拉起音箱推流：接收端 PCM 分发口 → live.wav → 云端下发勾选的音箱。
+
+    服务自己不做登录；等到接收端有 PCM 进来，才按界面勾选自动下发。
+    返回 (ok, warning)。
+    """
+    if not os.path.isfile(SPEAKER_BIN):
+        return False, "包内没有 mh-speaker"
+    if speaker_stream_running():
+        return True, ""
+    env = dict(os.environ)
+    env["MH_MUSIC_DIR"] = SPEAKER_DIR
+    env["MH_OUTPUTS"] = os.path.join(VAR_DIR, "miplay_outputs.json")
+    try:
+        os.makedirs(SPEAKER_DIR, mode=0o700, exist_ok=True)
+        log_path = os.path.join(SPEAKER_DIR, "stream.log")
+        log = open(log_path, "ab", buffering=0)
+        proc = subprocess.Popen(
+            [SPEAKER_BIN, "serve", str(SPEAKER_STREAM_PORT),
+             "--pcm", "127.0.0.1:%d" % SPEAKER_FANOUT_PORT],
+            stdout=log, stderr=log, env=env, start_new_session=True,
+        )
+        with open(SPEAKER_PIDFILE, "w", encoding="utf-8") as f:
+            f.write(str(proc.pid))
+        return True, ""
+    except Exception:
+        return False, "音箱推流服务启动失败"
+
+
 def audio_group_ready():
     user = os.environ.get("TRIM_USERNAME", "mike-hyper")
     try:
@@ -2070,6 +2119,7 @@ def main():
         print("FATAL: web root missing: %s" % WEB_ROOT, flush=True)
         return 1
     ensure_default_mixplay_name()
+    start_speaker_stream()
     start_gateway_proxy()
     srv = ThreadingHTTPServer((WEB_BIND, PORT), Handler)
     srv.daemon_threads = True

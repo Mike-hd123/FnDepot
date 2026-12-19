@@ -10,11 +10,18 @@ use mi_continuity_linux::{
     music::{
         login,
         mina::{self, Mina},
-        wav_server::LiveStream,
+        wav_server::{self, LiveStream},
     },
 };
 use serde_json::Value;
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 fn data_dir() -> PathBuf {
     PathBuf::from(
@@ -194,28 +201,54 @@ fn main() -> anyhow::Result<()> {
         }
         "serve" => {
             let port: u16 = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(8099);
-            let feed = args.get(2).cloned();
+            // 第三个参数起：--pcm host:port（上游 PCM 源）或某个 wav 文件（循环喂，测试用）
+            let mut pcm_addr: Option<String> = None;
+            let mut wav_feed: Option<String> = None;
+            let mut index = 2;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--pcm" => {
+                        pcm_addr = args.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    other => {
+                        if let Some(rest) = other.strip_prefix("--pcm=") {
+                            pcm_addr = Some(rest.to_owned());
+                        } else {
+                            wav_feed = Some(other.to_owned());
+                        }
+                        index += 1;
+                    }
+                }
+            }
+
             let stream = LiveStream::new(48_000);
             let addr: SocketAddr = ([0, 0, 0, 0], port).into();
             stream.serve(addr)?;
-            println!("SERVE_OK http://<本机IP>:{port}/live.wav（可加 ?d=毫秒 做补偿）");
-            match feed {
-                Some(path) => {
-                    let pcm = read_wav_pcm(&path)?;
-                    println!("循环喂 {} 字节 PCM", pcm.len());
-                    loop {
-                        for chunk in pcm.chunks(48_000 * 4 / 10) {
-                            stream.push(chunk);
-                            thread::sleep(Duration::from_millis(100));
-                        }
+            let base = format!("http://{}:{port}/live.wav", local_ip());
+            println!("SERVE_OK {base}");
+
+            let auto = auto_push_callback(base.clone());
+            if let Some(source) = pcm_addr {
+                let target: SocketAddr = source
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--pcm 需要 host:port，收到 {source}"))?;
+                wav_server::pcm_client(Arc::clone(&stream), target, auto);
+                println!("PCM_SOURCE 已连接上游 {source}（开播自动下发 @selected）");
+            } else if let Some(path) = wav_feed {
+                let pcm = read_wav_pcm(&path)?;
+                println!("循环喂 {} 字节 PCM（测试模式，不自动下发）", pcm.len());
+                loop {
+                    for chunk in pcm.chunks(48_000 * 4 / 10) {
+                        stream.push(chunk);
+                        thread::sleep(Duration::from_millis(100));
                     }
                 }
-                None => {
-                    println!("没给 wav 文件，流是空的（等接收端 push）");
-                    loop {
-                        thread::sleep(Duration::from_secs(3600));
-                    }
-                }
+            } else {
+                println!("没给 PCM 源（用 --pcm host:port 或 wav 文件），流是空的");
+            }
+            loop {
+                thread::sleep(Duration::from_secs(3600));
             }
         }
         _ => usage(),
@@ -313,6 +346,71 @@ fn with_delay(url: &str, ms: u32) -> String {
     } else {
         format!("{base}?d={ms}")
     }
+}
+
+/// 开播自动下发：收到 PCM 就（节流地）让界面勾选的音箱去拉这条流。
+fn auto_push_callback(base: String) -> Arc<dyn Fn() + Send + Sync> {
+    let last = Arc::new(std::sync::Mutex::new(
+        std::time::Instant::now() - Duration::from_secs(600),
+    ));
+    Arc::new(move || {
+        {
+            let mut guard = last.lock().unwrap();
+            if guard.elapsed() < Duration::from_secs(8) {
+                return;
+            }
+            *guard = std::time::Instant::now();
+        }
+        let base = base.clone();
+        thread::spawn(move || match auto_push(&base) {
+            Ok(names) if !names.is_empty() => println!("AUTO_PUSH -> {}", names.join(", ")),
+            Ok(_) => {}
+            Err(err) => eprintln!("AUTO_PUSH 失败：{err}"),
+        });
+    })
+}
+
+fn auto_push(base: &str) -> anyhow::Result<Vec<String>> {
+    let client = Mina::from_session(&session_for("micoapi")?)?;
+    let devices = client.device_list()?;
+    let targets = resolve_targets(&devices, Some("@selected"))?;
+    let offsets = sync_offsets();
+    let mut names = Vec::new();
+    thread::scope(|scope| {
+        for device in &targets {
+            let did = text(device, "deviceID").to_owned();
+            let name = text(device, "name").to_owned();
+            let delay = offsets.get(text(device, "miotDID")).copied();
+            let url = match delay {
+                Some(ms) if ms > 0 => with_delay(base, ms),
+                _ => base.to_owned(),
+            };
+            names.push(name.clone());
+            let client = &client;
+            scope.spawn(move || {
+                if let Err(err) = client.play(&did, &url, mina::DEFAULT_AUDIO_ID) {
+                    eprintln!("AUTO_PUSH -> {name} 失败：{err}");
+                }
+            });
+        }
+    });
+    Ok(names)
+}
+
+/// 音箱要访问的地址：优先 MH_PUBLIC_IP，否则探测本机出口 IP。
+fn local_ip() -> String {
+    if let Ok(value) = std::env::var("MH_PUBLIC_IP") {
+        if !value.trim().is_empty() {
+            return value.trim().to_owned();
+        }
+    }
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("192.168.5.1:80")?;
+            socket.local_addr()
+        })
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_owned())
 }
 
 /// 读 wav 的 data 段（只取 PCM 原始字节）。

@@ -150,6 +150,8 @@ class Config:
     pcm_host: str = "127.0.0.1"
     pcm_port: int = 0  # 0 = ephemeral, passed to the bridge
     pcm_chunk_bytes: int = 4096
+    # PCM 分发口：接收端把 PCM 再广播一份给订阅者（音箱推流），0 = 系统分配
+    pcm_fanout_port: int = 39005
     control_port: int = 8899  # informational: the bridge binds this port
     identity_dir: str = ""
     # 自研桥接（bin/miplay-rust-bridge）在 receive 模式额外需要的两个入参：
@@ -195,6 +197,7 @@ class Config:
         self.sample_width = max(1, int(self.sample_width))
         self.pcm_port = max(0, int(self.pcm_port))
         self.pcm_chunk_bytes = max(512, int(self.pcm_chunk_bytes))
+        self.pcm_fanout_port = max(0, int(self.pcm_fanout_port))
         self.ring_seconds = max(0.1, float(self.ring_seconds))
         self.stream_bind_port = max(0, int(self.stream_bind_port))
         self.session_seconds = max(60, min(86400, int(self.session_seconds)))
@@ -261,6 +264,7 @@ _ENV_MAP = {
     "MIKE_MIPLAY_INTERFACE": ("interface_name", str),
     "MIKE_MIPLAY_BRIDGE_BIN": ("bridge_bin", str),
     "MIKE_MIPLAY_PCM_PORT": ("pcm_port", int),
+    "MIKE_MIPLAY_PCM_FANOUT_PORT": ("pcm_fanout_port", int),
     "MIKE_MIPLAY_CONF_DIR": ("identity_dir", str),
     "MIKE_MIPLAY_ALSA_DEVICE": ("alsa_device", str),
     "MIKE_MIPLAY_STREAM_PORT": ("stream_bind_port", int),
