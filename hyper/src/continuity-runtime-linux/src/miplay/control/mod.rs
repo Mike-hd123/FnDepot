@@ -8,6 +8,7 @@ pub mod command;
 pub mod auth;
 pub mod frame;
 pub mod handshake_server;
+pub mod device_info;
 pub mod outer;
 pub mod plain;
 pub mod safety;

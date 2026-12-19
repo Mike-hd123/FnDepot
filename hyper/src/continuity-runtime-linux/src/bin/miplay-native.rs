@@ -955,6 +955,49 @@ fn serve_one_connection(
                 continue;
             }
 
+            // 真机里 bridge 对这些命令回的是「空载荷」（blen=25 → 明文 0 字节），
+            // 只做确认，不带内容。加上即可让手机继续往下走。
+            const EMPTY_ACK_OF: &[(u16, u16)] = &[(88, 89), (26, 27), (86, 87), (4, 5), (18, 19), (12, 13)];
+            if let Some((_, reply_cid)) = EMPTY_ACK_OF.iter().find(|(q, _)| *q == head.cid) {
+                if let Some(c) = cipher_out.as_mut() {
+                    if let Ok(opack) = plain::encode(&PlainFrame::ack(Vec::new())) {
+                        if let Ok(env) = c.seal(&opack) {
+                            let wire = outer::encode(*reply_cid, outer::outer_type_for(*reply_cid), *count, &env)?;
+                            *count = count.wrapping_add(1);
+                            stream.write_all(&wire)?;
+                            emit("serve_reply", json!({"cid": reply_cid, "sealed": true, "empty": true, "len": env.len()}));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // cmd 30 → cmd 31 GetDeviceInfo（键值 TLV）。真机里紧随其后还会发 cmd 89。
+            if head.cid == 30 {
+                if let Some(c) = cipher_out.as_mut() {
+                    use mi_continuity_linux::miplay::control::device_info::{build_device_info, encode as kv_encode};
+                    let payload = build_device_info("CAC", "4", "MePro");
+                    let _ = kv_encode;
+                    // GetDeviceInfo 载荷不是 JSON，OPack 里按二进制塞入
+                    let opack = {
+                        let mut v = Vec::with_capacity(9 + payload.len());
+                        v.push(3u8);
+                        v.extend_from_slice(b"cmd");
+                        v.push(0x1e);
+                        v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                        v.extend_from_slice(&payload);
+                        v
+                    };
+                    if let Ok(env) = c.seal(&opack) {
+                        let wire = outer::encode(31, outer::outer_type_for(31), *count, &env)?;
+                        *count = count.wrapping_add(1);
+                        stream.write_all(&wire)?;
+                        emit("serve_reply", json!({"cid": 31, "sealed": true, "len": env.len(), "kv_len": payload.len()}));
+                    }
+                }
+                continue;
+            }
+
             let replies = hs.on_frame(head.cid, &inner);
             if replies.is_empty() && hs.stage() == Stage::AuthPending {
                 emit(
