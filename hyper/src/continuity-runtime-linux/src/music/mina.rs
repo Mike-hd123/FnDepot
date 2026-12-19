@@ -169,6 +169,11 @@ impl Mina {
         )
     }
 
+    /// 读播放状态（位置/音量），校时用。
+    pub fn play_status(&self, device_id: &str) -> anyhow::Result<Value> {
+        self.ubus(device_id, "player_get_play_status", "mediaplayer", &json!({ "media": "app_ios" }))
+    }
+
     pub fn set_volume(&self, device_id: &str, volume: u32) -> anyhow::Result<Value> {
         self.ubus(
             device_id,

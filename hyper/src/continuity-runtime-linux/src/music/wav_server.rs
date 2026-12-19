@@ -128,7 +128,9 @@ impl LiveStream {
 
     fn handle(&self, mut conn: TcpStream) -> anyhow::Result<()> {
         let mut head = [0u8; 1024];
-        let _ = conn.read(&mut head)?;
+        let read = conn.read(&mut head)?;
+        let request = String::from_utf8_lossy(&head[..read]).to_owned();
+        let delay_ms = parse_delay_ms(&request);
         conn.set_nodelay(true).ok();
         conn.write_all(
             format!(
@@ -140,10 +142,13 @@ impl LiveStream {
         )?;
         conn.write_all(&self.header())?;
 
-        // 新客户端从“当前最新”开始，避免一上来先补一大段积压
+        // 新客户端默认从“当前最新”开始；带 ?d=毫秒 时往回退这么多，
+        // 用来给不同音箱做时间轴补偿（音箱侧 seek 无效，只能靠喂不同起点）。
         let mut position = {
             let ring = self.ring.lock().unwrap();
-            ring.written()
+            let bytes_per_ms = (self.input_rate as u64 * OUT_CHANNELS as u64 * 2) / 1000;
+            let back = (delay_ms as u64) * bytes_per_ms;
+            ring.written().saturating_sub(back).max(ring.start)
         };
         let chunk = (self.input_rate as usize / 10) * OUT_CHANNELS as usize * 2; // 约 100ms
         let ratio = OUT_RATE as f64 / self.input_rate as f64;
@@ -164,6 +169,19 @@ impl LiveStream {
         }
         Ok(())
     }
+}
+
+/// 从 HTTP 请求行里取 `?d=<毫秒>`，上限 3.5 秒（环形缓冲 4 秒）。
+fn parse_delay_ms(request: &str) -> u32 {
+    let Some(query) = request.split_whitespace().nth(1).and_then(|path| path.split_once('?').map(|(_, q)| q)) else {
+        return 0;
+    };
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("d="))
+        .and_then(|value| value.parse::<u32>().ok())
+        .map(|ms| ms.min(3_500))
+        .unwrap_or(0)
 }
 
 /// 16bit 立体声线性重采样。
@@ -240,6 +258,13 @@ mod tests {
         assert_eq!(b, pcm, "第二个客户端也拿到同一份，不被抢走");
         assert_eq!(pos_a, 40_000);
         assert_eq!(pos_b, 40_000);
+    }
+
+    #[test]
+    fn delay_query_is_parsed_and_clamped() {
+        assert_eq!(parse_delay_ms("GET /live.wav HTTP/1.1"), 0);
+        assert_eq!(parse_delay_ms("GET /live.wav?d=500 HTTP/1.1"), 500);
+        assert_eq!(parse_delay_ms("GET /live.wav?x=1&d=9000 HTTP/1.1"), 3_500);
     }
 
     #[test]

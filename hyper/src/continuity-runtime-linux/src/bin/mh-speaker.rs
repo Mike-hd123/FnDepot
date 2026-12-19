@@ -2,7 +2,8 @@
 //!
 //! 流程：`qr` 扫码拿账号级 passToken → `mint` 换 micoapi 令牌 → `serve` 起流 → `push` 让音箱去拉。
 //!
-//! 环境变量 `MH_MUSIC_DIR` 指定数据目录（默认 `/vol2/@appdata/mike-hyper/music`）。
+//! 环境变量 `MH_MUSIC_DIR` 指定数据目录（默认 `/vol2/@appdata/mike-hyper/music`），
+//! `MH_OUTPUTS` 指定界面勾选文件（默认数据目录上一层的 `miplay_outputs.json`）。
 
 use mi_continuity_linux::{
     account,
@@ -12,7 +13,8 @@ use mi_continuity_linux::{
         wav_server::LiveStream,
     },
 };
-use std::{net::SocketAddr, path::PathBuf, thread, time::Duration};
+use serde_json::Value;
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, thread, time::Duration};
 
 fn data_dir() -> PathBuf {
     PathBuf::from(
@@ -24,13 +26,17 @@ fn pass_token_path() -> PathBuf {
     data_dir().join("pass-token.json")
 }
 
+fn outputs_path() -> PathBuf {
+    std::env::var("MH_OUTPUTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| data_dir().join("../miplay_outputs.json"))
+}
+
 fn session_for(sid: &str) -> anyhow::Result<account::Session> {
     let path = account::session_path(&data_dir(), sid);
     if !path.exists() {
         anyhow::bail!(
-            "还没有 {} 的会话。先跑 `mh-speaker qr` 扫码，再跑 `mh-speaker mint {}`",
-            sid,
-            sid
+            "还没有 {sid} 的会话。先跑 `mh-speaker qr` 扫码，再跑 `mh-speaker mint {sid}`"
         );
     }
     account::read_session_for(&path, sid)
@@ -39,19 +45,20 @@ fn session_for(sid: &str) -> anyhow::Result<account::Session> {
 fn usage() -> ! {
     eprintln!(
         "用法:\n\
-         \x20 mh-speaker qr                      扫码绑定账号（打印二维码内容后轮询）\n\
-         \x20 mh-speaker mint [sid]              用 passToken 换令牌，默认 micoapi\n\
-         \x20 mh-speaker devices                 列出账号下的音箱\n\
-         \x20 mh-speaker push <url> [音箱]        让音箱去拉这个 URL 播放
-         \x20                                 [音箱] 可以是 @selected（界面勾选的）、\n\
-         \x20                                 @all、或逗号分隔的名字/did\n\
-         \x20 mh-speaker stop|play|pause [名字/did]\n\
-         \x20 mh-speaker volume <0-100> [名字/did]\n\
-         \x20 mh-speaker say <文本> [名字/did]\n\
-         \x20 mh-speaker serve <端口> [循环的wav文件]  起 live.wav 流（测试用）\n\
-         \n数据目录: MH_MUSIC_DIR（默认 /vol2/@appdata/mike-hyper/music）"
+         \x20 mh-speaker qr                        扫码绑定账号（打印二维码内容后轮询）\n\
+         \x20 mh-speaker mint [sid]                用 passToken 换令牌，默认 micoapi\n\
+         \x20 mh-speaker devices                   列出账号下的音箱\n\
+         \x20 mh-speaker push <url> [音箱]         让音箱去拉这个 URL 播放\n\
+         \x20 mh-speaker stop|play|pause [音箱]    播放控制（可多台）\n\
+         \x20 mh-speaker volume <0-100> [音箱]     音量（可多台，同值）\n\
+         \x20 mh-speaker say <文本> [音箱]         TTS 播报\n\
+         \x20 mh-speaker status [音箱]            读播放位置/音量（校时用）\n\
+         \x20 mh-speaker serve <端口> [循环wav]    起 live.wav 流（可带 ?d=毫秒 做补偿）\n\
+         \n[音箱] 可写 @selected（界面勾选）、@all、或逗号分隔的名字/did。\n\
+         同步补偿：数据目录下 sync-offsets.json 形如 {{\"842160533\": 400}}（毫秒）。\n\
+         数据目录: MH_MUSIC_DIR（默认 /vol2/@appdata/mike-hyper/music）"
     );
-    std::process::exit(2)
+    std::process::exit(2);
 }
 
 fn main() -> anyhow::Result<()> {
@@ -66,14 +73,13 @@ fn main() -> anyhow::Result<()> {
             println!("把上面这行渲染成二维码，用米家 App 扫");
             loop {
                 thread::sleep(Duration::from_secs(2));
-                match login::poll_qr(&qr.lp) {
-                    Ok(Some((user_id, token))) => {
+                match login::poll_qr(&qr.lp)? {
+                    Some((user_id, token)) => {
                         login::save_pass_token(&pass_token_path(), &user_id, &token)?;
                         println!("QR_OK userId={user_id}");
                         return Ok(());
                     }
-                    Ok(None) => continue,
-                    Err(err) => anyhow::bail!("{err}"),
+                    None => continue,
                 }
             }
         }
@@ -93,63 +99,97 @@ fn main() -> anyhow::Result<()> {
             let client = Mina::from_session(&session_for("micoapi")?)?;
             for device in client.device_list()? {
                 println!(
-                    "{:<14} {:<10} {:<14} {}",
-                    device.get("deviceID").and_then(|v| v.as_str()).unwrap_or("-"),
-                    device.get("hardware").and_then(|v| v.as_str()).unwrap_or("-"),
-                    device.get("name").and_then(|v| v.as_str()).unwrap_or("-"),
-                    device.get("miotDID").and_then(|v| v.as_str()).unwrap_or("-")
+                    "{:<38} {:<6} {:<12} {}",
+                    text(&device, "deviceID"),
+                    text(&device, "hardware"),
+                    text(&device, "name"),
+                    text(&device, "miotDID")
                 );
             }
             Ok(())
         }
-        "push" | "stop" | "play" | "pause" | "volume" | "say" => {
+        "push" | "stop" | "play" | "pause" | "volume" | "say" | "status" => {
             let client = Mina::from_session(&session_for("micoapi")?)?;
             let devices = client.device_list()?;
             // 带参数的：mh-speaker <cmd> <参数> [音箱]；不带的：mh-speaker <cmd> [音箱]
             let (payload, target) = match command {
-                "push" | "volume" | "say" => (args.get(1), args.get(2)),
-                _ => (None, args.get(1)),
+                "push" | "volume" | "say" => (args.get(1).cloned(), args.get(2).map(String::as_str)),
+                _ => (None, args.get(1).map(String::as_str)),
             };
-            let url = if command == "push" {
-                Some(payload.ok_or_else(|| anyhow::anyhow!("push 需要 URL"))?.to_owned())
+            if command == "push" && payload.is_none() {
+                anyhow::bail!("push 需要 URL");
+            }
+            let multi = matches!(command, "push" | "stop" | "volume" | "status");
+            let targets = if multi {
+                resolve_targets(&devices, target)?
             } else {
-                None
+                vec![mina::pick_device(&devices, target)?]
             };
-            // push / stop 支持一次多台：@selected（界面勾选的）、@all、或逗号分隔的名字/did
-            let targets = if matches!(command, "push" | "stop") {
-                resolve_targets(&devices, target.map(String::as_str))?
-            } else {
-                vec![mina::pick_device(&devices, target.map(String::as_str))?]
-            };
+
+            let offsets = sync_offsets();
+            let outcomes: Vec<(String, anyhow::Result<String>)> = thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .map(|device| {
+                        let did = text(device, "deviceID").to_owned();
+                        let name = text(device, "name").to_owned();
+                        let url = payload.clone();
+                        let level = payload.clone();
+                        let client = &client;
+                        let delay = offsets.get(&text(device, "miotDID").to_owned()).copied();
+                        scope.spawn(move || {
+                            let result = match command {
+                                "push" => {
+                                    let base = url.clone().unwrap_or_default();
+                                    let target_url = match delay {
+                                        Some(ms) if ms > 0 => with_delay(&base, ms),
+                                        _ => base,
+                                    };
+                                    client
+                                        .play(&did, &target_url, mina::DEFAULT_AUDIO_ID)
+                                        .map(|value| trim_result(&value))
+                                }
+                                "stop" | "play" | "pause" => client
+                                    .play_operation(&did, command)
+                                    .map(|value| trim_result(&value)),
+                                "volume" => match level.as_deref().unwrap_or("0").parse::<u32>() {
+                                    Ok(parsed) => {
+                                        client.set_volume(&did, parsed).map(|value| trim_result(&value))
+                                    }
+                                    Err(_) => Err(anyhow::anyhow!("volume 需要 0-100")),
+                                },
+                                "say" => client
+                                    .say(&did, level.as_deref().unwrap_or_default())
+                                    .map(|value| trim_result(&value)),
+                                _ => client
+                                    .play_status(&did)
+                                    .map(|value| format_status(&value)),
+                            };
+                            (name, result)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| ("?".to_owned(), Err(anyhow::anyhow!("线程异常"))))
+                    })
+                    .collect()
+            });
+
             let mut failures = 0usize;
-            for device in targets {
-                let did = device
-                    .get("deviceID")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("设备缺少 deviceID"))?;
-                let name = device.get("name").and_then(|v| v.as_str()).unwrap_or(did);
-                let outcome = match command {
-                    "push" => client.play(did, url.as_deref().unwrap_or_default(), mina::DEFAULT_AUDIO_ID),
-                    "stop" => client.play_operation(did, "stop"),
-                    "play" => client.play_operation(did, "play"),
-                    "pause" => client.play_operation(did, "pause"),
-                    "volume" => {
-                        let level: u32 = payload
-                            .ok_or_else(|| anyhow::anyhow!("volume 需要 0-100"))?
-                            .parse()?;
-                        client.set_volume(did, level)
-                    }
-                    _ => client.say(did, payload.ok_or_else(|| anyhow::anyhow!("say 需要文本"))?),
-                };
+            for (name, outcome) in outcomes {
                 match outcome {
-                    Ok(result) => println!("{command} -> {name} : {result}"),
+                    Ok(summary) => println!("{command} -> {name} : {summary}"),
                     Err(err) => {
                         failures += 1;
                         eprintln!("{command} -> {name} 失败：{err}");
                     }
                 }
             }
-            anyhow::ensure!(failures == 0, "{failures} 台音箱下发失败");
+            anyhow::ensure!(failures == 0, "{failures} 台音箱失败");
             Ok(())
         }
         "serve" => {
@@ -158,7 +198,7 @@ fn main() -> anyhow::Result<()> {
             let stream = LiveStream::new(48_000);
             let addr: SocketAddr = ([0, 0, 0, 0], port).into();
             stream.serve(addr)?;
-            println!("SERVE_OK http://<本机IP>:{port}/live.wav");
+            println!("SERVE_OK http://<本机IP>:{port}/live.wav（可加 ?d=毫秒 做补偿）");
             match feed {
                 Some(path) => {
                     let pcm = read_wav_pcm(&path)?;
@@ -171,7 +211,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 None => {
-                    println!("没给 wav 文件，流是空的（等别的模块 push）");
+                    println!("没给 wav 文件，流是空的（等接收端 push）");
                     loop {
                         thread::sleep(Duration::from_secs(3600));
                     }
@@ -182,42 +222,60 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("-")
+}
+
+/// 只保留 code，避免把云端长文案刷满屏
+fn trim_result(value: &Value) -> String {
+    match value.get("code").and_then(Value::as_i64) {
+        Some(code) => format!("code {code}"),
+        None => value.to_string(),
+    }
+}
+
+fn format_status(value: &Value) -> String {
+    let info = value.get("data").and_then(|data| data.get("info")).and_then(Value::as_str);
+    let Some(info) = info else {
+        return trim_result(value);
+    };
+    let parsed: Value = serde_json::from_str(info).unwrap_or(Value::Null);
+    let position = parsed
+        .pointer("/play_song_detail/position")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    format!(
+        "pos={}ms volume={} status={}",
+        position,
+        parsed.get("volume").and_then(Value::as_i64).unwrap_or(-1),
+        parsed.get("status").and_then(Value::as_i64).unwrap_or(-1)
+    )
+}
+
 /// 解析要下发哪些音箱：@selected=界面勾选的、@all=全部、否则按名字/did（可逗号分隔）。
-fn resolve_targets<'a>(
-    devices: &'a [serde_json::Value],
-    spec: Option<&str>,
-) -> anyhow::Result<Vec<&'a serde_json::Value>> {
+fn resolve_targets<'a>(devices: &'a [Value], spec: Option<&str>) -> anyhow::Result<Vec<&'a Value>> {
     match spec {
         None => Ok(vec![mina::pick_device(devices, None)?]),
         Some("@all") => Ok(devices.iter().collect()),
         Some("@selected") => {
-            let path = std::env::var("MH_OUTPUTS")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| data_dir().join("../miplay_outputs.json"));
+            let path = outputs_path();
             let text = std::fs::read_to_string(&path)
                 .map_err(|err| anyhow::anyhow!("读不到界面勾选（{}）：{err}", path.display()))?;
-            let value: serde_json::Value = serde_json::from_str(&text)?;
+            let value: Value = serde_json::from_str(&text)?;
             let wanted: Vec<String> = value
                 .get("outputs")
-                .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
-            let picked: Vec<&serde_json::Value> = devices
+            let picked: Vec<&Value> = devices
                 .iter()
                 .filter(|device| wanted.iter().any(|w| mina::device_matches(device, w)))
                 .collect();
-            anyhow::ensure!(
-                !picked.is_empty(),
-                "界面勾选里没有匹配上的音箱（{wanted:?}）"
-            );
+            anyhow::ensure!(!picked.is_empty(), "界面勾选里没有匹配上的音箱（{wanted:?}）");
             Ok(picked)
         }
         Some(spec) => {
-            let mut picked: Vec<&serde_json::Value> = Vec::new();
+            let mut picked: Vec<&Value> = Vec::new();
             for needle in spec.split(',').map(str::trim).filter(|item| !item.is_empty()) {
                 let mut found = mina::devices_matching(devices, needle);
                 anyhow::ensure!(!found.is_empty(), "没找到匹配 “{needle}” 的音箱");
@@ -225,6 +283,35 @@ fn resolve_targets<'a>(
             }
             Ok(picked)
         }
+    }
+}
+
+/// 每台音箱的时间轴补偿：`{"842160533": 400}`（米家 did → 毫秒）。
+fn sync_offsets() -> HashMap<String, u32> {
+    let path = data_dir().join("sync-offsets.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return HashMap::new();
+    };
+    value
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, item)| item.as_u64().map(|ms| (key.clone(), ms as u32)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 给 URL 追加（或覆盖）补偿参数 `d=`。
+fn with_delay(url: &str, ms: u32) -> String {
+    let base = url.split("d=").next().unwrap_or(url).trim_end_matches(['?', '&']);
+    if base.contains('?') {
+        format!("{base}&d={ms}")
+    } else {
+        format!("{base}?d={ms}")
     }
 }
 
