@@ -12,7 +12,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 pub const FFMPEG_PATH: &str = "/usr/bin/ffmpeg";
-pub const PCM_SAMPLE_RATE: u32 = 44100;
+/// 真机实测妙播的 AAC-LC 是 48 kHz（不是旧文档假设的 44.1 kHz）。
+pub const PCM_SAMPLE_RATE: u32 = 48000;
 pub const PCM_CHANNELS: u16 = 2;
 
 /// 长驻 ffmpeg AAC 解码器。
@@ -53,7 +54,7 @@ impl FfmpegAac {
                 "-f",
                 "s16le",
                 "-ar",
-                "44100",
+                "48000",
                 "-ac",
                 "2",
                 "pipe:1",
@@ -154,7 +155,7 @@ mod tests {
         let adts = fs::read(path).expect("fixture must exist");
         let mut dec = FfmpegAac::new().expect("ffmpeg 8.1.1 must be available");
         let pcm = dec.feed_and_read(&adts).unwrap();
-        let expected = 44100 * 2 * 2 * 2; // 352800
+        let expected = 48000 * 2 * 2 * 2; // 384000
         assert!(
             pcm.len() >= expected * 9 / 10 && pcm.len() <= expected * 11 / 10,
             "PCM 长度 {} 不在 ±10% 区间 [{}, {}]",

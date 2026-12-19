@@ -10,6 +10,7 @@
 pub mod aac;
 pub mod adts;
 pub mod cbc;
+pub mod ts;
 
 use anyhow::{Result, anyhow};
 use cbc::decrypt_cbc;
@@ -19,7 +20,7 @@ use cbc::decrypt_cbc;
 pub struct DecodedAudio {
     /// s16le，双声道交错
     pub pcm: Vec<u8>,
-    /// 通常 44100
+    /// 通常 48000
     pub sample_rate: u32,
     /// 通常 2
     pub channels: u16,
@@ -35,6 +36,23 @@ pub struct MediaDecoder {
 }
 
 impl MediaDecoder {
+    /// 明文媒体流（真机实测：妙播的媒体载荷就是裸 MPEG-TS，不加密）。
+    /// 这种模式下只能调 [`Self::push_adts`]，调 `push_encrypted` 会报错。
+    pub fn new_plaintext() -> Result<Self> {
+        let decoder = aac::FfmpegAac::new()?;
+        Ok(Self {
+            key: Vec::new(),
+            iv: Vec::new(),
+            decoder,
+            adts_buf: Vec::new(),
+        })
+    }
+
+    /// 是否为明文媒体模式（无 AES-CBC）。
+    pub fn is_plaintext(&self) -> bool {
+        self.key.is_empty()
+    }
+
     /// `key` 长度必须是 16/24/32；`iv` 长度 16。返回 Err 表示参数非法。
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self> {
         if !matches!(key.len(), 16 | 24 | 32) {
@@ -79,6 +97,13 @@ impl MediaDecoder {
     pub fn push_encrypted(&mut self, payload: &[u8]) -> Result<DecodedAudio> {
         let plain = if adts::looks_like_adts(payload) {
             payload.to_vec()
+        } else if self.is_plaintext() {
+            // 明文模式没有 key：数据不是 ADTS 说明调用方喂错了东西，
+            // 直接报错比拿空 key 去解密更清楚。
+            return Err(anyhow!(
+                "plaintext media mode: payload is not ADTS ({} bytes); use push_adts",
+                payload.len()
+            ));
         } else {
             decrypt_cbc(&self.key, &self.iv, payload)?
         };
@@ -141,7 +166,7 @@ mod tests {
         let data = fixture();
         let mut dec = MediaDecoder::new(&[0u8; 16], &[0u8; 16]).unwrap();
         let out = dec.push_adts(&data).unwrap();
-        assert_eq!(out.sample_rate, 44100);
+        assert_eq!(out.sample_rate, 48000);
         assert_eq!(out.channels, 2);
         assert!(out.pcm.len() > 300_000, "PCM too short: {}", out.pcm.len());
         assert!(out.pcm.iter().any(|&b| b != 0));
