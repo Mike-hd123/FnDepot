@@ -779,6 +779,13 @@ fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
 /// 握手顺序见 `miplay::control::handshake_server`（cmd 54→55/40→41→34→0→34/34/1）。
 /// 到 `AuthPending` 后 cmd 2/3 的 `authMsg` 需要会话密钥，来源未解，
 /// 本模式**只记录不响应**，用来观察手机在缺少认证应答时的真实行为。
+/// 媒体通道需要的运行期参数（PCM 落点 + 本端网卡地址）。
+#[derive(Clone)]
+struct MediaCtx {
+    pcm: Option<std::net::SocketAddr>,
+    local_ip: Ipv4Addr,
+}
+
 fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static str> {
     anyhow::ensure!(
         args.control_port != 0,
@@ -808,6 +815,17 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
     };
     let id_hash: String = idm_short_id(&id_seed);
 
+    // 媒体通道参数：PCM 落点（--pcm-port 为 0 时只统计不落地）+ 本端网卡地址
+    // （真机 MultiPort 里声明的是本端源端口，必须绑定在这块网卡上）。
+    let media_ctx = MediaCtx {
+        pcm: if args.pcm_port == 0 {
+            None
+        } else {
+            format!("{}:{}", args.pcm_host, args.pcm_port).parse().ok()
+        },
+        local_ip: interface_ipv4(&args.interface_name).unwrap_or(Ipv4Addr::UNSPECIFIED),
+    };
+
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -821,7 +839,14 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
                     json!({"peer": peer.to_string(), "stage": format!("{:?}", hs.stage())}),
                 );
                 let idh = id_hash.clone();
-                if let Err(e) = serve_one_connection(stream, &mut hs, &mut count, &shutdown, &idh) {
+                if let Err(e) = serve_one_connection(
+                    stream,
+                    &mut hs,
+                    &mut count,
+                    &shutdown,
+                    &idh,
+                    &media_ctx,
+                ) {
                     emit("serve_conn_error", json!({"error": format!("{e:#}")}));
                 }
             }
@@ -845,6 +870,7 @@ fn serve_one_connection(
     count: &mut u32,
     shutdown: &Arc<AtomicBool>,
     id_hash: &str,
+    media: &MediaCtx,
 ) -> anyhow::Result<()> {
     use mi_continuity_linux::miplay::control::{
         auth::{AuthState, ALG_SHA256},
@@ -988,44 +1014,107 @@ fn serve_one_connection(
                 continue;
             }
 
-            // 真机里 bridge 对这些命令回的是「空载荷」（blen=25 → 明文 0 字节），
-            // 只做确认，不带内容。加上即可让手机继续往下走。
-            const EMPTY_ACK_OF: &[(u16, u16)] = &[(88, 89), (26, 27), (86, 87), (4, 5), (18, 19), (12, 13)];
-            if let Some((_, reply_cid)) = EMPTY_ACK_OF.iter().find(|(q, _)| *q == head.cid) {
+            // 固定应答表：明文字节逐条取自真机 `capture.pcap`（第三方桥接 → 手机）。
+            //
+            // 关键点：这些应答的**密文载荷是裸字节，不带 OPack 头**。
+            // 真机里 cmd 89/27/87 等解出来的明文是 0 字节（blen=25 → 密文 16），
+            // cmd 53/15/29/23 是 5 字节（`00 00 00 00 xx`）。早期版本给它们套了
+            // 9 字节 OPack 头，线上长度碰巧一样，但内容错位，手机解析后不再推进。
+            const FIXED_REPLY_OF: &[(u16, u16, &[u8])] = &[
+                (88, 89, b""),
+                (26, 27, b""),
+                (86, 87, b""),
+                (4, 5, b""),
+                (6, 7, b""),
+                (18, 19, b""),
+                (12, 13, b""),
+                (64, 65, b""),
+                (52, 53, &[0x00, 0x00, 0x00, 0x00, 0x01]), // mirrorMode = 1
+                (14, 15, &[0x00, 0x00, 0x00, 0x00, 0x32]), // 音量 = 50
+                (28, 29, &[0x00, 0x00, 0x00, 0x00, 0x00]),
+                (22, 23, &[0x00, 0x00, 0x00, 0x00, 0x00]),
+            ];
+            if let Some((_, reply_cid, body)) = FIXED_REPLY_OF.iter().find(|(q, _, _)| *q == head.cid) {
                 if let Some(c) = cipher_out.as_mut() {
-                    if let Ok(opack) = plain::encode(&PlainFrame::ack(Vec::new())) {
-                        if let Ok(env) = c.seal(&opack) {
-                            let wire = outer::encode(*reply_cid, outer::outer_type_for(*reply_cid), *count, &env)?;
-                            *count = count.wrapping_add(1);
-                            stream.write_all(&wire)?;
-                            emit("serve_reply", json!({"cid": reply_cid, "sealed": true, "empty": true, "len": env.len()}));
-                        }
+                    if let Ok(env) = c.seal(body) {
+                        // count 用请求帧的 count（真机就是这么回的）。
+                        let wire = outer::encode(*reply_cid, outer::outer_type_for(*reply_cid), head.count, &env)?;
+                        stream.write_all(&wire)?;
+                        emit("serve_reply", json!({"cid": reply_cid, "sealed": true, "count": head.count, "empty": body.is_empty(), "len": env.len()}));
                     }
                 }
                 continue;
             }
 
             // cmd 30 → cmd 31 GetDeviceInfo（键值 TLV）。真机里紧随其后还会发 cmd 89。
+            //
+            // 明文载荷是**裸 TLV**（`00 | totalLen:u16 BE | 表`），不带 OPack 头：
+            // 抓包里 cmd 31 解出来的 211 字节以 `00 00 d0` 开头，不是 `03 'cmd'`。
             if head.cid == 30 {
                 if let Some(c) = cipher_out.as_mut() {
-                    use mi_continuity_linux::miplay::control::device_info::{build_device_info, encode as kv_encode};
-                    let payload = build_device_info(&id_hash, "4", "MePro");
-                    let _ = kv_encode;
-                    // GetDeviceInfo 载荷不是 JSON，OPack 里按二进制塞入
-                    let opack = {
-                        let mut v = Vec::with_capacity(9 + payload.len());
-                        v.push(3u8);
-                        v.extend_from_slice(b"cmd");
-                        v.push(0x1e);
-                        v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                        v.extend_from_slice(&payload);
-                        v
+                    use mi_continuity_linux::miplay::control::device_info::{
+                        build_device_info, DEFAULT_MODEL,
                     };
-                    if let Ok(env) = c.seal(&opack) {
-                        let wire = outer::encode(31, outer::outer_type_for(31), *count, &env)?;
-                        *count = count.wrapping_add(1);
+                    let payload = build_device_info(&id_hash, "4", DEFAULT_MODEL);
+                    if let Ok(env) = c.seal(&payload) {
+                        let wire = outer::encode(31, outer::outer_type_for(31), head.count, &env)?;
                         stream.write_all(&wire)?;
-                        emit("serve_reply", json!({"cid": 31, "sealed": true, "len": env.len(), "kv_len": payload.len()}));
+                        emit("serve_reply", json!({"cid": 31, "sealed": true, "count": head.count, "len": env.len(), "kv_len": payload.len()}));
+                    }
+                }
+                continue;
+            }
+
+            // cmd 20（GetMediaInfo）→ 真机回的是 cmd 34 推送 mediaInfoEx。
+            // 明文 29 字节，与开机时那条 cmd 34 完全一致（无 OPack 头）。
+            const MEDIA_INFO_EX: &[u8] = &[
+                0x0b, b'm', b'e', b'd', b'i', b'a', b'I', b'n', b'f', b'o', b'E', b'x', 0x16, 0x00, 0x00,
+                0x00, 0x0c, 0x06, b'm', b'T', b'i', b't', b'l', b'e', 0x14, 0x00, 0x00, 0x00, 0x00,
+            ];
+            if head.cid == 20 {
+                if let Some(c) = cipher_out.as_mut() {
+                    if let Ok(env) = c.seal(MEDIA_INFO_EX) {
+                        let wire = outer::encode(34, outer::outer_type_for(34), head.count, &env)?;
+                        stream.write_all(&wire)?;
+                        emit("serve_reply", json!({"cid": 34, "sealed": true, "count": head.count, "len": env.len(), "note": "mediaInfoEx"}));
+                    }
+                }
+                continue;
+            }
+
+            // 加密态 cmd 0 = Open：载荷是 `wfd://<手机IP>:<端口>?mirrorMode=1`。
+            // 妙播投流的最后一步：本端主动连过去做 WFD RTSP 协商，再把媒体拉回来。
+            // 明文阶段的能力协商也是 cmd 0，靠 outer_type 区分（0x14 vs 0）。
+            if head.cid == 0 && head.outer_type == 0 && !inner.is_empty() {
+                let text = String::from_utf8_lossy(&inner)
+                    .trim_end_matches('\0')
+                    .to_string();
+                if let Some(rest) = text.strip_prefix("wfd://") {
+                    let hostport = rest.split('?').next().unwrap_or("");
+                    match hostport.parse::<std::net::SocketAddrV4>() {
+                        Ok(addr) => {
+                            emit("wfd_open", json!({"url": text, "addr": addr.to_string()}));
+                            let local_ip = media.local_ip;
+                            let pcm = media.pcm;
+                            let stop = shutdown.clone();
+                            std::thread::spawn(move || {
+                                if let Err(e) =
+                                    mi_continuity_linux::miplay::media::rtsp::run_session(
+                                        addr,
+                                        local_ip,
+                                        pcm,
+                                        stop,
+                                        |ev, v| emit(ev, v),
+                                    )
+                                {
+                                    emit("wfd_error", json!({"error": format!("{e:#}")}));
+                                }
+                            });
+                        }
+                        Err(e) => emit(
+                            "wfd_open_bad_addr",
+                            json!({"url": text, "error": e.to_string()}),
+                        ),
                     }
                 }
                 continue;

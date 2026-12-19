@@ -37,11 +37,19 @@ impl Entry {
     }
 }
 
-/// 真机 cmd 31 载荷的前导「值信封」，Android 原生命令层会先吃掉这 3 字节再
-/// 把后面的键值表交给 DeviceManager.analysisDeviceInfo。缺了它整张表会偏移
-/// 3 字节，导致 deviceId/deviceType 读不到，手机回调 deviceUpdate 而不是
-/// deviceFound，妙播列表里就不会出现设备。
-pub const VALUE_ENVELOPE: [u8; 3] = [0x00, 0x01, 0x55];
+/// 真机 cmd 31 载荷的前导 3 字节：`00 | totalLen:u16 BE`。
+///
+/// 真机实测（`capture.pcap` 里第三方桥接发出的 cmd 31，手机侧接受）是
+/// `00 00 d0` —— 0x00d0 = 208 = 后面键值表的字节数。早期版本按
+/// `00 01 55` 写死（0x0155 = 341），长度与真实表不符；Android 原生命令层
+/// 先吃掉这 3 字节再按声明长度交给 DeviceManager.analysisDeviceInfo，
+/// 声明长度对不上就会读越界 → 回调 deviceUpdate 而不是 deviceFound，
+/// 妙播列表里不出现设备。这里改为按实际表长动态生成。
+pub const ENVELOPE_LEN: usize = 3;
+
+/// 真机 bridge 广播的 model 字段原值。改成别的字符串会改变 cmd 31 的字节
+/// 长度，未验证过手机是否接受。
+pub const DEFAULT_MODEL: &str = "Smart Speaker";
 
 /// 组装 GetDeviceInfo(0x1f) 应答载荷。
 ///
@@ -62,17 +70,11 @@ pub fn build_device_info(device_id: &str, device_type: &str, model: &str) -> Vec
         ("romVersion", ""),
         ("support", "audio"),
     ];
-    let mut body = VALUE_ENVELOPE.to_vec();
-    for (key, value) in entries {
-        let kb = key.as_bytes();
-        let vb = value.as_bytes();
-        body.push(kb.len() as u8);
-        body.extend_from_slice(kb);
-        body.push(TYPE_STR);
-        body.extend_from_slice(&(vb.len() as u16).to_be_bytes());
-        body.extend_from_slice(vb);
-    }
-    body
+    let items: Vec<Entry> = entries
+        .iter()
+        .map(|(k, v)| Entry::text(*k, *v))
+        .collect();
+    encode(&items).expect("静态键值表不会编码失败")
 }
 
 /// 组装完整应答载荷。
@@ -98,7 +100,7 @@ pub fn encode(entries: &[Entry]) -> Result<Vec<u8>> {
             other => return Err(anyhow!("不支持的 type 0x{other:02x}")),
         }
     }
-    let mut out = Vec::with_capacity(3 + body.len());
+    let mut out = Vec::with_capacity(ENVELOPE_LEN + body.len());
     out.push(0x00);
     out.extend_from_slice(&(body.len() as u16).to_be_bytes());
     out.extend_from_slice(&body);
@@ -108,7 +110,7 @@ pub fn encode(entries: &[Entry]) -> Result<Vec<u8>> {
 /// 解析（用于校验与调试）。遇到未知 type 即停止。
 pub fn decode(p: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let mut i = if p.len() >= 3 { 3usize } else { return out };
+    let mut i = if p.len() >= ENVELOPE_LEN { ENVELOPE_LEN } else { return out };
     while i < p.len() {
         let klen = p[i] as usize;
         if klen == 0 || i + 1 + klen >= p.len() {
@@ -176,19 +178,40 @@ mod tests {
         assert_eq!(decode(&p), vec![("groupId".to_string(), "7".to_string())]);
     }
 
-    /// build_device_info 必须以 00 01 55 开头；decode 会跳过这 3 字节前导再读表。
+    /// 前导 3 字节是 `00 | totalLen:u16 BE`，且 decode 会跳过它再读表。
     #[test]
-    fn device_info_has_envelope_and_required_keys() {
-        let p = build_device_info("CAC", "4", "MePro");
-        assert_eq!(&p[..3], &VALUE_ENVELOPE);
+    fn device_info_has_length_envelope_and_required_keys() {
+        let p = build_device_info("CAC", "4", DEFAULT_MODEL);
+        assert_eq!(p[0], 0x00);
+        assert_eq!(u16::from_be_bytes([p[1], p[2]]) as usize, p.len() - ENVELOPE_LEN);
         let kv = decode(&p);
         let m: std::collections::HashMap<_, _> = kv.into_iter().collect();
         assert_eq!(m["deviceId"], "CAC");
         assert_eq!(m["deviceType"], "4");
-        assert_eq!(m["model"], "MePro");
+        assert_eq!(m["model"], DEFAULT_MODEL);
         assert_eq!(m["canRevCtrl"], "1");
         assert_eq!(m["support"], "audio");
         assert_eq!(m.len(), 13);
+    }
+
+    /// 真机抓包逐字节复现：`capture.pcap` 里 NAS→手机 的 cmd 31 明文载荷，
+    /// 手机侧接受并继续投流。共 211 字节，前 3 字节 `00 00 d0`。
+    #[test]
+    fn reproduces_real_capture_body_byte_for_byte() {
+        let expect = concat!(
+            "0000d011616c6f6e65506c617943617061636974790c0001301063616e416c6f",
+            "6e65506c61794374726c0c0001300e63616e486561647365744374726c0c0001",
+            "300a63616e5265764374726c0c000131076368616e6e656c0c00000864657669",
+            "636549640c000352366a0a646576696365547970650c000134056d6f64656c0c",
+            "000d536d61727420537065616b6572096e65656441626c756d0c000131076e65",
+            "65644c72630c000131076e656564506f730c0001310a726f6d56657273696f6e",
+            "0c000007737570706f72740c0005617564696f",
+        );
+        let got = build_device_info("R6j", "4", DEFAULT_MODEL);
+        let got_hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got_hex, expect);
+        assert_eq!(got.len(), 211);
+        assert_eq!(&got[..3], &[0x00, 0x00, 0xd0]);
     }
 
     #[test]

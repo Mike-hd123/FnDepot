@@ -10,6 +10,7 @@
 pub mod aac;
 pub mod adts;
 pub mod cbc;
+pub mod rtsp;
 pub mod ts;
 
 use anyhow::{Result, anyhow};
