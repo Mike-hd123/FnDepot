@@ -59,34 +59,44 @@ impl Mina {
         Ok(serde_json::from_slice(&response.body)?)
     }
 
-    fn post(&self, path: &str, payload: &Value) -> anyhow::Result<Value> {
+    /// MiNA 的 ubus 只吃 form 编码（aiohttp 传 dict 就是 form），不是 JSON body。
+    fn post_form(&self, path: &str, fields: &[(&str, String)]) -> anyhow::Result<Value> {
         let url = format!("{BASE}{path}");
         let cookie = self.cookies();
-        let body = payload.to_string();
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields.iter().map(|(k, v)| (*k, v.as_str())))
+            .finish();
         let response = http::request(
             &url,
             Some(body.as_bytes()),
             &[
                 ("Cookie", &cookie),
                 ("User-Agent", UA),
-                ("Content-Type", "application/json"),
+                ("Content-Type", "application/x-www-form-urlencoded"),
             ],
             25,
         )?;
-        anyhow::ensure!(response.status == 200, "MiNA POST {path} HTTP {}", response.status);
+        anyhow::ensure!(
+            response.status == 200,
+            "MiNA POST {path} HTTP {}：{}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+        );
         Ok(serde_json::from_slice(&response.body)?)
     }
 
     /// 调音箱上的一个 ubus 方法，返回云端给的完整结果。
     pub fn ubus(&self, device_id: &str, method: &str, path: &str, message: &Value) -> anyhow::Result<Value> {
-        let payload = json!({
-            "deviceId": device_id,
-            "message": message.to_string(),
-            "method": method,
-            "path": path,
-            "requestId": Self::request_id(),
-        });
-        self.post("/remote/ubus", &payload)
+        self.post_form(
+            "/remote/ubus",
+            &[
+                ("deviceId", device_id.to_owned()),
+                ("message", message.to_string()),
+                ("method", method.to_owned()),
+                ("path", path.to_owned()),
+                ("requestId", Self::request_id()),
+            ],
+        )
     }
 
     /// 账号下的音箱列表。

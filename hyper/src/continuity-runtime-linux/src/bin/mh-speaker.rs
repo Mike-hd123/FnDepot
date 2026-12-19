@@ -103,10 +103,10 @@ fn main() -> anyhow::Result<()> {
         "push" | "stop" | "play" | "pause" | "volume" | "say" => {
             let client = Mina::from_session(&session_for("micoapi")?)?;
             let devices = client.device_list()?;
-            let (target, rest) = match command {
-                "push" => (args.get(2), args.get(1)),
-                "volume" | "say" => (args.get(3), args.get(2)),
-                _ => (args.get(2), None),
+            // 带参数的：mh-speaker <cmd> <参数> [音箱]；不带的：mh-speaker <cmd> [音箱]
+            let (payload, target) = match command {
+                "push" | "volume" | "say" => (args.get(1), args.get(2)),
+                _ => (None, args.get(1)),
             };
             let device = mina::pick_device(&devices, target.map(String::as_str))?;
             let did = device
@@ -116,19 +116,19 @@ fn main() -> anyhow::Result<()> {
             let model = device.get("hardware").and_then(|v| v.as_str());
             let result = match command {
                 "push" => {
-                    let url = rest.ok_or_else(|| anyhow::anyhow!("push 需要 URL"))?;
+                    let url = payload.ok_or_else(|| anyhow::anyhow!("push 需要 URL"))?;
                     client.play(did, url, mina::DEFAULT_AUDIO_ID, model)?
                 }
                 "stop" => client.play_operation(did, "stop")?,
                 "play" => client.play_operation(did, "play")?,
                 "pause" => client.play_operation(did, "pause")?,
                 "volume" => {
-                    let level: u32 = rest
+                    let level: u32 = payload
                         .ok_or_else(|| anyhow::anyhow!("volume 需要 0-100"))?
                         .parse()?;
                     client.set_volume(did, level)?
                 }
-                _ => client.say(did, rest.ok_or_else(|| anyhow::anyhow!("say 需要文本"))?)?,
+                _ => client.say(did, payload.ok_or_else(|| anyhow::anyhow!("say 需要文本"))?)?,
             };
             println!("{command} -> {} : {result}", device.get("name").and_then(|v| v.as_str()).unwrap_or(did));
             Ok(())
