@@ -703,6 +703,22 @@ fn run_receive(
 ///
 /// 不广播的话手机在妙播里看不到净室接收端；`--no-advertise` 可关掉，
 /// 便于与第三方桥接并存时只保留一套广播。
+/// 由 IDM instance id 推导 mDNS `idHash`。
+///
+/// `idHash = base64url(sha256(idm_instance_id))[..3]`。真机验证：
+/// `1c86d7c2-5b64-2598-326d-cf75268b9525` → `R6j`，与 bridge 广播的完全一致。
+///
+/// 这个 3 字符值必须同时用于三处，否则 HyperOS 无法把 mDNS 发现的 route 和
+/// 控制通道里的身份关联起来：`_mi-connect` 的 idHash、`_lyra-mdns` 的
+/// instance 后缀前缀、以及 cmd 31 GetDeviceInfo 的 deviceId。
+fn idm_short_id(seed: &str) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(seed.as_bytes());
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(d);
+    b.chars().take(3).collect()
+}
+
 fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
     if args.no_advertise {
         return;
@@ -738,10 +754,14 @@ fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| args.dev.trim().to_owned());
-    // 真机广播的 idHash 是 3 字符（实测 bridge 为 R6j），且必须与 cmd 31
-    // GetDeviceInfo 里的 deviceId 完全一致，否则手机会把 mDNS 广播和控制
-    // 通道当成两台不同设备，妙播列表里不显示。
-    let id_hash: String = lyra_instance.chars().take(3).collect();
+    // idHash 必须来自 IDM instance id（不是 8 字符的 Lyra instance id），
+    // 否则 HyperOS 关联不上两条发现路径。缺省时回退到 lyra_instance。
+    let id_seed = if args.idm_instance_id.trim().is_empty() {
+        lyra_instance.clone()
+    } else {
+        args.idm_instance_id.clone()
+    };
+    let id_hash: String = idm_short_id(&id_seed);
     thread::spawn(move || {
         match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev) {
             Ok(mut adv) => {
@@ -780,9 +800,13 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
     );
     spawn_advertiser(args, shutdown.clone());
 
-    // 与 mDNS 广播里那个 idHash 保持同一个值（3 字符），cmd 31 的 deviceId
-    // 必须与它一致，否则手机把广播和控制通道认成两台设备。
-    let id_hash: String = args.lyra_instance_id.chars().take(3).collect();
+    // 与 mDNS 广播里那个 idHash 保持同一个值，cmd 31 的 deviceId 必须与它一致。
+    let id_seed = if args.idm_instance_id.trim().is_empty() {
+        args.lyra_instance_id.clone()
+    } else {
+        args.idm_instance_id.clone()
+    };
+    let id_hash: String = idm_short_id(&id_seed);
 
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
