@@ -40,13 +40,26 @@ if [ -f "$STATE" ]; then
 fi
 
 echo '== 3/4 还原 Python =='
-if [ -n "$python_backup" ] && [ -f "$python_backup" ]; then
-    cp -a "$python_backup" "$TARGET"
-    chown pengpai.yueqihe:pengpai.yueqihe "$TARGET"
-    python3 -m py_compile "$TARGET"
-    echo "   已还原 $TARGET"
-else
-    echo '   没有找到备份记录，跳过（请检查 .bak_* 文件）'
+restored=0
+for name in managed_storage.py dfs_rpc_service.py dfs_runtime.py; do
+    target_file="$APP/protocol/$name"
+    backup="$(awk -F= -v k="PYTHON_BACKUP_$name" '$1==k{sub(/^[^=]*=/,"");v=$0} END{print v}' "$STATE" 2>/dev/null || true)"
+    # 兼容旧状态文件：早先只有 managed_storage.py 一条 PYTHON_BACKUP。
+    if [ -z "$backup" ] && [ "$name" = 'managed_storage.py' ]; then
+        backup="$python_backup"
+    fi
+    if [ -n "$backup" ] && [ -f "$backup" ]; then
+        cp -a "$backup" "$target_file"
+        chown pengpai.yueqihe:pengpai.yueqihe "$target_file"
+        echo "   已还原 $target_file"
+        restored=$((restored + 1))
+    else
+        echo "   $name 没有找到备份记录，跳过（请检查 .bak_* 文件）"
+    fi
+done
+if [ "$restored" -gt 0 ]; then
+    python3 -m py_compile "$APP/protocol/managed_storage.py" \
+        "$APP/protocol/dfs_rpc_service.py" "$APP/protocol/dfs_runtime.py" || die 'Python 语法校验失败'
 fi
 
 echo '== 4/4 还原启动脚本 =='

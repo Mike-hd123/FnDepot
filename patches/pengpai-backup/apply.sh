@@ -40,18 +40,27 @@ if [ -n "$version" ] && [ "$version" != "$BASELINE_VERSION" ] && [ "$FORCE" != '
 fi
 
 echo '== 1/5 Python 补丁 =='
-if [ ! -f "$TARGET" ]; then die "找不到 $TARGET"; fi
-if cmp -s "$LIB/../patched/managed_storage.py" "$TARGET"; then
-    echo '   已是补丁版本，跳过'
-else
-    backup="$TARGET.bak_$STAMP"
-    cp -a "$TARGET" "$backup"
-    cp -a "$LIB/../patched/managed_storage.py" "$TARGET"
-    chown pengpai.yueqihe:pengpai.yueqihe "$TARGET"
-    echo "   已替换，原文件备份到 $backup"
-    printf '%s\n' "PYTHON_BACKUP=$backup" >> "$STATE"
-fi
-python3 -m py_compile "$TARGET" || die 'Python 语法校验失败，已中止（可执行 revert.sh 回滚）'
+# 三个文件都打：managed_storage 提供实现，dfs_rpc_service 负责分发
+# distributedfile.getFileMd5（断点续传/端到端校验），dfs_runtime 注入 provider。
+PY_FILES='managed_storage.py dfs_rpc_service.py dfs_runtime.py'
+for name in $PY_FILES; do
+    source_file="$PKG_DIR/patched/$name"
+    target_file="$PROTOCOL/$name"
+    [ -f "$target_file" ] || die "找不到 $target_file"
+    [ -f "$source_file" ] || die "补丁包缺少 patched/$name"
+    if cmp -s "$source_file" "$target_file"; then
+        echo "   $name 已是补丁版本，跳过"
+        continue
+    fi
+    backup="$target_file.bak_$STAMP"
+    cp -a "$target_file" "$backup"
+    cp -a "$source_file" "$target_file"
+    chown pengpai.yueqihe:pengpai.yueqihe "$target_file"
+    echo "   $name 已替换，原文件备份到 $backup"
+    printf '%s\n' "PYTHON_BACKUP_$name=$backup" >> "$STATE"
+done
+python3 -m py_compile $PROTOCOL/managed_storage.py $PROTOCOL/dfs_rpc_service.py $PROTOCOL/dfs_runtime.py \
+    || die 'Python 语法校验失败，已中止（可执行 revert.sh 回滚）'
 
 echo '== 2/5 启动脚本钩子 =='
 if ! grep -q '# pengpai-patch' "$MAIN"; then

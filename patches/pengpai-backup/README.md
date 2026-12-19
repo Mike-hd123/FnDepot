@@ -20,6 +20,7 @@
 | 6 | 磁盘 | 真实目录保持 `backups/.guicang-devices`；手机侧用 bind mount 别名 `backups/guicang-devices` | 应用后端（Go）**不跟随软链接**、只认 `.guicang-devices`，改成不带点真名会让界面备份记录消失；bind mount 别名对目录遍历来说是真目录，两头都能满足 |
 | 7 | `/etc/sudoers.d/pengpai-patch` | 允许应用用户免密执行 `$DEST/pengpai-patch/mount-share.sh` | 应用以 `pengpai.yueqihe` 身份运行，没有 root 权限，挂载需要提权 |
 | 8 | Python | `DEVICE_ROOTS` 保持 `.guicang-devices`；`path_info` 下发时替换成不带点、`_storage_path` 收回时映射回点目录 | 手机看到不带点的路径，磁盘和后端仍是点目录 |
+| 9 | `protocol/dfs_rpc_service.py` + `managed_storage.py` + `dfs_runtime.py` | 实现 `distributedfile.getFileMd5`：`dfs_rpc_service` 分发、`ManagedStorage.file_md5()` 流式算 1 MiB 分块的小写十六进制 MD5、`dfs_runtime` 注入 provider | 原版返回 -32601，手机端 `NASTransferService.checkChunkMd5()` 打一行 `remote md5 is null, network busy, skip md5 check` 就直接跳过校验，备份完成后没有任何远端核对。实现后手机按 300 秒超时等 MD5，端到端校验与断点续传判定才真正生效 |
 
 跨设备共享的实现：每台设备目录下建 `shared/`，全部 bind mount 到同一个物理目录
 

@@ -171,6 +171,25 @@ class ManagedStorage:
                 observe_blocked_backup(restore.joinpath(*parts), restore.name)
         return exists
 
+    def file_md5(self, peer, path, *, device_id=None):
+        """算单个文件的 MD5（32 位小写十六进制）。
+
+        手机端 NASTransferService.checkChunkMd5() 用它做端到端校验和断点续传判定，
+        超时给到 300 秒。这里按 1 MiB 分块流式读，避免整文件进内存。
+        """
+        target, _parts, _restore = self._storage_path(path, device_id)
+        try:
+            info = os.lstat(target)
+        except FileNotFoundError:
+            raise ValueError('File not found')
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Not a regular file')
+        digest = hashlib.md5()
+        with open(target, 'rb') as handle:
+            for block in iter(lambda: handle.read(1 << 20), b''):
+                digest.update(block)
+        return digest.hexdigest()
+
     def remove_backup_metadata(self, peer, path, *, device_id):
         target, parts, restore = self._storage_path(path, device_id)
         # 放开普通条目删除：设备根目录下、不以点开头、不属于备份目录的条目
