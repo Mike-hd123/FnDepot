@@ -96,13 +96,14 @@ impl ServerHandshake {
             54 => {
                 let mut out = Vec::new();
                 if self.stage == Stage::AwaitVersion {
-                    out.push(Outgoing {
-                        cid: 55,
-                        body: version_body(&self.version),
-                    });
+                    // 真机取样里 out 顺序是 40 → 55（先报 did 再报版本）。
                     out.push(Outgoing {
                         cid: 40,
                         body: self.did.clone().into_bytes(),
+                    });
+                    out.push(Outgoing {
+                        cid: 55,
+                        body: version_body(&self.version),
                     });
                     self.stage = Stage::AwaitPeerId;
                 }
@@ -118,6 +119,16 @@ impl ServerHandshake {
                         cid: 34,
                         body: tlv::mode(2),
                     });
+                    // 真机里这两条出现在 cmd 0 之后，但手机面对我们的 mode=2 时
+                    // 直接断开了（没发 cmd 0）。提前发出，观察手机是否因此继续。
+                    out.push(Outgoing {
+                        cid: 34,
+                        body: tlv::media_info_ex(),
+                    });
+                    out.push(Outgoing {
+                        cid: 34,
+                        body: tlv::state(0),
+                    });
                     self.stage = Stage::AwaitCaps;
                 }
                 self.record_out(&out);
@@ -128,14 +139,6 @@ impl ServerHandshake {
                 let mut out = Vec::new();
                 if self.stage == Stage::AwaitCaps {
                     let reply = self.caps_reply(body);
-                    out.push(Outgoing {
-                        cid: 34,
-                        body: tlv::media_info_ex(),
-                    });
-                    out.push(Outgoing {
-                        cid: 34,
-                        body: tlv::state(0),
-                    });
                     out.push(Outgoing {
                         cid: 1,
                         body: reply,
@@ -252,28 +255,29 @@ mod tests {
         let out = hs.on_frame(54, b"3.1.6030516\0");
         assert_eq!(hs.stage(), Stage::AwaitPeerId);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].cid, 55);
-        assert_eq!(out[0].body, b"2.1.5071614\0".to_vec());
-        assert_eq!(out[1].cid, 40);
-        assert_eq!(out[1].body, b"09439343079670".to_vec());
+        assert_eq!(out[0].cid, 40);
+        assert_eq!(out[0].body, b"09439343079670".to_vec());
+        assert_eq!(out[1].cid, 55);
+        assert_eq!(out[1].body, b"2.1.5071614\0".to_vec());
 
         // 手机 did
         let out = hs.on_frame(41, b"dc661b32671fc82a745658e0070c4d80f40a882b");
         assert_eq!(hs.stage(), Stage::AwaitCaps);
         assert_eq!(hs.peer_id(), "dc661b32671fc82a745658e0070c4d80f40a882b");
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].cid, 34);
+        assert_eq!(out.len(), 3, "mode + mediaInfoEx + state");
         assert_eq!(out[0].body, vec![0x04, b'm', b'o', b'd', b'e', 0x03, 0x02]);
+        assert_eq!(out[1].cid, 34);
+        assert_eq!(out[2].cid, 34);
 
         // 能力协商
         let out = hs.on_frame(0, &unhex(REAL_CAPS_HEX));
         assert_eq!(hs.stage(), Stage::AuthPending);
-        assert_eq!(out.len(), 3, "应依次发 cmd34 mediaInfoEx / cmd34 state / cmd1 ack");
-        assert_eq!((out[0].cid, out[1].cid, out[2].cid), (34, 34, 1));
+        assert_eq!(out.len(), 1, "cmd 0 只回 ack");
+        assert_eq!(out[0].cid, 1);
 
         // ack 能被 plain::decode 解回
-        let (frames, used) = plain::decode(&out[2].body);
-        assert_eq!(used, out[2].body.len());
+        let (frames, used) = plain::decode(&out[0].body);
+        assert_eq!(used, out[0].body.len());
         assert_eq!(frames[0].service, "ack");
         let j = frames[0].json().unwrap();
         assert_eq!(j["aesKeyType"], "1");

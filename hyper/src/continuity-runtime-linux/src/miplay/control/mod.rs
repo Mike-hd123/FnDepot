@@ -5,10 +5,12 @@
 //! 不含第三方二进制代码。未知区域一律留接口 + 返回明确错误，不 panic。
 
 pub mod command;
+pub mod auth;
 pub mod frame;
 pub mod handshake_server;
 pub mod outer;
 pub mod plain;
+pub mod safety;
 pub mod reply;
 pub mod server;
 

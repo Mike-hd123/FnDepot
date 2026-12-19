@@ -1,35 +1,31 @@
-//! 8899 控制通道的**明文帧**：握手第一阶段（能力协商）用的 `cmd` / `ack` 包裹。
+//! 8899 控制通道的 **OPack 明文帧**（握手第一阶段的 `cmd` / `ack`）。
 //!
-//! 真机取样（`/vol2/1000/workspace/miplay-sample/bridge.log` 的 protocol_trace，
-//! 见 `docs/miplay-native-protocol.md` 第 7.3 节）里，连接建立后第一对报文是
-//! **明文**，格式与后续加密帧完全不同：
+//! 结构由真机字节确认（`docs/miplay-native-protocol.md` 第 11.5 节）：
 //!
 //! ```text
-//! offset 0       u8      = 服务名长度（实测 3）
-//! offset 1..4    bytes   = 服务名，"cmd" 或 "ack"
-//! offset 4..8    u32 LE  = 固定 30（两个样本都是 30，语义未定，疑似协议版本/类型）
-//! offset 8       u8      = 载荷长度 N（实测 120 / 131，单字节，不是 varint）
-//! offset 9..     bytes   = 载荷 N 字节（本层不解析，通常是 JSON）
+//! offset 0        u8      = tagLen（实测 3）
+//! offset 1..      bytes   = tag，"cmd" 或 "ack"
+//! offset 1+tagLen u8      = valueType（实测 0x1e = 30）
+//! offset 2+tagLen u32 BE  = 载荷长度
+//! offset 6+tagLen bytes   = 载荷（JSON）
 //! ```
 //!
-//! 实例（手机 → NAS，command_id=0）：
+//! tagLen=3 时头正好 9 字节。
 //!
-//! ```text
-//! 03 636d64 1e000000 78 7b 0a 09 22 61 65 73 49 76 54 79 70 65 73 22 ...
-//! └┘ └────┘ └──────┘ └┘ └───────────────── JSON ─────────────────
-//! 3  "cmd"  30(固定) 120
-//! ```
-//!
-//! 本模块只做「字节 ↔ (service, body)」，语义交给上层握手状态机。
+//! **注意**：早期版本把 `1e 00 00 00 78` 读成「u32 LE 固定 30 + 单字节长度」
+//! 是错的。`1e` 是单字节 valueType，`00 00 00 78` 是 **u32 大端长度 = 120**。
+//! 真机 `cmd=0` 的 wire_body 去掉 9 字节头后正好剩 120 字节 JSON，可验证。
 
 /// 服务名：手机发来的能力声明。
 pub const SERVICE_CMD: &str = "cmd";
 /// 服务名：本端应答。
 pub const SERVICE_ACK: &str = "ack";
-/// offset 4..8 的固定值（两个真机样本都是 30）。
-pub const CODE_DEFAULT: u32 = 30;
-/// 载荷长度上限（单字节字段）。
-pub const MAX_BODY: usize = 255;
+/// valueType 的实测值（真机两处样本都是 0x1e = 30）。
+pub const VALUE_TYPE: u8 = 0x1e;
+/// tagLen 的实测值。
+pub const TAG_LEN: usize = 3;
+/// 头部长度（tagLen=3 时）。
+pub const HEAD_LEN: usize = 6 + TAG_LEN;
 
 /// 一帧明文载荷。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,16 +56,16 @@ impl PlainFrame {
     }
 }
 
-/// 编出一帧明文字节。服务名限 1..=255 字节。
+/// 编出一帧明文字节。
 pub fn encode(frame: &PlainFrame) -> anyhow::Result<Vec<u8>> {
     let svc = frame.service.as_bytes();
     anyhow::ensure!(!svc.is_empty() && svc.len() <= 255, "service 名长度非法: {}", svc.len());
-    anyhow::ensure!(frame.body.len() <= MAX_BODY, "body 超过 {} 字节", MAX_BODY);
-    let mut out = Vec::with_capacity(9 + frame.body.len());
+    anyhow::ensure!(frame.body.len() <= u32::MAX as usize, "body 过大");
+    let mut out = Vec::with_capacity(HEAD_LEN + frame.body.len());
     out.push(svc.len() as u8);
     out.extend_from_slice(svc);
-    out.extend_from_slice(&CODE_DEFAULT.to_le_bytes());
-    out.push(frame.body.len() as u8);
+    out.push(VALUE_TYPE);
+    out.extend_from_slice(&(frame.body.len() as u32).to_be_bytes());
     out.extend_from_slice(&frame.body);
     Ok(out)
 }
@@ -81,49 +77,45 @@ pub fn decode(buf: &[u8]) -> (Vec<PlainFrame>, usize) {
     let mut frames = Vec::new();
     let mut off = 0usize;
     loop {
-        if buf.len() < off + 9 {
+        if buf.len() < off + 1 {
             break;
         }
-        let svc_len = buf[off] as usize;
-        if svc_len == 0 || svc_len > 255 {
+        let tag_len = buf[off] as usize;
+        if tag_len == 0 || tag_len > 255 {
             break;
         }
-        if buf.len() < off + 1 + svc_len + 4 + 1 {
+        // 需要 tag + valueType(1) + len(4)
+        if buf.len() < off + 1 + tag_len + 5 {
             break;
         }
-        let svc_end = off + 1 + svc_len;
-        let Ok(service) = std::str::from_utf8(&buf[off + 1..svc_end]) else {
+        let tag_end = off + 1 + tag_len;
+        let Ok(service) = std::str::from_utf8(&buf[off + 1..tag_end]) else {
             break;
         };
-        let body_len = buf[svc_end + 4] as usize;
-        let body_start = svc_end + 5;
-        if buf.len() < body_start + body_len {
+        // valueType 目前不校验具体值，但读出来便于上层排查
+        let _value_type = buf[tag_end];
+        let len = u32::from_be_bytes([
+            buf[tag_end + 1],
+            buf[tag_end + 2],
+            buf[tag_end + 3],
+            buf[tag_end + 4],
+        ]) as usize;
+        let body_start = tag_end + 5;
+        if buf.len() < body_start + len {
             break;
         }
-        frames.push(PlainFrame::new(
-            service,
-            buf[body_start..body_start + body_len].to_vec(),
-        ));
-        off = body_start + body_len;
+        frames.push(PlainFrame {
+            service: service.to_owned(),
+            body: buf[body_start..body_start + len].to_vec(),
+        });
+        off = body_start + len;
     }
     (frames, off)
-}
-
-/// 缓冲里是否可能是一帧明文（用于与加密帧分流）。
-pub fn looks_like_plain(buf: &[u8]) -> bool {
-    if buf.len() < 4 {
-        return buf.first().is_some_and(|&b| b == 3);
-    }
-    let svc_len = buf[0] as usize;
-    svc_len == 3 && (buf[1..4] == *b"cmd" || buf[1..4] == *b"ack")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 真机抓到的 command_id=0（手机 → NAS）完整 wire_body。
-    const REAL_CMD_HEX: &str = "03636d641e000000787b0a092261657349765479706573223a202233222c0a09226165734b65795479706573223a202233222c0a092261757468416c676f726974686d5479706573223a202237222c0a0922617574684b65795479706573223a202231222c0a0922696e746567726974795479706573223a20223122200a7d200a";
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -132,47 +124,72 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn decodes_real_cmd_frame() {
-        let raw = unhex(REAL_CMD_HEX);
-        let (frames, used) = decode(&raw);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(used, raw.len());
-        assert_eq!(frames[0].service, "cmd");
-        let json = frames[0].json().expect("body 应是 JSON");
-        assert_eq!(json["aesIvTypes"], "3");
-        assert_eq!(json["aesKeyTypes"], "3");
-        assert_eq!(json["authAlgorithmTypes"], "7");
-        assert_eq!(json["authKeyTypes"], "1");
-        assert_eq!(json["integrityTypes"], "1");
-    }
+    /// 真机 cmd=0 的 wire_body：9 字节头 + 120 字节 JSON。
+    const REAL_CMD0: &str = "\
+        03636d641e00000078\
+        7b0a092261657349765479706573223a202233222c0a09226165734b657954797065\
+        73223a202233222c0a092261757468416c676f726974686d5479706573223a202237\
+        222c0a0922617574684b65795479706573223a202231222c0a0922696e7465677269\
+        74795479706573223a20223122200a7d200a";
 
     #[test]
-    fn roundtrip_ack_frame() {
-        let body = br#"{"aesIvType":"2","aesKeyType":"1","result":"0"}"#;
-        let frame = PlainFrame::ack(body.to_vec());
-        let wire = encode(&frame).unwrap();
+    fn decodes_real_cmd0() {
+        let wire = unhex(REAL_CMD0);
+        assert_eq!(wire.len(), 129, "真机 cmd=0 wire_body 应为 129 字节");
+        assert_eq!(&wire[..9], &[0x03, b'c', b'm', b'd', 0x1e, 0x00, 0x00, 0x00, 0x78]);
         let (frames, used) = decode(&wire);
         assert_eq!(used, wire.len());
-        assert_eq!(frames, vec![frame]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].service, "cmd");
+        assert_eq!(frames[0].body.len(), 120);
+        let j = frames[0].json().unwrap();
+        assert_eq!(j["aesIvTypes"], "3");
+        assert_eq!(j["aesKeyTypes"], "3");
+        assert_eq!(j["authAlgorithmTypes"], "7");
+        assert_eq!(j["authKeyTypes"], "1");
+        assert_eq!(j["integrityTypes"], "1");
+    }
+
+    /// 编码回真机字节，逐字节一致。
+    #[test]
+    fn encodes_back_to_real_bytes() {
+        let wire = unhex(REAL_CMD0);
+        let (frames, _) = decode(&wire);
+        let again = encode(&frames[0]).unwrap();
+        assert_eq!(again, wire);
     }
 
     #[test]
-    fn partial_data_waits() {
-        let wire = encode(&PlainFrame::cmd(br#"{"x":"1"}"#.to_vec())).unwrap();
+    fn roundtrip_ack() {
+        let body = b"{\"result\":\"0\"}".to_vec();
+        let wire = encode(&PlainFrame::ack(body.clone())).unwrap();
+        assert_eq!(&wire[..4], &[0x03, b'a', b'c', b'k']);
+        assert_eq!(wire[4], VALUE_TYPE);
+        assert_eq!(&wire[5..9], &(body.len() as u32).to_be_bytes());
+        let (frames, used) = decode(&wire);
+        assert_eq!(used, wire.len());
+        assert_eq!(frames[0], PlainFrame::ack(body));
+    }
+
+    #[test]
+    fn partial_buffer_waits() {
+        let wire = encode(&PlainFrame::cmd(b"{\"a\":1}".to_vec())).unwrap();
         for cut in 1..wire.len() {
             let (frames, used) = decode(&wire[..cut]);
-            assert!(frames.is_empty(), "截断 {cut} 字节时不应解出帧");
-            assert_eq!(used, 0);
+            assert!(frames.is_empty() && used == 0, "截断 {cut} 字节不应解出");
         }
     }
 
     #[test]
-    fn rejects_bad_service_len() {
-        let mut wire = encode(&PlainFrame::cmd(b"{}".to_vec())).unwrap();
-        wire[0] = 0;
-        let (frames, used) = decode(&wire);
-        assert!(frames.is_empty());
-        assert_eq!(used, 0);
+    fn concatenated_frames_decode_in_order() {
+        let a = encode(&PlainFrame::cmd(b"{\"a\":1}".to_vec())).unwrap();
+        let b = encode(&PlainFrame::ack(b"{\"b\":2}".to_vec())).unwrap();
+        let mut both = a.clone();
+        both.extend_from_slice(&b);
+        let (frames, used) = decode(&both);
+        assert_eq!(used, both.len());
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].service, "cmd");
+        assert_eq!(frames[1].service, "ack");
     }
 }
