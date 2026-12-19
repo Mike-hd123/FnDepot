@@ -738,7 +738,10 @@ fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| args.dev.trim().to_owned());
-    let id_hash: String = lyra_instance.chars().take(4).collect();
+    // 真机广播的 idHash 是 3 字符（实测 bridge 为 R6j），且必须与 cmd 31
+    // GetDeviceInfo 里的 deviceId 完全一致，否则手机会把 mDNS 广播和控制
+    // 通道当成两台不同设备，妙播列表里不显示。
+    let id_hash: String = lyra_instance.chars().take(3).collect();
     thread::spawn(move || {
         match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev) {
             Ok(mut adv) => {
@@ -777,6 +780,10 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
     );
     spawn_advertiser(args, shutdown.clone());
 
+    // 与 mDNS 广播里那个 idHash 保持同一个值（3 字符），cmd 31 的 deviceId
+    // 必须与它一致，否则手机把广播和控制通道认成两台设备。
+    let id_hash: String = args.lyra_instance_id.chars().take(3).collect();
+
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -789,7 +796,8 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
                     "serve_peer",
                     json!({"peer": peer.to_string(), "stage": format!("{:?}", hs.stage())}),
                 );
-                if let Err(e) = serve_one_connection(stream, &mut hs, &mut count, &shutdown) {
+                let idh = id_hash.clone();
+                if let Err(e) = serve_one_connection(stream, &mut hs, &mut count, &shutdown, &idh) {
                     emit("serve_conn_error", json!({"error": format!("{e:#}")}));
                 }
             }
@@ -812,6 +820,7 @@ fn serve_one_connection(
     hs: &mut mi_continuity_linux::miplay::control::handshake_server::ServerHandshake,
     count: &mut u32,
     shutdown: &Arc<AtomicBool>,
+    id_hash: &str,
 ) -> anyhow::Result<()> {
     use mi_continuity_linux::miplay::control::{
         auth::{AuthState, ALG_SHA256},
@@ -976,7 +985,7 @@ fn serve_one_connection(
             if head.cid == 30 {
                 if let Some(c) = cipher_out.as_mut() {
                     use mi_continuity_linux::miplay::control::device_info::{build_device_info, encode as kv_encode};
-                    let payload = build_device_info("CAC", "4", "MePro");
+                    let payload = build_device_info(&id_hash, "4", "MePro");
                     let _ = kv_encode;
                     // GetDeviceInfo 载荷不是 JSON，OPack 里按二进制塞入
                     let opack = {
