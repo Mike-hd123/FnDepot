@@ -806,15 +806,47 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
 }
 
 /// 处理一条控制连接：按 9 字节外层包裹取帧，喂握手状态机，把应答写回。
+/// 处理一条控制连接：明文握手 → SafetyData 加密 → cmd 2/3 认证。
 fn serve_one_connection(
     mut stream: TcpStream,
     hs: &mut mi_continuity_linux::miplay::control::handshake_server::ServerHandshake,
     count: &mut u32,
     shutdown: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    use mi_continuity_linux::miplay::control::{handshake_server::Stage, outer};
+    use mi_continuity_linux::miplay::control::{
+        auth::{AuthState, ALG_SHA256},
+        handshake_server::Stage,
+        outer,
+        plain::{self, PlainFrame},
+        safety::{self, DirectionalCipher},
+    };
+    use std::net::SocketAddr;
+
     stream.set_read_timeout(Some(Duration::from_millis(300)))?;
     let _ = stream.set_nodelay(true);
+
+    // authKey 由 TCP 四元组推导：receiver = 本端音箱地址（:8899），sender = 手机。
+    let auth_key = match (stream.peer_addr()?, stream.local_addr()?) {
+        (SocketAddr::V4(peer), SocketAddr::V4(local)) => {
+            Some(safety::derive_auth_key(local, peer))
+        }
+        _ => None,
+    };
+    let make_cipher = |k: &str| DirectionalCipher::from_auth_key(k).ok();
+    let mut cipher_in = auth_key.as_deref().and_then(make_cipher);
+    let mut cipher_out = auth_key.as_deref().and_then(make_cipher);
+    let mut auth = AuthState::new(ALG_SHA256);
+    let mut auth_done = false;
+
+    emit(
+        "serve_key",
+        json!({
+            "auth_key_present": auth_key.is_some(),
+            "peer": stream.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
+            "local": stream.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+        }),
+    );
+
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -825,7 +857,7 @@ fn serve_one_connection(
             Ok(0) => {
                 emit(
                     "serve_peer_closed",
-                    json!({"stage": format!("{:?}", hs.stage())}),
+                    json!({"stage": format!("{:?}", hs.stage()), "auth": auth_done}),
                 );
                 return Ok(());
             }
@@ -842,7 +874,26 @@ fn serve_one_connection(
                 break;
             };
             buf.drain(..used);
-            let encrypted = body.starts_with(&[0x00, 0x07, 0x01, 0xe0]);
+
+            // 入站：以 000701e0 开头的帧是 SafetyData 信封，需要解密。
+            // 解出的明文本身又是「OPack 头 + JSON」，交给下面的 plain 层。
+            let sealed = body.starts_with(&safety::ENVELOPE_MAGIC);
+            let inner: Vec<u8> = if sealed {
+                match cipher_in.as_mut().map(|c| c.open(&body)) {
+                    Some(Ok(v)) => v,
+                    Some(Err(e)) => {
+                        emit("serve_decrypt_error", json!({"cid": head.cid, "error": e.to_string()}));
+                        continue;
+                    }
+                    None => {
+                        emit("serve_decrypt_skipped", json!({"cid": head.cid, "len": body.len()}));
+                        continue;
+                    }
+                }
+            } else {
+                body.clone()
+            };
+
             emit(
                 "serve_frame",
                 json!({
@@ -850,23 +901,62 @@ fn serve_one_connection(
                     "outer": head.outer_type,
                     "count": head.count,
                     "len": body.len(),
-                    "encrypted": encrypted,
+                    "sealed": sealed,
+                    "inner_len": inner.len(),
                     "stage": format!("{:?}", hs.stage()),
                 }),
             );
-            let replies = hs.on_frame(head.cid, &body);
+
+            // cmd 2/3 的认证处理（inner 是 OPack + JSON）
+            if matches!(head.cid, 2 | 3) {
+                if let (frames, _) = plain::decode(&inner) {
+                    if let Some(f) = frames.first() {
+                        if let Some(k) = auth_key.as_deref() {
+                            let r = if head.cid == 2 {
+                                auth.on_peer_auth_message(&f.body)
+                            } else {
+                                auth.verify_peer_ack(k, &f.body)
+                            };
+                            match r {
+                                Ok(handled) => emit(
+                                    "serve_auth",
+                                    json!({"cid": head.cid, "handled": handled, "stage": format!("{:?}", auth.stage())}),
+                                ),
+                                Err(e) => emit("serve_auth_error", json!({"cid": head.cid, "error": e.to_string()})),
+                            }
+                        }
+                    }
+                }
+                // 收到 cmd 2 后回 cmd 3
+                if head.cid == 2 && !auth_done {
+                    if let (Some(k), Some(c)) = (auth_key.as_deref(), cipher_out.as_mut()) {
+                        if let Ok(payload) = auth.build_ack_payload(k) {
+                            if let Ok(opack) = plain::encode(&PlainFrame::ack(payload)) {
+                                if let Ok(env) = c.seal(&opack) {
+                                    let wire = outer::encode(3, outer::outer_type_for(3), *count, &env)?;
+                                    *count = count.wrapping_add(1);
+                                    stream.write_all(&wire)?;
+                                    emit("serve_reply", json!({"cid": 3, "sealed": true, "len": env.len()}));
+                                }
+                            }
+                        }
+                    }
+                }
+                if head.cid == 3 && format!("{:?}", auth.stage()) == "Established" {
+                    auth_done = true;
+                    emit("serve_secure_channel", json!({"note": "SafetyAuth 完成，后续控制帧均为加密"}));
+                }
+                continue;
+            }
+
+            let replies = hs.on_frame(head.cid, &inner);
             if replies.is_empty() && hs.stage() == Stage::AuthPending {
                 emit(
                     "serve_auth_pending",
-                    json!({
-                        "cid": head.cid,
-                        "len": body.len(),
-                        "note": "cmd 2/3 needs the session key; observe-only",
-                    }),
+                    json!({"cid": head.cid, "len": inner.len(), "note": "认证阶段，忽略"}),
                 );
             }
             for r in replies {
-                // outer_type 由命令字决定（cmd 0/1 用 0x14，其余 0），不能照抄入站值。
                 let wire = outer::encode(r.cid, outer::outer_type_for(r.cid), *count, &r.body)?;
                 *count = count.wrapping_add(1);
                 stream.write_all(&wire)?;
@@ -874,6 +964,25 @@ fn serve_one_connection(
                     "serve_reply",
                     json!({"cid": r.cid, "outer": outer::outer_type_for(r.cid), "len": r.body.len()}),
                 );
+                // 能力协商应答（cmd 1）发完后，本端主动发起 SafetyAuth：cmd 2。
+                if r.cid == 1 {
+                    if let (Some(k), Some(c)) = (auth_key.as_deref(), cipher_out.as_mut()) {
+                        let payload = auth.start_challenge();
+                        let payload_len = payload.len();
+                        if let Ok(opack) = plain::encode(&PlainFrame::cmd(payload)) {
+                            if let Ok(env) = c.seal(&opack) {
+                                let wire = outer::encode(2, outer::outer_type_for(2), *count, &env)?;
+                                *count = count.wrapping_add(1);
+                                stream.write_all(&wire)?;
+                                emit(
+                                    "serve_challenge",
+                                    json!({"cid": 2, "auth_msg_len": payload_len, "sealed_len": env.len()}),
+                                );
+                            }
+                        }
+                        let _ = k;
+                    }
+                }
             }
         }
     }
