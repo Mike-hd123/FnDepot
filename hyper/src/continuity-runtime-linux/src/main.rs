@@ -277,11 +277,9 @@ fn default_download_dir() -> PathBuf {
         }
         home.join("Downloads")
     });
-    if base.file_name().is_some_and(|n| n == "HyperConnect") {
-        base
-    } else {
-        base.join("HyperConnect")
-    }
+    // 不再追加 "HyperConnect" 子目录：用户指定的接收目录就是落地目录，
+    // 避免出现 <用户目录>/HyperConnect/ 这种多一层的路径。
+    base
 }
 
 fn data_dir() -> PathBuf {
@@ -2135,9 +2133,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_download_dir_appends_hyperconnect() {
+    fn default_download_dir_does_not_append_hyperconnect() {
         let p = default_download_dir();
-        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("HyperConnect"));
+        assert_ne!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("HyperConnect"),
+            "接收目录不应再追加 HyperConnect 子目录"
+        );
     }
 
     #[test]
