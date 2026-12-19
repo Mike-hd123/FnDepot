@@ -777,11 +777,14 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
     );
     spawn_advertiser(args, shutdown.clone());
 
-    let mut hs = mi_continuity_linux::miplay::control::handshake_server::ServerHandshake::new(did);
-    let mut count: u32 = 0;
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, peer)) => {
+                // 每条连接一套独立的状态机与帧计数：手机重试时会重新从
+                // cmd 54 开始，复用上一轮的 AwaitCaps 状态会导致本端不该答。
+                let mut hs = mi_continuity_linux::miplay::control::handshake_server::
+                    ServerHandshake::new(did.clone());
+                let mut count: u32 = 0;
                 emit(
                     "serve_peer",
                     json!({"peer": peer.to_string(), "stage": format!("{:?}", hs.stage())}),
@@ -844,7 +847,7 @@ fn serve_one_connection(
                 "serve_frame",
                 json!({
                     "cid": head.cid,
-                    "outer": head.outer,
+                    "outer": head.outer_type,
                     "count": head.count,
                     "len": body.len(),
                     "encrypted": encrypted,
@@ -863,12 +866,13 @@ fn serve_one_connection(
                 );
             }
             for r in replies {
-                let wire = outer::encode(r.cid, head.outer, *count, &r.body)?;
+                // outer_type 由命令字决定（cmd 0/1 用 0x14，其余 0），不能照抄入站值。
+                let wire = outer::encode(r.cid, outer::outer_type_for(r.cid), *count, &r.body)?;
                 *count = count.wrapping_add(1);
                 stream.write_all(&wire)?;
                 emit(
                     "serve_reply",
-                    json!({"cid": r.cid, "outer": head.outer, "len": r.body.len()}),
+                    json!({"cid": r.cid, "outer": outer::outer_type_for(r.cid), "len": r.body.len()}),
                 );
             }
         }
