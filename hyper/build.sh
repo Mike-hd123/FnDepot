@@ -19,7 +19,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
 APP_NAME="mike-hyper"
-VERSION="1.2.0-3"
+VERSION="1.2.0-4"
 ARCH="${ARCH:-x86}"
 SIGN="${SIGN:-1}"
 MAIN_BIN="${MAIN_BIN:-mike-hyper-core}"
@@ -86,6 +86,21 @@ scan_placeholders() {
 }
 scan_placeholders
 
+# ---- 1.5 开源依赖目录（缺失时自动拉取，保证可复现构建）----
+# MiPlay 内核只需 miservice + aiohttp；两者及其传递依赖均为 MIT/Apache-2.0/BSD-3/PSF-2.0。
+# 版本与已实测通过的运行时保持一致。
+PYLIBS="app/pylibs"
+if [ ! -d "$PYLIBS/miservice" ] || [ ! -d "$PYLIBS/aiohttp" ]; then
+  PY312="${PY312:-/var/apps/python312/target/bin/python3}"
+  [ -x "$PY312" ] || die "缺 $PY312：manifest 声明 install_dep_apps=python312，请先安装 python312 依赖应用"
+  echo "== 拉取开源依赖到 $PYLIBS（miservice 3.0.1 + aiohttp 3.14.5）=="
+  rm -rf "$PYLIBS"
+  "$PY312" -m pip install --quiet --disable-pip-version-check \
+    --target "$PYLIBS" \
+    -i "${PIP_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+    "miservice==3.0.1" "aiohttp==3.14.5" || die "开源依赖安装失败（检查网络或 PIP_INDEX）"
+fi
+
 # ---- 2. staging 组装 ----
 [ -d app ] || die "缺 app/ 目录：先把主程序和前端放进 app/，再打包"
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/fnapp-build.XXXXXX")"
@@ -96,6 +111,19 @@ mkdir -p "$STAGING/app"
 cp -a app/. "$STAGING/app/"
 cp -a cmd config wizard manifest "$STAGING/"
 rm -f "$STAGING/wizard/install"
+
+# ---- 2.1 剔除第三方专有发行版 ----
+# 商店审核要求：包内不得携带需书面授权方可再分发的模块。
+# MiPlay 内核改为 app/miplay_core（自研）+ app/bin/miplay-rust-bridge（自研）
+# + app/pylibs（仅 MIT/Apache-2.0/BSD-3/PSF-2.0 等可自由再分发的开源依赖）。
+# 这里直接移除第三方发行版目录（含其 venv、3 个预编译桥接与冲突的 LICENSE/METADATA）。
+if [ -d "$STAGING/app/mixplay" ]; then
+  rm -rf "$STAGING/app/mixplay"
+  echo "   已剔除第三方 MiPlay 发行版（app/mixplay）"
+fi
+for f in app/pylibs app/miplay_core app/bin/miplay-rust-bridge; do
+  [ -e "$STAGING/$f" ] || die "缺少自研 MiPlay 运行时组件 $f"
+done
 [ -f ICON.PNG ] && cp ICON.PNG "$STAGING/"
 [ -f ICON_256.PNG ] && cp ICON_256.PNG "$STAGING/"
 
@@ -144,6 +172,21 @@ case "$FPK_LIST" in *app.tgz*) echo "✅ app.tgz 在包内" ;; *) die "缺 app.t
 case "$INNER_LIST" in *ui/config*) echo "✅ ui/config 在 app.tgz 内层" ;; *) die "app.tgz 内无 ui/config" ;; esac
 case "$INNER_LIST" in *"$MAIN_BIN"*) echo "✅ 主程序 $MAIN_BIN 在 app.tgz 内" ;; *) die "app.tgz 内无 $MAIN_BIN" ;; esac
 case "$INNER_LIST" in *.bak*|*~*|*.orig*) die "app.tgz 内含备份文件" ;; *) echo "✅ app.tgz 无备份污染" ;; esac
+
+# 许可证闸门：包内不得出现第三方 MiPlay 专有发行版任何残留（商店审核红线）
+case "$INNER_LIST" in
+  *mixplay_hub*|*/site-packages/mixplay/*|*miplay-bridge*|*airplay-bridge*|*dlna-bridge*)
+    die "包内仍有第三方 MiPlay 专有模块残留（需书面授权方可再分发，审核会驳回）" ;;
+  *) echo "✅ 包内无第三方 MiPlay 专有模块" ;;
+esac
+case "$INNER_LIST" in
+  *bin/miplay-rust-bridge*) echo "✅ 自研 MiPlay 桥接在包内" ;;
+  *) die "缺自研桥接 bin/miplay-rust-bridge" ;;
+esac
+case "$INNER_LIST" in
+  *pylibs/miservice*) echo "✅ 开源依赖 pylibs 在包内" ;;
+  *) die "缺开源依赖目录 pylibs（miservice 未找到）" ;;
+esac
 printf '%s\n' "$MANIFEST_IN" | grep -E "^(version|appname|maintainer|distributor)" || true
 echo "$MANIFEST_IN" | grep -Eq "^version[[:space:]]+=[[:space:]]+${VERSION}[[:space:]]*$" \
   && echo "✅ 包内版本 = ${VERSION}" || die "包内版本与 ${VERSION} 不符"

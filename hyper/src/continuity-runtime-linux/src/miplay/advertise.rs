@@ -170,7 +170,7 @@ pub fn build_lyra_announce(ipv4: Ipv4Addr, lyra_instance: &str) -> anyhow::Resul
 /// `_mi-connect._udp.local` response: 1 answer + 3 additional records, same
 /// section layout as the reference capture.  All names are spelled out in
 /// full instead of using the capture's compression pointers.
-pub fn build_mi_connect_announce(name: &str, id_hash: &str) -> anyhow::Result<Vec<u8>> {
+pub fn build_mi_connect_announce(name: &str, id_hash: &str, dev: &str) -> anyhow::Result<Vec<u8>> {
     let name = name.trim();
     let id_hash = id_hash.trim();
     ensure!(!name.is_empty() && name.len() <= 32, "invalid service name");
@@ -203,7 +203,7 @@ pub fn build_mi_connect_announce(name: &str, id_hash: &str) -> anyhow::Result<Ve
         "flags=CgE=".to_owned(),
         format!("name={name}"),
         format!("idHash={id_hash}"),
-        "dev=4".to_owned(),
+        format!("dev={dev}"),
         "sec=2".to_owned(),
         "appsData=gQAEBIMiww==".to_owned(),
     ];
@@ -221,6 +221,7 @@ pub struct Advertiser {
     lyra_instance: String,
     name: String,
     id_hash: String,
+    dev: String,
     round: u64,
     last_bytes: usize,
     pending_query: Option<(SocketAddr, String)>,
@@ -230,7 +231,13 @@ impl Advertiser {
     /// Bind `0.0.0.0:5353` with `SO_REUSEPORT` so the original bridge (if still
     /// running) can coexist, join `224.0.0.251` on `ipv4`, and pin multicast
     /// egress to that interface.
-    pub fn bind(ipv4: Ipv4Addr, lyra_instance: &str, name: &str, id_hash: &str) -> anyhow::Result<Self> {
+    pub fn bind(
+        ipv4: Ipv4Addr,
+        lyra_instance: &str,
+        name: &str,
+        id_hash: &str,
+        dev: &str,
+    ) -> anyhow::Result<Self> {
         ensure!(
             !ipv4.is_unspecified() && !ipv4.is_broadcast() && !ipv4.is_multicast(),
             "invalid advertise IP {ipv4}"
@@ -243,6 +250,7 @@ impl Advertiser {
             lyra_instance: lyra_instance.trim().to_ascii_uppercase(),
             name: name.trim().to_owned(),
             id_hash: id_hash.trim().to_owned(),
+            dev: dev.trim().to_owned(),
             round: 0,
             last_bytes: 0,
             pending_query: None,
@@ -254,7 +262,7 @@ impl Advertiser {
         // 账号范围设为「关闭」时不广播 lyra（互传）服务，但保留 mi-connect（MiPlay 接收）。
         let lyra_on = crate::handshake::account_scope() != crate::handshake::SCOPE_OFF;
         let lyra = build_lyra_announce(self.ipv4, &self.lyra_instance)?;
-        let mi = build_mi_connect_announce(&self.name, &self.id_hash)?;
+        let mi = build_mi_connect_announce(&self.name, &self.id_hash, &self.dev)?;
         let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
         if lyra_on {
             self.socket.send_to(&lyra, dest).context("send lyra announce")?;
@@ -308,7 +316,7 @@ impl Advertiser {
                 let packet = if label == "lyra" {
                     build_lyra_announce(self.ipv4, &self.lyra_instance)
                 } else {
-                    build_mi_connect_announce(&self.name, &self.id_hash)
+                    build_mi_connect_announce(&self.name, &self.id_hash, &self.dev)
                 };
                 if let Ok(packet) = packet {
                     if self.socket.send_to(&packet, from).is_ok() && !matched.contains(&label.to_owned()) {

@@ -84,8 +84,13 @@ HC_BIN="${APP_DIR}/mike-hyper-core"
 HC_SOCK="${VAR_DIR}/hc.sock"
 HC_DATA="${VAR_DIR}/hc-data"
 WEB_PY="${APP_DIR}/server/console.py"
+# 数据目录名沿用 mixplay（历史路径，仅存 config/logs/run，不含任何第三方代码）。
 MPY_DIR="${APP_DIR}/mixplay"
-MPY_PY="${MPY_DIR}/.venv/bin/python"
+# MiPlay 内核改用 fnOS 自带的 python312 + 本包内自研桥接二进制运行，
+# 依赖只放 app/pylibs（全部为可自由再分发的开源包），不再依赖第三方发行版。
+MPY_PY="${PYTHON_BIN}"
+MPY_PYLIBS="${APP_DIR}/pylibs"
+MPY_BRIDGE="${APP_DIR}/bin/miplay-rust-bridge"
 
 PID_WEB="${VAR_DIR}/web.pid"
 PID_HC="${VAR_DIR}/hc.pid"
@@ -187,15 +192,17 @@ start_mixplay_core() {
     log "WARN: miplay_core 模块缺失，未启动最小内核（看 ${APP_DIR}）"
     return 1
   }
+  [ -d "$MPY_PYLIBS" ] || {
+    log "WARN: 缺少 ${MPY_PYLIBS}，未启动最小内核（开源依赖目录丢失）"
+    return 1
+  }
   local bridge="" candidate
-  # 复用现役 mixplay 包里的 bridge，不编译、不替换运行时二进制。
-  for candidate in \
-    "${MPY_DIR}/.venv/lib/python3.12/site-packages/mixplay/bin/miplay-bridge" \
-    "${MPY_DIR}/.venv/lib/python3.11/site-packages/mixplay/bin/miplay-bridge"; do
-    if [ -x "$candidate" ]; then bridge="$candidate"; break; fi
+  # 桥接用本包自带的自研二进制；环境变量可临时覆盖，便于本地联调。
+  for candidate in "${MIKE_MIPLAY_BRIDGE_BIN:-}" "$MPY_BRIDGE"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then bridge="$candidate"; break; fi
   done
   [ -n "$bridge" ] || {
-    log "WARN: 找不到 miplay-bridge，未启动最小内核（检查 ${MPY_DIR}/.venv）"
+    log "WARN: 找不到自研 miplay 桥接，未启动最小内核（应为 ${MPY_BRIDGE}）"
     return 1
   }
   mkdir -p "$VAR_DIR/miplay-core"
@@ -203,7 +210,7 @@ start_mixplay_core() {
   advertise_host="$(hostname -I 2>/dev/null | awk '{print $1}')"
   [ -n "$advertise_host" ] || advertise_host="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
   log "start MiPlay core (WAV stream 18821, bridge=${bridge})"
-  PYTHONPATH="${APP_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
+  PYTHONPATH="${APP_DIR}:${MPY_PYLIBS}${PYTHONPATH:+:${PYTHONPATH}}" \
   MIKE_MIPLAY_CONF_DIR="${VAR_DIR}/miplay-core" \
   MIKE_MIPLAY_TOKEN_STORE="${MIX_DIR}/config/.mi.token" \
   MIKE_MIPLAY_OUTPUTS_FILE="${VAR_DIR}/miplay_outputs.json" \
@@ -218,29 +225,12 @@ start_mixplay_core() {
 }
 
 start_mixplay_legacy() {
-  if [ ! -x "$MPY_PY" ]; then
-    log "WARN: MiPlay 运行时缺失，跳过 MiPlay 子服务（文件互传不受影响）"
-    return 0
-  fi
-  if ! audio_group_ready; then
-    local msg="MiPlay 需要声卡访问：应用用户 ${TRIM_USERNAME:-mike-hyper} 不在 audio 组。请把该用户加入 audio 组后重启应用（本机 MiPlay 未启动，文件互传不受影响）。"
-    log "WARN: $msg"
-    [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "WARN: $msg" > "${TRIM_TEMP_LOGFILE}"
-    return 0
-  fi
-  pid_alive "$PID_MPY" "mixplay.cli" && return 0
-  local pwfile="${MIX_DIR}/config/web_password"
-  local pw="$(cat "$pwfile" 2>/dev/null)"
-  [ -n "$pw" ] || die "MiPlay 内部密码为空"
-  log "start MiPlay receiver on 127.0.0.1:${MIXPLAY_PORT} (no external web entry)"
-  MIXPLAY_WEB_BIND=127.0.0.1 \
-  HOME="${HOME:-${TRIM_PKGHOME:-$VAR_DIR}}" \
-  DATADIR="$MIX_DIR" TRIM_APPDEST="$MPY_DIR" \
-  TRIM_DATA_SHARE_PATHS="$MIX_DIR" TRIM_SYS_MACHINE_ID="${TRIM_SYS_MACHINE_ID:-}" \
-  WEB_PASSWORD="$pw" \
-    nohup "$MPY_PY" -m mixplay.cli serve --conf-path "${MIX_DIR}/config" --web-port "$MIXPLAY_PORT" \
-      >> "${VAR_DIR}/mixplay.log" 2>&1 &
-  echo $! > "$PID_MPY"
+  # 第三方发行版已从包内移除（其 LICENSE 禁止未经书面许可再分发），旧引擎不再可用。
+  # 保留本函数只为兼容 MIPLAY_ENGINE=mixplay 的历史 env 配置，避免静默失败。
+  log "WARN: 本版本不再内置第三方 MiPlay 发行版，请保持 MIPLAY_ENGINE=core（文件互传不受影响）"
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] \
+    && echo "WARN: MiPlay 需使用自研内核，请把 MIPLAY_ENGINE 设为 core" > "${TRIM_TEMP_LOGFILE}"
+  return 1
 }
 
 miplay_running() {
@@ -264,9 +254,8 @@ start_mixplay() {
     if start_mixplay_core; then
       return 0
     fi
-    log "WARN: MiPlay core 启动失败，回退旧引擎"
-    start_mixplay_legacy
-    return $?
+    log "WARN: MiPlay core 启动失败，本机妙播接收未开启（文件互传不受影响）"
+    return 1
   fi
   # 默认旧引擎；若此前跑过内核，先停掉再恢复 mixplay.cli。
   stop_pid "$PID_MPY_CORE" "miplay_core.cli"

@@ -63,17 +63,15 @@ def find_bridge_binary(explicit: str = "") -> str | None:
                   os.environ.get("MIXPLAY_MIPLAY_BRIDGE_BIN")):
         if value:
             candidates.append(value)
-    for name in ("miplay-bridge", "miplay-rust-bridge"):
+    project_root = Path(__file__).resolve().parents[2]
+    # 桥接随本包分发（自研实现，源码在 src/continuity-runtime-linux）。
+    # 不再从第三方发行版的 venv 里取桥接二进制。
+    for name in ("miplay-rust-bridge", "miplay-native"):
+        candidates.append(str(project_root / "bin" / name))
+    for name in ("miplay-rust-bridge", "miplay-native"):
         found = shutil.which(name)
         if found:
             candidates.append(found)
-    project_root = Path(__file__).resolve().parents[2]
-    for base in (project_root / "mixplay", Path("/usr/local/apps/@appcenter/mike-hyper/mixplay")):
-        for ver in ("python3.12", "python3.11"):
-            candidates.append(str(
-                base / ".venv" / "lib" / ver / "site-packages" / "mixplay" /
-                "bin" / "miplay-bridge"
-            ))
     for candidate in candidates:
         if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate

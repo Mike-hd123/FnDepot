@@ -44,6 +44,7 @@ const BYTES_PER_FRAME: usize = 4; // s16le x 2 channels
 struct Args {
     // ---- process contract (passed by miplay_core/receiver.py) ----
     name: String,
+    dev: String,
     expected_ip: String,
     pcm_host: String,
     pcm_port: u16,
@@ -79,6 +80,7 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             name: String::new(),
+            dev: "4".to_owned(),
             expected_ip: "0.0.0.0".into(),
             pcm_host: "127.0.0.1".into(),
             pcm_port: 0,
@@ -154,6 +156,7 @@ fn parse_args() -> Args {
             "-h" | "--help" => args.help = true,
             "--self-test" => args.self_test = true,
             "--name" => args.name = take_value!(it, "--name"),
+            "--dev" => args.dev = take_value!(it, "--dev"),
             "--expected-ip" => args.expected_ip = take_value!(it, "--expected-ip"),
             "--pcm-host" => args.pcm_host = take_value!(it, "--pcm-host"),
             "--pcm-port" => {
@@ -398,11 +401,17 @@ fn same_lan24(addr: IpAddr, iface: Ipv4Addr) -> bool {
 }
 
 fn load_session_config(args: &Args) -> anyhow::Result<Arc<SessionConfig>> {
-    let data_dir = args.data_dir.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "--data-dir <path> is required in receive mode (must contain device.json and device-cert.pem)"
-        )
-    })?;
+    // The launcher (miplay_core.cli) does not pass --data-dir; fall back to the
+    // continuity data directory that already holds device.json + device-cert.pem.
+    let data_dir = args
+        .data_dir
+        .clone()
+        .or_else(|| std::env::var("MIKE_DEVICE_DATA_DIR").ok().map(PathBuf::from))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--data-dir <path> is required in receive mode (must contain device.json and device-cert.pem)"
+            )
+        })?;
     for required in ["device.json", "device-cert.pem"] {
         let path = data_dir.join(required);
         anyhow::ensure!(
@@ -724,15 +733,30 @@ fn run_control_only(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'
                 json!({"error": "--lyra-instance-id must be 8 hex digits (e.g. DEADBEEF)"}),
             );
         } else {
-            let name = if args.name.is_empty() {
-                "MePro".to_owned()
-            } else {
-                args.name.clone()
-            };
+            // MIKE_DEVICE_NAME wins over --name so a deployment can rename the
+            // advertised peer without touching the launcher.
+            let name = std::env::var("MIKE_DEVICE_NAME")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    if args.name.is_empty() {
+                        "MePro".to_owned()
+                    } else {
+                        args.name.clone()
+                    }
+                });
+            // MIKE_DEV wins over --dev so the advertised device type can be
+            // switched without touching the launcher.
+            let dev = std::env::var("MIKE_DEV")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| args.dev.trim().to_owned());
             let id_hash: String = lyra_instance.chars().take(4).collect();
             let adv_shutdown = shutdown.clone();
             thread::spawn(move || {
-                match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash) {
+                match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev) {
                     Ok(mut adv) => {
                         if let Err(e) = adv.serve(adv_shutdown, |n, f| emit(n, f)) {
                             emit("advertise_error", json!({"error": e.to_string()}));

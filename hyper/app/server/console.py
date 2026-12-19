@@ -1242,24 +1242,50 @@ def save_miplay_outputs(outputs):
     return True, clean, multi_ok, warning
 
 
+# MiPlay 内核解释器候选：优先 fnOS 自带 python312（manifest 的 install_dep_apps 已声明），
+# 不再依赖第三方发行版自带的 venv。
+_MIPLAY_PYTHON_CANDIDATES = (
+    "/var/apps/python312/target/bin/python3",
+    "/var/apps/python312/target/bin/python3.12",
+)
+
+
 def _miplay_venv_python():
-    """内置 MiPlay 的 venv 解释器；miservice 只装在这里，控制台解释器里没有。"""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cand = os.path.join(root, "mixplay", ".venv", "bin", "python")
-    return cand if os.path.isfile(cand) else ""
+    """MiPlay 内核解释器：fnOS python312 + app/pylibs 里的开源依赖。"""
+    for cand in _MIPLAY_PYTHON_CANDIDATES:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    for name in ("python3.12", "python3"):
+        for base in ("/usr/bin", "/usr/local/bin"):
+            cand = os.path.join(base, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return ""
+
+
+def _miplay_env(root):
+    """让 MiPlay 内核只用包内开源依赖（app/pylibs），并保留原 PYTHONPATH。"""
+    env = dict(os.environ)
+    parts = [root, os.path.join(root, "pylibs")]
+    if env.get("PYTHONPATH"):
+        parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(p for p in parts if p)
+    return env
 
 
 def _miplay_device_list():
     """向米家拉实时音箱列表（含 deviceID）。失败返回 (None, 原因)。"""
     py = _miplay_venv_python()
     if not py:
-        return None, "找不到内置 MiPlay 运行时（mixplay/.venv），无法向米家查询音箱"
+        return None, "找不到 python3.12 运行时（manifest 的 install_dep_apps 是否装好），无法向米家查询音箱"
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if not os.path.isdir(os.path.join(root, "pylibs")):
+        return None, "缺少 app/pylibs（开源依赖目录），无法向米家查询音箱"
     try:
         r = subprocess.run([py, "-m", "miplay_core.cli", "devices",
                             "--config", MIXPLAY_CONFIG],
                            capture_output=True, text=True, timeout=60,
-                           cwd=root, check=False)
+                           cwd=root, env=_miplay_env(root), check=False)
     except Exception as e:
         return None, "调用 MiPlay 设备列表失败：%s" % e
     out = (r.stdout or "").strip()

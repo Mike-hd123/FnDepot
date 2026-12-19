@@ -84,6 +84,40 @@ pub(crate) fn bytes_field(input: &[u8], id: u32) -> Option<&[u8]> {
             _ => None,
         })
 }
+
+/// Device identity overrides. Defaults reproduce the macOS masquerade that the
+/// phone recognises as a desktop peer; MIKE_PLATFORM / MIKE_DEVICE_TYPE /
+/// MIKE_DEVICE_NAME let a deployment try another one without a rebuild.
+fn cached_env(key: &str, default: &str) -> &'static str {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> =
+        OnceLock::new();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().expect("device identity cache poisoned");
+    if let Some(value) = guard.get(key) {
+        return value;
+    }
+    let value: &'static str = Box::leak(
+        std::env::var(key)
+            .unwrap_or_else(|_| default.to_owned())
+            .into_boxed_str(),
+    );
+    guard.insert(key.to_owned(), value);
+    value
+}
+
+fn platform_name() -> &'static str {
+    cached_env("MIKE_PLATFORM", "macOS standalone")
+}
+
+fn device_type_code() -> u64 {
+    cached_env("MIKE_DEVICE_TYPE", "14").parse().unwrap_or(14)
+}
+
+fn advertised_name() -> &'static str {
+    cached_env("MIKE_DEVICE_NAME", crate::networking::DEVICE_NAME)
+}
+
 pub fn sync_request(device_id: u32, connection: u32, now_ms: u64) -> Vec<u8> {
     sync_request_with_auth(device_id, connection, now_ms, None)
 }
@@ -96,9 +130,9 @@ pub(crate) fn sync_request_with_auth(
     let mut info = message(2, format!("{device_id:08X}").as_bytes());
     info.extend(integer(3, 1));
     info.extend(message(4, &device_id.to_be_bytes()));
-    info.extend(integer(5, 14));
-    info.extend(message(6, crate::networking::DEVICE_NAME.as_bytes()));
-    info.extend(message(11, b"macOS standalone"));
+    info.extend(integer(5, device_type_code()));
+    info.extend(message(6, advertised_name().as_bytes()));
+    info.extend(message(11, platform_name().as_bytes()));
     info.extend(message(12, &integer(1, 1)));
     let mut request = integer(1, now_ms);
     request.extend(message(2, &info));
