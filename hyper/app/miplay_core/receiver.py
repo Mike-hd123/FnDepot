@@ -78,6 +78,33 @@ def find_bridge_binary(explicit: str = "") -> str | None:
     return None
 
 
+def default_alsa_device() -> str:
+    """挑一块"能出声"的本机声卡：优先模拟输出，跳过 HDMI 与 pcsp。
+
+    /proc/asound/pcm 的行格式：`02-00: ALC897 Analog : ALC897 Analog : playback 1`。
+    """
+    try:
+        with open("/proc/asound/pcm", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "playback" not in line:
+                    continue
+                head = line.split(":", 1)[0].strip()          # 02-00
+                name = line.split(":", 1)[1].strip().lower()
+                if "hdmi" in name or "pcsp" in name or "speaker" in name:
+                    continue
+                card, dev = head.split("-", 1)
+                return f"plughw:{int(card)},{int(dev)}"
+    except OSError:
+        pass
+    return ""
+
+
+def resolve_alsa_device(configured: str) -> str:
+    """显式配置优先；留空时自动挑一块模拟声卡。"""
+    dev = (configured or "").strip()
+    return dev or default_alsa_device()
+
+
 class MiPlayReceiver:
     """Start/stop the bridge and stream its PCM into ``on_audio_frame``."""
 
@@ -139,6 +166,15 @@ class MiPlayReceiver:
             ]
             if getattr(self.cfg, "interface_name", ""):
                 cmd += ["--interface-name", self.cfg.interface_name]
+            # 本机声卡输出：妙播解出来的 PCM 直接灌给 aplay，省掉下游播放器。
+            alsa = resolve_alsa_device(
+                str(getattr(self.cfg, "alsa_device", "") or os.environ.get("MIPLAY_ALSA_DEVICE", ""))
+            )
+            if alsa:
+                cmd += ["--alsa-device", alsa]
+                log.info("alsa output: %s", alsa)
+            else:
+                log.warning("no playback sound card found; audio will not be audible")
             # 自研桥接在 receive 模式必须拿到设备身份目录与账号 session，
             # 否则会立刻以 rc=1 退出（"--data-dir is required in receive mode"）。
             data_dir = str(getattr(self.cfg, "device_data_dir", "") or "").strip()

@@ -307,11 +307,73 @@ fn connect_reserved(mut rp: ReservedPort, peer: SocketAddrV4) -> Result<(TcpStre
     }
 }
 
+/// 本机声卡输出：把 PCM 灌给 `aplay`。
+///
+/// 真机投流解出来的就是 s16le 交错 PCM（48kHz 立体声），直接给 aplay 即可，
+/// 不需要额外重采样。非 root 时走 `sudo -n`（fnOS 上音频设备只有 audio 组可读）。
+pub struct AlsaOut {
+    child: std::process::Child,
+    device: String,
+    rate: u32,
+    channels: u16,
+    pub bytes: u64,
+}
+
+impl AlsaOut {
+    pub fn spawn(device: &str, rate: u32, channels: u16) -> Result<Self> {
+        let args = [
+            "-q".to_string(),
+            "-D".to_string(),
+            device.to_string(),
+            "-f".to_string(),
+            "S16_LE".to_string(),
+            "-r".to_string(),
+            rate.to_string(),
+            "-c".to_string(),
+            channels.to_string(),
+            "-t".to_string(),
+            "raw".to_string(),
+        ];
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let mut cmd = if is_root {
+            std::process::Command::new("aplay")
+        } else {
+            let mut c = std::process::Command::new("sudo");
+            c.arg("-n").arg("aplay");
+            c
+        };
+        cmd.args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("启动 aplay -D {device} 失败"))?;
+        Ok(Self { child, device: device.to_string(), rate, channels, bytes: 0 })
+    }
+
+    pub fn write(&mut self, pcm: &[u8]) -> Result<()> {
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            stdin.write_all(pcm)?;
+            self.bytes += pcm.len() as u64;
+        }
+        Ok(())
+    }
+
+    pub fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "device": self.device, "rate": self.rate, "channels": self.channels, "bytes": self.bytes,
+        })
+    }
+}
+
 /// 媒体通道回调：拿到裸 MPEG-TS 就喂进来。
 pub struct MediaSink {
     demux: TsDemuxer,
     decoder: MediaDecoder,
     pcm: Option<TcpStream>,
+    alsa_device: Option<String>,
+    alsa: Option<AlsaOut>,
     pub ts_bytes: u64,
     pub adts_bytes: u64,
     pub pcm_bytes: u64,
@@ -320,11 +382,13 @@ pub struct MediaSink {
 }
 
 impl MediaSink {
-    pub fn new(pcm_addr: Option<SocketAddr>) -> Result<Self> {
+    pub fn new(pcm_addr: Option<SocketAddr>, alsa_device: Option<String>) -> Result<Self> {
         Ok(Self {
             demux: TsDemuxer::new(),
             decoder: MediaDecoder::new_plaintext()?,
             pcm: pcm_addr.and_then(|a| TcpStream::connect(a).ok()),
+            alsa_device,
+            alsa: None,
             ts_bytes: 0,
             adts_bytes: 0,
             pcm_bytes: 0,
@@ -350,6 +414,27 @@ impl MediaSink {
         if let Some(s) = self.pcm.as_mut() {
             s.write_all(&out.pcm)?;
         }
+        // 本机声卡输出：采样率/声道变了就重启 aplay。
+        if let Some(dev) = self.alsa_device.clone() {
+            let need = match self.alsa.as_ref() {
+                Some(a) => a.rate != out.sample_rate || a.channels != out.channels,
+                None => true,
+            };
+            if need {
+                let a = AlsaOut::spawn(&dev, out.sample_rate, out.channels)?;
+                emit_line("alsa_start", a.describe());
+                self.alsa = Some(a);
+            }
+            if let Some(a) = self.alsa.as_mut() {
+                if let Err(e) = a.write(&out.pcm) {
+                    emit_line(
+                        "alsa_error",
+                        serde_json::json!({"error": e.to_string(), "bytes": a.bytes}),
+                    );
+                    self.alsa = None;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -359,6 +444,7 @@ pub fn run_media_channel(
     sock: ReservedPort,
     phone: SocketAddrV4,
     pcm_addr: Option<SocketAddr>,
+    alsa: Option<String>,
     stop: Arc<AtomicBool>,
     mut emit: impl FnMut(&str, serde_json::Value),
 ) -> Result<()> {
@@ -370,7 +456,7 @@ pub fn run_media_channel(
         "media_connected",
         serde_json::json!({"local": local, "peer": phone.to_string()}),
     );
-    let mut sink = MediaSink::new(pcm_addr)?;
+    let mut sink = MediaSink::new(pcm_addr, alsa)?;
     let mut parser = RtspParser::new();
     let mut buf = vec![0u8; 64 * 1024];
     let started = Instant::now();
@@ -449,11 +535,12 @@ fn start_media_thread(
     sock: ReservedPort,
     phone: SocketAddrV4,
     pcm: Option<SocketAddr>,
+    alsa: Option<String>,
     stop: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let mut log = |ev: &str, v: serde_json::Value| emit_line(ev, v);
-        if let Err(e) = run_media_channel(sock, phone, pcm, stop, &mut log) {
+        if let Err(e) = run_media_channel(sock, phone, pcm, alsa, stop, &mut log) {
             emit_line("media_error", serde_json::json!({"error": e.to_string()}));
         }
     });
@@ -464,6 +551,7 @@ pub fn run_session(
     phone: SocketAddrV4,
     local_ip: Ipv4Addr,
     pcm_addr: Option<SocketAddr>,
+    alsa: Option<String>,
     stop: Arc<AtomicBool>,
     mut emit: impl FnMut(&str, serde_json::Value),
 ) -> Result<()> {
@@ -532,13 +620,13 @@ pub fn run_session(
                             // 真机在 PLAY 发出后约 0.4 秒就把媒体通道连上了，
                             // 这里紧跟 PLAY 拉起，避免手机等不到接收端。
                             if let Some(sock) = media_sock.take() {
-                                start_media_thread(sock, phone, pcm_addr, stop.clone());
+                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone());
                             }
                             emit("wfd_play", serde_json::json!({"session": session}));
                         } else if msg.is_ok() && sent_play && !playing {
                             playing = true;
                             if let Some(sock) = media_sock.take() {
-                                start_media_thread(sock, phone, pcm_addr, stop.clone());
+                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone());
                             }
                             emit("wfd_playing", serde_json::json!({"session": session}));
                         }
@@ -586,7 +674,7 @@ pub fn run_session(
                         && msg.body_text().contains("wfd_presentation_URL")
                     {
                         if let Some(sock) = media_sock.take() {
-                            start_media_thread(sock, phone, pcm_addr, stop.clone());
+                            start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone());
                         }
                     }
                     if method == "SET_PARAMETER"

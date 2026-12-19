@@ -71,6 +71,10 @@ struct Args {
     /// 只做控制通道：跳过 mDNS 发现与 Lyra 握手，直接守着 8899 等手机连进来。
     /// 这是真实拓扑（手机是客户端），也是验证净室帧解析的唯一可行入口。
     control_only: bool,
+    /// 本机声卡设备名（如 `plughw:2,0`）；非空时解码出的 PCM 直接灌给 aplay。
+    alsa_device: String,
+    /// 自检：把 WAV 文件按声卡路径播一遍，用来验证 aplay 链路。
+    alsa_selftest: String,
     /// 发送端模式：把音频推给这台音箱（`ip:port`，通常 8899）。
     push_target: String,
     /// 发送端 WFD RTSP 监听端口（`wfd://` 里给音箱的那个）。
@@ -96,6 +100,8 @@ impl Default for Args {
             interface_name: String::new(),
             self_test: false,
             self_test_seconds: 2.0,
+            alsa_device: String::new(),
+            alsa_selftest: String::new(),
             push_target: String::new(),
             push_port: 37777,
             help: false,
@@ -167,6 +173,8 @@ fn parse_args() -> Args {
             "--name" => args.name = take_value!(it, "--name"),
             "--dev" => args.dev = take_value!(it, "--dev"),
             "--expected-ip" => args.expected_ip = take_value!(it, "--expected-ip"),
+            "--alsa-device" => args.alsa_device = take_value!(it, "--alsa-device"),
+            "--alsa-selftest" => args.alsa_selftest = take_value!(it, "--alsa-selftest"),
             "--push" => args.push_target = take_value!(it, "--push"),
             "--push-port" => {
                 let raw = take_value!(it, "--push-port");
@@ -798,6 +806,7 @@ fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
 struct MediaCtx {
     pcm: Option<std::net::SocketAddr>,
     local_ip: Ipv4Addr,
+    alsa: Option<String>,
 }
 
 fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static str> {
@@ -817,7 +826,12 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
         .unwrap_or_else(|| "09439343079670".to_owned());
     emit(
         "serve_listening",
-        json!({"addr": addr, "did": did, "advertise": !args.no_advertise}),
+        json!({
+            "addr": addr,
+            "did": did,
+            "advertise": !args.no_advertise,
+            "alsa": if args.alsa_device.trim().is_empty() { "off".to_owned() } else { args.alsa_device.clone() },
+        }),
     );
     spawn_advertiser(args, shutdown.clone());
 
@@ -838,6 +852,11 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
             format!("{}:{}", args.pcm_host, args.pcm_port).parse().ok()
         },
         local_ip: interface_ipv4(&args.interface_name).unwrap_or(Ipv4Addr::UNSPECIFIED),
+        alsa: if args.alsa_device.trim().is_empty() {
+            None
+        } else {
+            Some(args.alsa_device.trim().to_owned())
+        },
     };
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -1114,6 +1133,7 @@ fn serve_one_connection(
                             emit("wfd_open", json!({"url": text, "addr": addr.to_string()}));
                             let local_ip = media.local_ip;
                             let pcm = media.pcm;
+                            let alsa = media.alsa.clone();
                             let stop = shutdown.clone();
                             std::thread::spawn(move || {
                                 if let Err(e) =
@@ -1121,6 +1141,7 @@ fn serve_one_connection(
                                         addr,
                                         local_ip,
                                         pcm,
+                                        alsa,
                                         stop,
                                         |ev, v| emit(ev, v),
                                     )
@@ -1175,6 +1196,50 @@ fn serve_one_connection(
             }
         }
     }
+}
+
+/// 自检：把 WAV 里的 PCM 直接灌进声卡，验证 aplay 链路是否通。
+fn alsa_selftest(args: &Args) -> anyhow::Result<&'static str> {
+    use mi_continuity_linux::miplay::media::rtsp::AlsaOut;
+    let dev = if args.alsa_device.trim().is_empty() {
+        return Err(anyhow::anyhow!("--alsa-selftest 需要配合 --alsa-device"));
+    } else {
+        args.alsa_device.trim().to_owned()
+    };
+    let data = std::fs::read(&args.alsa_selftest)
+        .map_err(|e| anyhow::anyhow!("读 {} 失败：{e}", args.alsa_selftest))?;
+    // 极简 WAV 解析：只认 RIFF/WAVE 头，参数取 fmt 块，数据从 data 块开始。
+    anyhow::ensure!(data.len() > 44 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE", "不是 WAV");
+    let mut pos = 12;
+    let (mut rate, mut channels, mut bits) = (48_000u32, 2u16, 16u16);
+    let mut pcm_start = 44;
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+        if id == b"fmt " {
+            channels = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+            rate = u32::from_le_bytes([data[pos + 12], data[pos + 13], data[pos + 14], data[pos + 15]]);
+            bits = u16::from_le_bytes([data[pos + 22], data[pos + 23]]);
+        } else if id == b"data" {
+            pcm_start = pos + 8;
+            break;
+        }
+        pos += 8 + size + (size & 1);
+    }
+    emit(
+        "alsa_selftest",
+        json!({"device": dev, "rate": rate, "channels": channels, "bits": bits,
+               "pcm_bytes": data.len() - pcm_start}),
+    );
+    anyhow::ensure!(bits == 16, "只支持 s16le");
+    let mut out = AlsaOut::spawn(&dev, rate, channels)?;
+    let pcm = &data[pcm_start..];
+    for chunk in pcm.chunks(3840) {
+        out.write(chunk)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    emit("alsa_selftest_done", out.describe());
+    Ok("alsa-selftest-done")
 }
 
 /// 发送端模式：本机当投流源，把音频推给真实音箱。
@@ -1275,7 +1340,9 @@ fn main() {
         let (shutdown_c, stop_c) = (shutdown.clone(), stop.clone());
         thread::spawn(move || watch_stdin(shutdown_c, stop_c));
     }
-    let result = if args.self_test {
+    let result = if !args.alsa_selftest.is_empty() {
+        alsa_selftest(&args)
+    } else if args.self_test {
         self_test_pcm(&args, &shutdown)
     } else if !args.push_target.is_empty() {
         run_push_mode(&args, stop)
