@@ -130,6 +130,19 @@ class MiPlayReceiver:
             ]
             if getattr(self.cfg, "interface_name", ""):
                 cmd += ["--interface-name", self.cfg.interface_name]
+            # 自研桥接在 receive 模式必须拿到设备身份目录与账号 session，
+            # 否则会立刻以 rc=1 退出（"--data-dir is required in receive mode"）。
+            data_dir = str(getattr(self.cfg, "device_data_dir", "") or "").strip()
+            session_file = str(getattr(self.cfg, "session_file", "") or "").strip()
+            if data_dir:
+                cmd += ["--data-dir", data_dir]
+            if session_file:
+                cmd += ["--session", session_file]
+            if not data_dir or not session_file:
+                log.warning(
+                    "bridge identity incomplete (data_dir=%r session=%r); "
+                    "set MIKE_DEVICE_DATA_DIR / MIKE_DEVICE_SESSION or the bridge will exit",
+                    data_dir, session_file)
             log.info("starting miplay-bridge on pcm %s:%d (name=%s)",
                      self.cfg.pcm_host, self._pcm_port, self.cfg.device_name)
             self._running = True

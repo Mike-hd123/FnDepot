@@ -152,6 +152,11 @@ class Config:
     pcm_chunk_bytes: int = 4096
     control_port: int = 8899  # informational: the bridge binds this port
     identity_dir: str = ""
+    # 自研桥接（bin/miplay-rust-bridge）在 receive 模式额外需要的两个入参：
+    # device_data_dir 内含 device.json + device-cert.pem，session_file 是
+    # account::Session（含 serviceToken）。两者都由 HyperConnect 侧维护，直接复用。
+    device_data_dir: str = ""
+    session_file: str = ""
 
     # PCM format (miplay-bridge emits 44.1k / 16-bit / stereo)
     sample_rate: int = DEFAULT_SAMPLE_RATE
@@ -255,6 +260,8 @@ _ENV_MAP = {
     "MIKE_MIPLAY_ADVERTISE_HOST": ("stream_advertise_host", str),
     "MIKE_MIPLAY_XIAOMI_COOKIE": ("xiaomi_cookie", str),
     "MIKE_MIPLAY_TOKEN_STORE": ("xiaomi_token_store", str),
+    "MIKE_DEVICE_DATA_DIR": ("device_data_dir", str),
+    "MIKE_DEVICE_SESSION": ("session_file", str),
 }
 
 

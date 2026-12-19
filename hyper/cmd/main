@@ -217,6 +217,8 @@ start_mixplay_core() {
   MIKE_MIPLAY_HOMES_FILE="${VAR_DIR}/miplay_homes.json" \
   MIKE_MIPLAY_ADVERTISE_HOST="$advertise_host" \
   MIKE_MIPLAY_BRIDGE_BIN="$bridge" \
+  MIKE_DEVICE_DATA_DIR="${HC_DATA}/hyperconnect-continuity" \
+  MIKE_DEVICE_SESSION="${HC_DATA}/hyperconnect-continuity/session.json" \
   HOME="${HOME:-${TRIM_PKGHOME:-$VAR_DIR}}" \
     nohup "$MPY_PY" -m miplay_core.cli serve \
       --config "${MIX_DIR}/config/config.json" --xiaomi \
