@@ -25,10 +25,12 @@ fi
 PORT="${PORT:-${TRIM_SERVICE_PORT:-18081}}"
 MIXPLAY_PORT="${MIXPLAY_PORT:-18820}"
 RECEIVE_DIR="${RECEIVE_DIR:-}"
+# 互传账号范围：same（默认，仅同账号）/ all（附近所有设备）/ off（关闭互传）
+ACCOUNT_SCOPE="${ACCOUNT_SCOPE:-same}"
 # 播放引擎开关：默认走最小内核；显式 MIPLAY_ENGINE=mixplay 可回滚旧引擎。
 # 该变量可写在 VAR_DIR/env（本脚本开头已 set -a 载入），也可在命令行临时传入。
 MIPLAY_ENGINE="${MIPLAY_ENGINE:-core}"
-export PORT MIXPLAY_PORT MIPLAY_ENGINE
+export PORT MIXPLAY_PORT MIPLAY_ENGINE ACCOUNT_SCOPE
 
 # ---- share 两跳解析（四个生命周期脚本各带一份，卸载阶段 cmd/ 可能已被清）----
 resolve_share_root() {

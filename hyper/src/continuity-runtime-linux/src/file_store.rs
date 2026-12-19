@@ -2,21 +2,25 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{BufWriter, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 pub(crate) const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024 * 1024;
+/// 1 MiB 写缓冲。手机端按 chunk 发送，裸 File 是每块一次 write(2)，
+/// 1 GB 文件会产生几千次系统调用；缓冲后合并成几十次。
+const WRITE_BUFFER: usize = 1 << 20;
 
 pub(crate) struct IncomingFile {
     directory: PathBuf,
     name: String,
     temporary: PathBuf,
-    file: File,
+    file: BufWriter<File>,
     expected: u64,
     received: u64,
-    hash: Sha256,
+    /// 只有调用方声明需要校验时才逐块增量算 SHA256。
+    hash: Option<Sha256>,
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -30,6 +34,18 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 impl IncomingFile {
     pub fn create(directory: &Path, name: &str, expected: u64) -> anyhow::Result<Self> {
+        Self::create_with(directory, name, expected, true)
+    }
+    /// 不计算 SHA256：接收路径拿不到端到端校验值时用它，省掉逐块哈希的 CPU。
+    pub fn create_unhashed(directory: &Path, name: &str, expected: u64) -> anyhow::Result<Self> {
+        Self::create_with(directory, name, expected, false)
+    }
+    fn create_with(
+        directory: &Path,
+        name: &str,
+        expected: u64,
+        hashed: bool,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(valid_name(name), "Unsafe incoming filename");
         anyhow::ensure!(
             expected <= MAX_FILE_SIZE,
@@ -58,10 +74,10 @@ impl IncomingFile {
             directory: directory.to_owned(),
             name: name.into(),
             temporary,
-            file,
+            file: BufWriter::with_capacity(WRITE_BUFFER, file),
             expected,
             received: 0,
-            hash: Sha256::new(),
+            hash: hashed.then(Sha256::new),
         })
     }
     pub fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
@@ -74,7 +90,9 @@ impl IncomingFile {
             "Incoming file exceeds advertised length"
         );
         self.file.write_all(bytes)?;
-        self.hash.update(bytes);
+        if let Some(hash) = self.hash.as_mut() {
+            hash.update(bytes);
+        }
         self.received = received;
         Ok(())
     }
@@ -84,16 +102,23 @@ impl IncomingFile {
 
     /// Call only after an authenticated transfer-complete message. If the wire
     /// protocol provides a checksum, pass it here before acknowledging success.
-    pub fn commit(self, expected_sha256: Option<[u8; 32]>) -> anyhow::Result<PathBuf> {
+    pub fn commit(mut self, expected_sha256: Option<[u8; 32]>) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(
             self.received == self.expected,
             "Incoming file is incomplete"
         );
-        let digest: [u8; 32] = self.hash.clone().finalize().into();
         if let Some(expected) = expected_sha256 {
+            let digest: [u8; 32] = self
+                .hash
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Checksum requested for an unhashed stream"))?
+                .clone()
+                .finalize()
+                .into();
             anyhow::ensure!(digest == expected, "Incoming file checksum mismatch");
         }
-        self.file.sync_all()?;
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
         let original = Path::new(&self.name);
         let stem = original
             .file_stem()

@@ -251,13 +251,17 @@ impl Advertiser {
 
     /// Send one full round: both services to `224.0.0.251:5353`.
     pub fn announce(&mut self) -> anyhow::Result<()> {
+        // 账号范围设为「关闭」时不广播 lyra（互传）服务，但保留 mi-connect（MiPlay 接收）。
+        let lyra_on = crate::handshake::account_scope() != crate::handshake::SCOPE_OFF;
         let lyra = build_lyra_announce(self.ipv4, &self.lyra_instance)?;
         let mi = build_mi_connect_announce(&self.name, &self.id_hash)?;
         let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
-        self.socket.send_to(&lyra, dest).context("send lyra announce")?;
+        if lyra_on {
+            self.socket.send_to(&lyra, dest).context("send lyra announce")?;
+        }
         self.socket.send_to(&mi, dest).context("send mi-connect announce")?;
         self.round += 1;
-        self.last_bytes = lyra.len() + mi.len();
+        self.last_bytes = if lyra_on { lyra.len() + mi.len() } else { mi.len() };
         Ok(())
     }
 
@@ -296,6 +300,11 @@ impl Advertiser {
                 None
             };
             if let Some(label) = service {
+                if label == "lyra"
+                    && crate::handshake::account_scope() == crate::handshake::SCOPE_OFF
+                {
+                    continue;
+                }
                 let packet = if label == "lyra" {
                     build_lyra_announce(self.ipv4, &self.lyra_instance)
                 } else {

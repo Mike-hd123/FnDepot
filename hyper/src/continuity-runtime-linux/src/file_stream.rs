@@ -26,7 +26,7 @@ impl Receiver {
         Ok(Self {
             stream,
             received: 0,
-            file: Some(crate::file_store::IncomingFile::create(
+            file: Some(crate::file_store::IncomingFile::create_unhashed(
                 directory, name, size,
             )?),
         })

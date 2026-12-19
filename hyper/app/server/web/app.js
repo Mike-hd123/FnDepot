@@ -473,6 +473,7 @@ async function loadConfig() {
     dirBox.placeholder = c.default_receive_dir || '';
     if (!authAppliedPath && !dirBox.value.trim()) dirBox.value = c.receive_dir || c.default_receive_dir || '';
   }
+  if ($('#accountScope')) $('#accountScope').value = c.account_scope || 'same';
   if ($('#mixplayName')) {
     $('#mixplayName').value = c.mixplay_name || '';
     $('#mixplayName').dataset.saved = $('#mixplayName').value;
@@ -492,6 +493,17 @@ async function saveReceiveDir(v) {
   return !!r.ok;
 }
 $('#saveReceiveDir').addEventListener('click', async () => { await saveReceiveDir($('#receiveDir').value.trim()); });
+
+async function saveAccountScope(scope) {
+  const r = await api('/api/settings/account-scope', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({account_scope: scope})});
+  toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
+  return !!r.ok;
+}
+$('#saveAccountScope').addEventListener('click', async () => {
+  await saveAccountScope($('#accountScope').value);
+});
 const AUTH_STATE_KEY = 'mh-app-auth-state';
 const AUTH_MODE_KEY = 'mh-app-auth-mode';
 function setAuthStatus(msg, bad, hide) {

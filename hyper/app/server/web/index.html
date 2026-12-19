@@ -140,11 +140,25 @@
         <p class="note">点「飞牛目录选择并授权」会跳转到宿主目录选择器，选完自动回填并保存；若不在飞牛桌面宿主内，可直接在本输入框手填绝对路径作为兜底。</p>
         <p class="note">必须是应用用户可读写的绝对路径。保存后自动创建、校验可写并重启服务；<b>旧目录中的文件不会搬迁</b>。也可在 fnOS「应用设置」里修改 wizard_receive_dir。</p>
       </div>
+      <div class="panel">
+        <div class="panel-head"><h3>互传账号范围</h3><span class="hint">默认仅同账号</span></div>
+        <label>可发现本机的设备范围
+          <select id="accountScope">
+            <option value="same">仅同小米账号设备（默认）</option>
+            <option value="all">附近所有设备</option>
+            <option value="off">关闭互传</option>
+          </select>
+        </label>
+        <div class="actions">
+          <button id="saveAccountScope" class="primary">保存</button>
+        </div>
+        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」只放宽账号比对，设备类型、DID 与签名校验照常执行；「关闭互传」会停止广播互传服务并拒绝所有传入连接，MiPlay 投屏接收不受影响。</p>
+      </div>
       <div class="panel" id="configPanel"></div>
     </section>
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="app.js?v=20261218a"></script>
+<script type="module" src="app.js?v=20261219b"></script>
 </body>
 </html>

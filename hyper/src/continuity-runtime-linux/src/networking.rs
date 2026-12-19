@@ -130,6 +130,9 @@ pub struct Peer {
     pub id: String,
     pub device_type: u64,
     pub services: Vec<Service>,
+    /// 对端证书里的账号指纹是否与本机一致。账号范围设为「附近所有设备」时，
+    /// 不同账号的对端也能连上，但这里会是 false，剪贴板/镜像等仅同账号能力随之下线。
+    pub same_account: bool,
 }
 
 impl Peer {
@@ -187,6 +190,7 @@ pub fn peer(payload: &[u8]) -> Option<Peer> {
         id: id.into(),
         device_type: device_type?,
         services,
+        same_account: true,
     })
 }
 

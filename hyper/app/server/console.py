@@ -31,6 +31,15 @@ APP_DIR = os.environ.get("APP_DIR", "/usr/local/apps/@appcenter/mike-hyper")
 PORT = int(os.environ.get("PORT", "18081") or 18081)
 HC_SOCKET = os.environ.get("HC_SOCKET", "/var/apps/mike-hyper/var/hc.sock")
 RECEIVE_DIR = os.environ.get("RECEIVE_DIR", "")
+# 互传账号范围（与手机端「可发现范围」三档对齐）：
+#   same = 仅同小米账号设备（默认） / all = 附近所有设备 / off = 关闭互传
+ACCOUNT_SCOPE_CHOICES = ("same", "all", "off")
+ACCOUNT_SCOPE_LABELS = {"same": "仅同小米账号设备", "all": "附近所有设备", "off": "关闭"}
+ACCOUNT_SCOPE = (os.environ.get("ACCOUNT_SCOPE", "") or "").strip().lower()
+if ACCOUNT_SCOPE not in ACCOUNT_SCOPE_CHOICES:
+    # 兼容早期只写了布尔开关的配置。
+    ACCOUNT_SCOPE = "all" if os.environ.get("ALLOW_DIFFERENT_ACCOUNT", "0").strip().lower() in (
+        "1", "true", "yes", "on") else "same"
 MIXPLAY_PORT = os.environ.get("MIXPLAY_PORT", "18820")
 WEB_BIND = os.environ.get("WEB_BIND", "0.0.0.0")
 VERSION = os.environ.get("VERSION", "1.2.0-3")
@@ -70,6 +79,7 @@ def default_mixplay_name():
 WEB_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 MAX_FRAME = 16 * 1024 * 1024
 RECEIVE_DIR_SETTING = "/api/settings/receive-dir"
+ACCOUNT_SCOPE_SETTING = "/api/settings/account-scope"
 AUDIO_DEVICE_RE = re.compile(r"^(?:default|null|(?:hw|plughw|plug|dmix|dsnoop):[A-Za-z0-9_.,=/\-]+)$")
 
 
@@ -674,6 +684,45 @@ def save_receive_dir(new_dir):
     if res.get("_error"):
         # 热更新失败不算保存失败：env 已落盘，下次 HC 启动会按新目录初始化。
         write_user_error("接收目录已保存，但 HC 热更新失败：%s" % res.get("_error"))
+    return True, ""
+
+
+def save_account_scope(allow):
+    """更新 ACCOUNT_SCOPE 并热更新 HC 的账号校验；不重启 Web。
+
+    落盘到 $VAR/env，cmd/main 启动时注入；同时通过 setFeatureSetting 让
+    正在运行的 core 立即生效，不必重启应用。
+    """
+    global ACCOUNT_SCOPE
+    scope = (allow or "").strip().lower() if isinstance(allow, str) else ""
+    if scope not in ACCOUNT_SCOPE_CHOICES:
+        return False, "账号范围只能是 same / all / off"
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        lines = []
+        if os.path.isfile(ENV_FILE):
+            with open(ENV_FILE, "r", encoding="utf-8") as f:
+                lines = [ln for ln in f
+                         if not ln.startswith("ACCOUNT_SCOPE=")
+                         and not ln.startswith("ALLOW_DIFFERENT_ACCOUNT=")]
+        tmp = "%s.tmp.%d" % (ENV_FILE, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+            f.write("ACCOUNT_SCOPE=%s\n" % scope)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ENV_FILE)
+    except Exception as e:
+        err = "写入 %s 失败：%s" % (ENV_FILE, e)
+        write_user_error(err)
+        return False, err
+    ACCOUNT_SCOPE = scope
+    res = HC.call("interconnect.setFeatureSetting", {
+        "key": "accountScope", "value": scope}, timeout=6)
+    if res.get("_error"):
+        # 热更新失败不算保存失败：env 已落盘，下次 core 启动按新值初始化。
+        write_user_error("账号范围已保存，但 HC 热更新失败：%s" % res.get("_error"))
     return True, ""
 
 
@@ -1407,6 +1456,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/config":
             return self._json({"version": VERSION, "port": PORT,
                                "receive_dir": RECEIVE_DIR,
+                               "account_scope": ACCOUNT_SCOPE,
                                "default_receive_dir": DEFAULT_RECEIVE_DIR,
                                "mixplay_port": int(MIXPLAY_PORT),
                                "mixplay_bind": "127.0.0.1", "web_bind": WEB_BIND,
@@ -1549,6 +1599,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "receive_dir": str(data.get("receive_dir")).strip(),
                                "message": "接收目录已保存并热更新（旧文件不搬迁）"})
+        if p == ACCOUNT_SCOPE_SETTING:
+            data = self._body_json()
+            ok, err = save_account_scope(str(data.get("account_scope") or ""))
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            return self._json({"ok": True, "account_scope": ACCOUNT_SCOPE,
+                               "message": "账号范围已保存：" + ACCOUNT_SCOPE_LABELS.get(ACCOUNT_SCOPE, ACCOUNT_SCOPE)})
         return self._json({"error": "unknown api"}, 404)
 
 

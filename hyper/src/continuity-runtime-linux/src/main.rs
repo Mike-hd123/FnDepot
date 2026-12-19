@@ -223,7 +223,9 @@ impl RuntimeState {
                     "selected": selected,
                     "sameAccount": d.same_account,
                     "history": true,
-                    "interconnectEligible": d.same_account,
+                    // 账号范围放开到「附近所有设备」时，不同账号的对端依然可以互传文件，
+                    // 只是剪贴板/镜像/键鼠等仅同账号能力由下面的 capabilities 收敛掉。
+                    "interconnectEligible": d.online && d.can_share,
                     "connectionState": if d.online { "connected" } else { "offline" },
                     "modelCode": d.device_type,
                     "modelName": d.model_name,
@@ -671,7 +673,7 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                                             device_type: dev_type.into(),
                                             addr,
                                             online: true,
-                                            same_account: true,
+                                            same_account: peer.same_account,
                                             can_share: peer.can_share_files(),
                                             model_name: fm.clone(),
                                         };
@@ -1630,6 +1632,8 @@ fn handle_rpc(
                     "screenMirroringAudioEnabled": true,
                     "wirelessMirrorProfile": profile,
                     "crossDeviceClipboardEnabled": true,
+                    "accountScope": mi_continuity_linux::handshake::account_scope_name(
+                        mi_continuity_linux::handshake::account_scope()),
                     "networkCollaborationEnabled": false,
                     "keyboardMouseShareEnabled": false
                 }
@@ -1672,6 +1676,26 @@ fn handle_rpc(
                 return Ok(json!({
                     "accepted": false,
                     "reason": "Missing wirelessMirrorProfile value"
+                }));
+            }
+            // 账号范围：same（默认）/ all / off。落盘由控制台写 $VAR/env，这里只热更新。
+            if key == "accountScope" {
+                if let Some(val) = params.get("value") {
+                    let raw = match val {
+                        Value::String(s) => s.clone(),
+                        Value::Bool(b) => (if *b { "all" } else { "same" }).to_owned(),
+                        other => other.to_string(),
+                    };
+                    let scope = mi_continuity_linux::handshake::parse_account_scope(&raw);
+                    mi_continuity_linux::handshake::set_account_scope(scope);
+                    return Ok(json!({
+                        "accepted": true,
+                        "accountScope": mi_continuity_linux::handshake::account_scope_name(scope)
+                    }));
+                }
+                return Ok(json!({
+                    "accepted": false,
+                    "reason": "Missing accountScope value"
                 }));
             }
             Ok(json!({ "accepted": true }))
@@ -1909,6 +1933,25 @@ fn main() {
     let _ = std::fs::create_dir_all(&ddir);
     let dl_dir = default_download_dir();
     let _ = std::fs::create_dir_all(&dl_dir);
+
+    // 互传账号范围：same（默认）/ all / off，与手机端「可发现范围」三档一致。
+    let scope_raw = std::env::var("ACCOUNT_SCOPE").ok().or_else(|| {
+        // 兼容早期只写了布尔开关的配置。
+        match std::env::var("ALLOW_DIFFERENT_ACCOUNT").as_deref() {
+            Ok("1") | Ok("true") | Ok("yes") | Ok("on") => Some("all".to_owned()),
+            _ => None,
+        }
+    });
+    let scope = scope_raw
+        .as_deref()
+        .map(mi_continuity_linux::handshake::parse_account_scope)
+        .unwrap_or(mi_continuity_linux::handshake::SCOPE_SAME_ACCOUNT);
+    mi_continuity_linux::handshake::set_account_scope(scope);
+    eprintln!(
+        "[Continuity] account scope: {}",
+        mi_continuity_linux::handshake::account_scope_name(scope)
+    );
+
     mi_continuity_linux::scrcpy::warm_adb_server();
 
     eprintln!("[Continuity] Starting mi-continuity-linux, socket={sock_path}");

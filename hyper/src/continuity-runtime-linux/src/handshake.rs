@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -26,6 +26,38 @@ pub struct SessionConfig {
     pub receive_dir: PathBuf,
     pub session: account::Session,
     pub mitalk_id: Option<String>,
+}
+
+/// 互传账号范围（对应手机端「可发现范围」的三档）。
+pub const SCOPE_SAME_ACCOUNT: u8 = 0;
+pub const SCOPE_ALL_DEVICES: u8 = 1;
+pub const SCOPE_OFF: u8 = 2;
+
+/// 默认「同账号」：证书里的账号指纹必须与本机 user_id 一致，否则握手直接失败。
+static ACCOUNT_SCOPE: AtomicU8 = AtomicU8::new(SCOPE_SAME_ACCOUNT);
+
+pub fn set_account_scope(scope: u8) {
+    ACCOUNT_SCOPE.store(scope, Ordering::Relaxed);
+}
+
+pub fn account_scope() -> u8 {
+    ACCOUNT_SCOPE.load(Ordering::Relaxed)
+}
+
+pub fn account_scope_name(scope: u8) -> &'static str {
+    match scope {
+        SCOPE_ALL_DEVICES => "all",
+        SCOPE_OFF => "off",
+        _ => "same",
+    }
+}
+
+pub fn parse_account_scope(value: &str) -> u8 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "all" | "all_devices" | "everyone" | "nearby" | "1" | "true" => SCOPE_ALL_DEVICES,
+        "off" | "disabled" | "none" | "closed" | "2" => SCOPE_OFF,
+        _ => SCOPE_SAME_ACCOUNT,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -165,7 +197,7 @@ fn verify_credential(
     peer_type: u64,
     server_public: &[u8],
     client_public: &[u8],
-) -> anyhow::Result<p256::ecdsa::VerifyingKey> {
+) -> anyhow::Result<(p256::ecdsa::VerifyingKey, bool)> {
     use p256::ecdsa::{Signature, signature::Verifier};
     use x509_cert::der::{Decode, DecodePem, Encode};
     let cert = x509_cert::Certificate::from_der(nested(credential, &[1])?)?;
@@ -217,16 +249,22 @@ fn verify_credential(
     anyhow::ensure!((4..=128).contains(&did.len()), "Invalid certificate DID");
     let expected_hash =
         URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}{uid}", parts[2]).as_bytes()));
-    anyhow::ensure!(
-        parts[1] == expected_hash,
-        "Peer certificate belongs to a different account"
-    );
+    let same_account = parts[1] == expected_hash;
+    match account_scope() {
+        SCOPE_OFF => anyhow::bail!("Interconnect is disabled by account scope"),
+        // 「附近所有设备」：不同账号也放行，但下游按 same_account=false 收敛能力。
+        SCOPE_ALL_DEVICES => {}
+        _ => anyhow::ensure!(
+            parts[1] == expected_hash,
+            "Peer certificate belongs to a different account"
+        ),
+    }
     let mut signed = server_public.to_vec();
     signed.extend(client_public);
     certificate_key(&cert)?
         .verify(&signed, &Signature::from_der(nested(credential, &[2])?)?)
         .map_err(|_| anyhow::anyhow!("Peer ephemeral-key signature verification failed"))?;
-    certificate_key(&cert)
+    Ok((certificate_key(&cert)?, same_account))
 }
 
 fn verify_finished(
@@ -273,7 +311,7 @@ fn client_finished(
     secret: &SecretKey,
     reply: &[u8],
     info: &[u8],
-) -> anyhow::Result<(Vec<u8>, p256::ecdsa::VerifyingKey)> {
+) -> anyhow::Result<(Vec<u8>, p256::ecdsa::VerifyingKey, bool)> {
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
     use x509_cert::der::{DecodePem, Encode};
     let notify = nested(reply, &[2, 1, 5, 7, 2, 6, 3])?;
@@ -287,7 +325,7 @@ fn client_finished(
         .decrypt(Nonce::from_slice(&encrypted[..12]), &encrypted[12..])
         .map_err(|_| anyhow::anyhow!("Peer credential GCM verification failed"))?;
     let client_public = secret.public_key().to_encoded_point(false);
-    let peer_key = verify_credential(
+    let (peer_key, peer_same_account) = verify_credential(
         &credential,
         &std::fs::read(cfg.data_dir.join("lv2-cert.pem"))?,
         &cfg.session.user_id,
@@ -328,7 +366,11 @@ fn client_finished(
     logical.extend(integer(2, number(incoming, 1)?));
     logical.extend(integer(3, number(incoming, 3)?));
     logical.extend(message(5, &inner));
-    Ok((frame(17, &message(2, &message(1, &logical)))?, peer_key))
+    Ok((
+        frame(17, &message(2, &message(1, &logical)))?,
+        peer_key,
+        peer_same_account,
+    ))
 }
 
 fn client_hello(public_key: &[u8], random: &[u8; 32]) -> Vec<u8> {
@@ -475,6 +517,8 @@ pub fn sync_target(
     let mut authenticated = false;
     let mut active_key = None;
     let mut peer_key = None;
+    // 对端证书的账号指纹是否与本机一致；「附近所有设备」下会因对端不同账号而为 false。
+    let mut same_account = true;
     let mut network_ready = false;
 
     let mut file_connection: Option<(u8, u32)> = None;
@@ -686,7 +730,7 @@ pub fn sync_target(
             info = Some(device.to_vec());
         }
         if !finished_sent && nested(&reply[4..], &[2, 1, 5, 7, 2, 6, 3]).is_ok() {
-            let (finished, verified_peer) = client_finished(
+            let (finished, verified_peer, peer_same_account) = client_finished(
                 cfg,
                 &identity,
                 &key,
@@ -695,6 +739,7 @@ pub fn sync_target(
                     .ok_or_else(|| anyhow::anyhow!("Missing peer device info"))?,
             )?;
             peer_key = Some(verified_peer);
+            same_account = peer_same_account;
             transport.send(&finished)?;
             finished_sent = true;
             server_notify = Some(reply[4..].to_vec());
@@ -964,7 +1009,10 @@ pub fn sync_target(
                         .unwrap()
                         .decrypt(Nonce::from_slice(&reply[6..18]), &reply[18..])
                         .map_err(|_| anyhow::anyhow!("Networking payload auth failed"))?;
-                    if let Some(peer) = crate::networking::peer(&plaintext) {
+                    if let Some(mut peer) = crate::networking::peer(&plaintext) {
+                        // 账号范围「附近所有设备」时，不同账号的对端也会走到这里；
+                        // 把真实结论带给上层，剪贴板/镜像等仅同账号能力据此收敛。
+                        peer.same_account = same_account;
                         let summary: Vec<String> = peer
                             .services
                             .iter()
