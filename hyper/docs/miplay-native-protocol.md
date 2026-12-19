@@ -272,3 +272,75 @@ stderr 显示 mDNS socket 绑定 5353 与 4 个网卡。
 
 > 在 1–8 完成之前，`docs/miplay-native-protocol.md` 中标记为 ❓ 的条目一律保持「未验证」，
 > 不得据字段名推断语义。
+
+---
+
+## 7. 真机取样结果（2026-12-19 20:05–20:10，第 6 节 1–2 步已执行）
+
+取样方式：临时启动备份的第三方 bridge（`/vol2/1000/workspace/.backup/mixplay-venv-20261219`，
+仅本机自用、不再分发），手机 K60 Pro（192.168.5.192）投流 56 秒，
+bridge 侧 PCM 接收端收到 **9,882,152 字节**（48 kHz/16-bit/stereo ≈ 51 秒音频）。
+日志 `/vol2/1000/workspace/miplay-sample/bridge.log`，抓包 `capture.pcap`（3.3 MB）。
+
+### 7.1 结论：第 2.6 节的三处假设被推翻
+
+| 项 | 文档原假设 | 实测 |
+|---|---|---|
+| 媒体加密 | 需 AES-CBC 解密，`media AES key` 来源未知 | **`encrypted_media_expected: false`，媒体未加密** |
+| 采样率 | 44.1 kHz（照抄旧 bridge 的 PCM 上行参数） | **48 000 Hz**，AAC-LC，2 声道 |
+| 传输 | KCP/UDP 逻辑帧 + `com.milink.service:smartplay` | **RTP over MPEG-TS over TCP**（`rtp_mpegts_tcp`） |
+
+即：`SetMirrorKey` 与 media AES-CBC 这两块（文档原估 4.5–7 人日、且都标为阻塞）
+在本次投流路径上**不存在**。RTP 时钟 90 kHz，每 250 ms 回一次延迟反馈。
+
+### 7.2 握手四阶段（`interconnect_stage`）
+
+| 阶段 | 含义 | 附加字段 |
+|---|---|---|
+| `transport_connected` | TCP 已连（手机 :47350 → NAS） | `playable:false` |
+| `identity_exchanged` | 身份交换完成 | `account_bound:false`、`identity_provenance:"local_system"` |
+| `capabilities_exchanged` | 能力协商完成 | — |
+| `media_session_established` | 媒体会话建立 | `route_acceptance:"source_open_command"`、`media_generation:1`、`playable:true` |
+
+`account_bound:false` 说明本次是**本地未登录身份**（`identity_mode:"local_unlogged"`）也能完成投流。
+
+### 7.3 加密套件协商：明文，命令 0/1
+
+第一对报文是**明文 JSON**，帧结构 `len(1) + service(3) + body_len(4 LE) + 0x78 + body`：
+
+- 手机 → NAS，service=`cmd`，command_id=0
+  ```json
+  {"aesIvTypes":"3","aesKeyTypes":"3","authAlgorithmTypes":"7","authKeyType":"1","integrityTypes":"1"}
+  ```
+- NAS → 手机，service=`ack`，command_id=1
+  ```json
+  {"aesIvType":"2","aesKeyType":"1","authAlgorithmType":"4","authKeyType":"1","integrityType":"1","result":"0"}
+  ```
+
+原始 wire（手机侧）：
+`03636d641e000000787b0a092261657349765479706573223a202233222c...200a`
+
+⇒ 加密参数在**能力协商阶段以明文协商**，不从 RTSP 传递，也不需要额外证书。
+协商之后 command_id ≥ 2 全部 `encrypted:true`。
+
+### 7.4 命令编号规律
+
+请求/应答成对，手机侧 `id` 与 NAS 侧 `id` 相差 1（in 偶数、out 奇数）。本次投流 56 秒内计数：
+
+| in | out | 次数 | 推测 |
+|---|---|---|---|
+| 6 | 7 | 674 | 心跳（≈100 ms） |
+| 86 | 87 | 95 | 周期状态（≈590 ms） |
+| 26 | 27 | 21 | — |
+| 18 / 12 | 19 / 13 | 6 / 6 | — |
+| 4 | 5 | 4 | — |
+| 0 / 2 / 30 / 52 / 54 / 88 | 1 / 3 / 31 / 53 / 55 / 89 | 1–12 | 握手与能力 |
+
+### 7.5 其它实测字段
+
+- `source_info`：`sourceName:"K60 Pro"`、`mSourceBtMac:FBB3A3496FB345E6863F9418F796FD07`
+- `play_source`：`ref_channel:"controlcenter"`、`ref_content:"music_qq"`、`ref_function:"single_room"`
+- `presentation_clock_updated`：`time_offset_us:1196280454`
+- `latency_feedback_started`：`rtp_clock_hz:90000`、`interval_ms:250`、`arrival_residual_ms:19.9`
+- `media_key_selected`：`encrypted_media_expected:false`、`key_fingerprint:null`、`key_session_id:null`
+- `audio_format`：`codec:"AAC-LC"`、`sample_rate:48000`、`channels:2`、`transport:"RTP/MP2T/TCP"`
