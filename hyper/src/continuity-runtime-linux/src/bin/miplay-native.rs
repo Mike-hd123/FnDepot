@@ -1233,6 +1233,26 @@ fn serve_one_connection(
                     match hostport.parse::<std::net::SocketAddrV4>() {
                         Ok(addr) => {
                             emit("wfd_open", json!({"url": text, "addr": addr.to_string()}));
+                            // HyperOS 只有消费过一条加密的空 mediaInfoEx 才会安装
+                            // reverse-control / 元数据回调；不发就一直停在「连接中」，
+                            // 约 30 秒后自己发 wfd_trigger_method: TEARDOWN 收摊。
+                            // 参考 miair-play control.rs open()：Open 的应答就是这条 NOTIFY。
+                            if let Some(c) = cipher_out.as_mut() {
+                                if let Ok(env) = c.seal(MEDIA_INFO_EX) {
+                                    let wire = outer::encode(
+                                        34,
+                                        outer::outer_type_for(34),
+                                        notify_seq,
+                                        &env,
+                                    )?;
+                                    notify_seq = notify_seq.wrapping_add(1);
+                                    stream.write_all(&wire)?;
+                                    emit(
+                                        "serve_notify",
+                                        json!({"cid": 34, "label": "mediaInfoEx", "note": "on-open"}),
+                                    );
+                                }
+                            }
                             let local_ip = media.local_ip;
                             let pcm = media.pcm;
                             let alsa = media.alsa.clone();
