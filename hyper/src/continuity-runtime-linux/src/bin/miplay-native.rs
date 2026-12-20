@@ -1025,6 +1025,12 @@ fn serve_one_connection(
                     "sealed": sealed,
                     "inner_len": inner.len(),
                     "inner_text": if printable { inner_text.chars().take(400).collect::<String>() } else { String::new() },
+                    // 二进制内层（媒体帧等）也要能看到前 64 字节，否则只能干瞪眼。
+                    "inner_hex": if printable || inner.is_empty() {
+                        String::new()
+                    } else {
+                        inner.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>()
+                    },
                     "stage": format!("{:?}", hs.stage()),
                 }),
             );

@@ -269,7 +269,9 @@ async def _serve_async(args: argparse.Namespace) -> int:
                     stray = (list(selected) if selected is not None
                              else [t.did for t in cfg.targets if t.enabled and t.did])
                     now = time.monotonic()
-                    if stray and now - last_stray >= 5.0:
+                    # 20 秒一轮就够：音箱重连是每 2~4.5 秒一次，停得太勤只会
+                    # 把小米云 API 打满，还会和正在进行的推流抢控制权。
+                    if stray and now - last_stray >= 20.0:
                         last_stray = now
                         for did in stray:
                             # 小米云偶尔会卡住"播放中"且 stop 无效，别无限重试：
@@ -280,7 +282,11 @@ async def _serve_async(args: argparse.Namespace) -> int:
                             try:
                                 if await xiaomi.stop_if_ours(did):
                                     LOG.info("speaker %s stray stop (no pcm)", did)
-                                    stray_tries[did] = 0
+                                    # 停掉之后音箱还会自己重连我们的流，所以「成功」
+                                    # 也要计数：连续 6 轮都压不住就退避 10 分钟。
+                                    stray_tries[did] = stray_tries.get(did, 0) + 1
+                                    if stray_tries[did] >= 6:
+                                        stray_backoff[did] = now
                                     continue
                             except Exception as exc:
                                 LOG.warning("speaker %s stray stop failed: %s", did, exc)

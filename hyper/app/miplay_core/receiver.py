@@ -105,6 +105,38 @@ def resolve_alsa_device(configured: str) -> str:
     return dev or default_alsa_device()
 
 
+# 诊断事件：控制通道握手/认证、WFD 协商、媒体通道这些"看不到就猜"的环节，
+# 统一按 INFO 打到应用日志里，排查时不用再临时加日志重跑。
+_DIAG_EVENTS = {
+    "serve_peer", "serve_key", "serve_frame", "serve_reply", "serve_auth",
+    "serve_auth_error", "serve_secure_channel", "serve_conn_error",
+    "wfd_open", "wfd_error", "wfd_open_bad_addr", "wfd_start", "wfd_eof",
+    "wfd_setup", "wfd_playing", "wfd_reply", "wfd_video_latency",
+    "media_listening", "wfd_interleaved",
+    "wfd_response", "wfd_play", "media_connected", "media_eof", "media_error",
+    "media_done", "media_rtsp",
+    "media_channel_open", "media_channel_closed", "stream_started",
+    "stream_stopped", "advertise_error",
+}
+
+
+def _diag_brief(event: dict) -> str:
+    keep = ("cid", "sealed", "count", "len", "stage", "handled", "url", "error",
+            "addr", "note", "peer", "from", "service", "image_port", "multi_port",
+            "session", "rtp_packets", "ts_bytes", "pcm_bytes", "adts_bytes")
+    parts = []
+    for key in keep:
+        if key in event and event[key] not in (None, "", []):
+            parts.append("%s=%s" % (key, event[key]))
+    inner_hex = event.get("inner_hex")
+    if inner_hex:
+        parts.append("hex=%s" % str(inner_hex)[:96])
+    inner = event.get("inner_text")
+    if inner:
+        parts.append("inner=%r" % str(inner)[:120])
+    return " ".join(parts)
+
+
 class MiPlayReceiver:
     """Start/stop the bridge and stream its PCM into ``on_audio_frame``."""
 
@@ -281,6 +313,7 @@ class MiPlayReceiver:
             except Exception:
                 pass
 
+
     async def _read_stdout(self) -> None:
         if not self._proc or not self._proc.stdout:
             return
@@ -306,6 +339,8 @@ class MiPlayReceiver:
                     log.error("miplay-bridge: %s", self._last_error)
                 elif name == "bridge_ready":
                     log.info("miplay-bridge ready: %s", event.get("name", self.cfg.device_name))
+                elif name in _DIAG_EVENTS:
+                    log.info("bridge %s %s", name, _diag_brief(event))
                 if self.on_event:
                     self.on_event(event)
             except asyncio.CancelledError:
