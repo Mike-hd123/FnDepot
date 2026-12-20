@@ -111,7 +111,7 @@ _DIAG_EVENTS = {
     "serve_peer", "serve_key", "serve_frame", "serve_reply", "serve_auth",
     "serve_auth_error", "serve_secure_channel", "serve_conn_error",
     "wfd_open", "wfd_error", "wfd_open_bad_addr", "wfd_start", "wfd_eof",
-    "wfd_setup", "wfd_playing", "wfd_reply", "wfd_video_latency", "timer_endpoint", "timer_sync", "timer_bind_error",
+    "wfd_setup", "wfd_playing", "wfd_reply", "wfd_video_latency", "timer_endpoint", "timer_sync", "timer_bind_error", "timer_endpoint_bad",
     "media_listening", "wfd_interleaved", "media_raw_rtp", "media_sink", "media_first_bytes",
     "wfd_response", "wfd_play", "media_connected", "media_eof", "media_error",
     "media_done", "media_rtsp", "media_stats", "media_decode_error", "volume",

@@ -225,11 +225,9 @@ const TIMER_PACKET_BYTES: usize = 40;
 const TIMER_SAMPLES_PER_ROUND: usize = 10;
 const TIMER_SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 
-fn parse_timer_endpoint(body: &str) -> Option<SocketAddr> {
-    let rest = body
-        .lines()
-        .find_map(|line| line.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("wfd_timer_server_port")).map(|(_, v)| v.trim()))?;
+fn parse_timer_endpoint(value: &str) -> Option<SocketAddr> {
     // 形如 `3232236992:46092`：前段是点分 IP 的 u32，后段是端口
+    let rest = value.trim();
     let (ip_part, port_part) = rest.rsplit_once(':')?;
     let raw: u32 = ip_part.trim().parse().ok()?;
     let port: u16 = port_part.trim().split_whitespace().next()?.parse().ok()?;
@@ -1072,10 +1070,32 @@ pub fn run_session(
                     // 手机在 SET_PARAMETER 里给出它的 UDP 时钟服务端口，
                     // 收到就去采样；没有这一步，手机侧的呈现时钟锁不上。
                     if !timer_started {
-                        if let Some(ep) = parse_timer_endpoint(&body_text) {
+                        // 真机把它放在手机发来的 OPTIONS **请求头**里
+                        // （`wfd_timer_server_port:3232236992:46092`），
+                        // 不是 body。两种位置都试一次。
+                        let raw = msg
+                            .header("wfd_timer_server_port")
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                body_text.lines().find_map(|line| {
+                                    line.split_once(':')
+                                        .filter(|(k, _)| {
+                                            k.trim().eq_ignore_ascii_case("wfd_timer_server_port")
+                                        })
+                                        .map(|(_, v)| v.trim().to_owned())
+                                })
+                            });
+                        if let Some(raw) = raw {
                             timer_started = true;
-                            emit("timer_endpoint", serde_json::json!({"server": ep.to_string()}));
-                            spawn_timer_sync(ep, local_ip, stop.clone());
+                            match parse_timer_endpoint(&raw) {
+                                Some(ep) => {
+                                    emit("timer_endpoint", serde_json::json!({"server": ep.to_string()}));
+                                    spawn_timer_sync(ep, local_ip, stop.clone());
+                                }
+                                None => {
+                                    emit("timer_endpoint_bad", serde_json::json!({"raw": raw}));
+                                }
+                            }
                         }
                     }
 
