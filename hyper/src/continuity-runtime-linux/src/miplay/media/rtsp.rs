@@ -204,10 +204,19 @@ pub fn build_play(phone_ip: Ipv4Addr, cseq: u32, session: &str) -> String {
 /// `SET_PARAMETER wfd_trigger_method: TEARDOWN` 收摊（实测 34~39 秒）。
 /// 按 RFC 2326，保活报文必须带 `Session` 头才算续命，所以这里单独发一条
 /// `OPTIONS *`，而不是给 VIDEO_LATENCY 加头（那条报文手机可能不认）。
-pub fn build_keepalive(cseq: u32, session: &str) -> String {
+/// 手机用 `wfd_trigger_method: TEARDOWN` 通知接收端主动收摊，
+/// 接收端要真的发一条 TEARDOWN 请求（RFC 2326），只回 200 是不完整的。
+pub fn build_teardown(cseq: u32, session: &str) -> String {
     format!(
-        "OPTIONS * RTSP/1.0\r\nUser-Agent: {RTSP_UA}\r\nCSeq: {cseq}\r\nSession: {session}\r\n\r\n"
+        "TEARDOWN rtsp://localhost/wfd1.0 RTSP/1.0\r\nUser-Agent: {RTSP_UA}\r\nCSeq: {cseq}\r\nSession: {session}\r\n\r\n"
     )
+}
+
+pub fn build_keepalive(cseq: u32, session: &str) -> String {
+    // 手机自己的保活就是这条（每 10 秒一次、无 body、无 Content-Type），
+    // 我们照抄。之前发 OPTIONS * 手机会认，但会顺带把整套协商重放一遍。
+    let _ = session;
+    format!("GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nUser-Agent: {RTSP_UA}\r\nCSeq: {cseq}\r\n\r\n")
 }
 
 pub fn build_ok(cseq: u32, extra: &[(&str, &str)], content_type: Option<&str>, body: &str) -> String {
@@ -1025,7 +1034,7 @@ pub fn run_session(
     let mut keepalive_cseq = 500u32;
     let keepalive_on = std::env::var("MIPLAY_RTSP_KEEPALIVE")
         .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(false);
+        .unwrap_or(true);
     let mut buf = vec![0u8; 32 * 1024];
 
     while !stop.load(Ordering::Relaxed) {
@@ -1165,9 +1174,24 @@ pub fn run_session(
                         }
                     }
 
+                    if method == "SET_PARAMETER"
+                        && msg.body_text().contains("wfd_trigger_method: TEARDOWN")
+                    {
+                        PLAY_STATE.store(0, Ordering::Relaxed);
+                        keepalive_cseq = keepalive_cseq.wrapping_add(1);
+                        if !session.is_empty() {
+                            let body = build_teardown(keepalive_cseq, &session);
+                            let _ = stream.write_all(body.as_bytes());
+                        }
+                        emit(
+                            "wfd_teardown",
+                            serde_json::json!({"session": session, "by": "trigger"}),
+                        );
+                        break;
+                    }
                     if method == "TEARDOWN" {
                         PLAY_STATE.store(0, Ordering::Relaxed);
-                        emit("wfd_teardown", serde_json::json!({"session": session}));
+                        emit("wfd_teardown", serde_json::json!({"session": session, "by": "request"}));
                         break;
                     }
                     if method == "OPTIONS" && !sent_options {
@@ -1191,7 +1215,9 @@ pub fn run_session(
                             start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
                         }
                     }
-                    if method == "SET_PARAMETER" && msg.body_text().contains("wfd_trigger_method") {
+                    if method == "SET_PARAMETER"
+                        && msg.body_text().contains("wfd_trigger_method: SETUP")
+                    {
                         sent_setup = true;
                         let body = build_setup(phone.ip().to_owned(), 2, image_port, multi_port);
                         stream.write_all(body.as_bytes())?;
@@ -1207,7 +1233,7 @@ pub fn run_session(
         // 做保活，本来就够。我们主动发 OPTIONS * 反而会让手机把整套协商
         // （GET_PARAMETER → wfd_type_encryp → trigger SETUP）重放一遍，
         // 5 秒一轮死循环，所以只在排障时用 MIPLAY_RTSP_KEEPALIVE=1 打开。
-        if keepalive_on && !session.is_empty() && last_keepalive.elapsed() >= Duration::from_secs(5) {
+        if keepalive_on && last_keepalive.elapsed() >= Duration::from_secs(10) {
             last_keepalive = Instant::now();
             keepalive_cseq = keepalive_cseq.wrapping_add(1);
             let body = build_keepalive(keepalive_cseq, &session);

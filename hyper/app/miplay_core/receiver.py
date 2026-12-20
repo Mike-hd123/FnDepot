@@ -128,7 +128,7 @@ def _diag_brief(event: dict) -> str:
             "addr", "note", "peer", "from", "service", "image_port", "multi_port",
             "session", "rtp_packets", "ts_bytes", "pcm_bytes", "adts_bytes",
             "method", "cseq", "body", "transport", "local", "pcm_addr", "pcm_connected", "pcm_addr_set",
-            "offset_us", "v6", "v6_note", "round", "bytes", "playing", "inner_len", "outer", "tries", "reason")
+            "offset_us", "v6", "v6_note", "round", "bytes", "playing", "inner_len", "outer", "tries", "reason", "latency_ms", "bitrate", "rtp", "by")
     parts = []
     for key in keep:
         if key in event and event[key] not in (None, "", []):
@@ -140,6 +140,32 @@ def _diag_brief(event: dict) -> str:
     if inner:
         parts.append("inner=%r" % str(inner)[:120])
     return " ".join(parts)
+
+
+def _record_dir() -> str:
+    return os.environ.get("MIKE_MIPLAY_RECORD_DIR", "/vol2/@appdata/mike-hyper/miplay-record")
+
+
+def _open_recording():
+    """把收到的 PCM 落盘：48k 立体声 s16le 裸流，方便事后确认到底收了多久。
+
+    只保留最近 6 个文件，避免一直投屏把盘塞满。
+    """
+    if os.environ.get("MIKE_MIPLAY_RECORD", "1") in ("0", "false", "off"):
+        return None
+    try:
+        d = _record_dir()
+        os.makedirs(d, exist_ok=True)
+        for name in sorted(os.listdir(d))[:-5]:
+            try:
+                os.unlink(os.path.join(d, name))
+            except OSError:
+                pass
+        path = os.path.join(d, "rec-%s.pcm" % time.strftime("%Y%m%d-%H%M%S"))
+        return path, open(path, "wb", buffering=0)
+    except Exception as exc:
+        log.warning("录制失败: %s", exc)
+        return None
 
 
 class MiPlayReceiver:
@@ -272,6 +298,9 @@ class MiPlayReceiver:
         peer = writer.get_extra_info("peername")
         log.info("miplay-bridge PCM connected from %s", peer)
         self._connected = True
+        rec = _open_recording()
+        if rec:
+            log.info("录制收到的 PCM → %s", rec[0])
         try:
             while self._running:
                 chunk = await reader.read(self.cfg.pcm_chunk_bytes)
@@ -280,6 +309,11 @@ class MiPlayReceiver:
                 self._bytes += len(chunk)
                 self._frames += 1
                 self._last_frame_at = time.monotonic()
+                if rec:
+                    try:
+                        rec[1].write(chunk)
+                    except Exception:
+                        pass
                 if self.on_audio_frame:
                     self.on_audio_frame(chunk)
                 self._broadcast(chunk)
