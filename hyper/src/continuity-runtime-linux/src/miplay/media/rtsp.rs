@@ -27,7 +27,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -359,6 +359,11 @@ pub fn build_video_latency(
 /// 手机时钟相对本机时钟的偏移（µs），由 UDP 采样得出。
 pub static TIMER_OFFSET_US: AtomicI64 = AtomicI64::new(0);
 pub static TIMER_RTT_US: AtomicI64 = AtomicI64::new(0);
+
+/// 当前播放状态，取值跟真机 mediaState.playState 一致：
+/// 0=空闲/停止，2=播放中。手机 250ms 一次 getState，之前这里恒为 0，
+/// 等于一直告诉手机「没在播」。
+pub static PLAY_STATE: AtomicU32 = AtomicU32::new(0);
 
 pub static MEDIA_RTP_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static MEDIA_TS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -766,6 +771,12 @@ pub fn run_media_channel(
     let mut listener: Option<ReservedPort> = Some(sock);
     let mut sink: Option<MediaSink> = None;
     let _ = phone;
+    // 手机推完一段就换连接，所以 EOF 要重连；但投屏结束后手机不会再连，
+    // 之前的写法会永远 200ms 一次重试、并且一直握着 sink（ffmpeg 子进程 +
+    // ALSA 输出），表现就是「断开后偶尔还出声音」+ 一堆僵尸 ffmpeg。
+    // 这里给重连设上限：连续 25 次连不上（约 5 秒）就收摊。
+    let mut connect_failures: u32 = 0;
+    let mut empty_reconnects: u32 = 0;
     loop {
     if listener.is_none() {
         listener = Some(reserve_port(local_ip)?);
@@ -783,13 +794,21 @@ pub fn run_media_channel(
         Ok(v) => v,
         Err(e) => {
             emit("media_connect_failed", serde_json::json!({"error": e.to_string()}));
-            if stop.load(Ordering::Relaxed) {
+            connect_failures += 1;
+            if stop.load(Ordering::Relaxed) || connect_failures >= 25 {
+                if connect_failures >= 25 {
+                    emit(
+                        "media_abandoned",
+                        serde_json::json!({"reason": "reconnect timeout", "tries": connect_failures}),
+                    );
+                }
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
     };
+    connect_failures = 0;
     let local = format!("source_port={local_port}");
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
@@ -915,12 +934,21 @@ pub fn run_media_channel(
         }),
     );
     // 正常 EOF 就重连下一条媒体通道（手机每段大约 1 秒就换连接），
-    // 只有被要求停止或异常才退出。
-    if stop.load(Ordering::Relaxed) || !eof {
+    // 只有被要求停止或异常才退出。连着两段一个字节都没收到，说明投屏已经
+    // 结束了，没必要继续空转。
+    if read_bytes == 0 {
+        empty_reconnects += 1;
+    } else {
+        empty_reconnects = 0;
+    }
+    if stop.load(Ordering::Relaxed) || !eof || empty_reconnects >= 2 {
         break;
     }
     std::thread::sleep(Duration::from_millis(80));
     }
+    // 显式收摊：drop 会 kill 并 wait ffmpeg 子进程，顺带停掉 ALSA 输出，
+    // 否则投屏断开后还留着解码器和声卡在跑（听感上就是"偶尔还出声音"）。
+    drop(sink);
     Ok(())
 }
 
@@ -1056,6 +1084,7 @@ pub fn run_session(
                         } else if msg.is_ok() && cseq == 3 {
                             if !playing {
                                 playing = true;
+                                PLAY_STATE.store(2, Ordering::Relaxed);
                                 if let Some(sock) = media_sock.take() {
                                     start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
                                 }
@@ -1137,6 +1166,7 @@ pub fn run_session(
                     }
 
                     if method == "TEARDOWN" {
+                        PLAY_STATE.store(0, Ordering::Relaxed);
                         emit("wfd_teardown", serde_json::json!({"session": session}));
                         break;
                     }

@@ -52,7 +52,7 @@ pub fn media_info_reply() -> Value {
 /// `getState`（cid 22 / outer 4）的应答 body。
 pub fn state_reply() -> Value {
     json!({
-        "mediaState": { "playState": 0 }
+        "mediaState": { "playState": crate::miplay::media::rtsp::PLAY_STATE.load(std::sync::atomic::Ordering::Relaxed) }
     })
 }
 

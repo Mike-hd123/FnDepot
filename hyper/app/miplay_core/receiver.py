@@ -128,7 +128,7 @@ def _diag_brief(event: dict) -> str:
             "addr", "note", "peer", "from", "service", "image_port", "multi_port",
             "session", "rtp_packets", "ts_bytes", "pcm_bytes", "adts_bytes",
             "method", "cseq", "body", "transport", "local", "pcm_addr", "pcm_connected", "pcm_addr_set",
-            "offset_us", "v6", "v6_note", "round", "bytes", "playing")
+            "offset_us", "v6", "v6_note", "round", "bytes", "playing", "inner_len", "outer", "tries", "reason")
     parts = []
     for key in keep:
         if key in event and event[key] not in (None, "", []):
