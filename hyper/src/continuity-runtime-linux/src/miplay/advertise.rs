@@ -145,7 +145,9 @@ pub fn build_app_data(lyra_instance: &str, name: &str) -> anyhow::Result<Vec<u8>
         }
     }
     if !shown.is_empty() {
-        data.push(0x02 | 0x10); // tag 2, wire type 2
+        // 注意：这里的 TLV 是「kind 字节 + len 字节」，kind 不带 protobuf wire-type 位。
+        // 写成 0x12（tag2|wire2）手机就解析不到，名字依旧是空白。
+        data.push(0x02); // tag 2 (model)
         data.push(shown.len() as u8);
         data.extend_from_slice(&shown);
     }
