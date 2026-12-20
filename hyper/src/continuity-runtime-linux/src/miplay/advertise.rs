@@ -121,8 +121,22 @@ pub fn build_app_data(lyra_instance: &str, name: &str) -> anyhow::Result<Vec<u8>
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>()?;
-    // 设备名就嵌在这段 AppData 里（手机列表显示的名字取的是这里，不是 mDNS 的
-    // instance 标签）；之前没带名字，所以列表里是空白项。
+    let mut data = vec![
+        0x00, 0x11, // flags
+        0x14, // device_type
+    ];
+    data.extend_from_slice(&device_id); // bytes 3..7
+    data.extend_from_slice(&[0x35, 0x78]); // flags&1: two skipped bytes
+    data.extend_from_slice(&[0x00, 0x05, 0x19, 0x04, 0x13, 0x00, 0x03]); // tag 0
+    data.extend_from_slice(&[
+        0x0a, 0x03, 0x01, // tag 10 (connection), f=1
+        (CAPTURED_KCP_PORT >> 8) as u8,
+        CAPTURED_KCP_PORT as u8,
+    ]);
+    data.extend_from_slice(&[0x01, 0x01, 0x20]); // tag 1
+    data.extend_from_slice(&[0x23, 0x00]); // tag 0x23, empty
+    data.extend_from_slice(&[0x23, 0x02, 0x26, 0x00]); // tag 0x23, len 2
+    // tag 2 = model（手机列表里显示的名字就是它；之前没写所以是空白）
     let mut shown = name.trim().as_bytes().to_vec();
     while shown.len() > 63 {
         shown.pop();
@@ -130,19 +144,11 @@ pub fn build_app_data(lyra_instance: &str, name: &str) -> anyhow::Result<Vec<u8>
             shown.pop();
         }
     }
-    let mut data = vec![0x00, 0x40, 0x14]; // flags + device_type(display_speaker)
-    data.extend_from_slice(&device_id);
-    data.extend_from_slice(&[0x00, 0x05, 0x19, 0x24]);
-    data.extend_from_slice(&[
-        0x10, 0x01, 0x03, // 嵌套头
-        0x0a, 0x03, 0x01, // tag 10（连接），f=1
-        (CAPTURED_KCP_PORT >> 8) as u8,
-        CAPTURED_KCP_PORT as u8,
-        0x01, 0x01, 0x80, 0x02,
-    ]);
-    data.push(shown.len() as u8);
-    data.extend_from_slice(&shown);
-    data.extend_from_slice(&[0x25, 0x01, 0x03]);
+    if !shown.is_empty() {
+        data.push(0x02 | 0x10); // tag 2, wire type 2
+        data.push(shown.len() as u8);
+        data.extend_from_slice(&shown);
+    }
     Ok(data)
 }
 
