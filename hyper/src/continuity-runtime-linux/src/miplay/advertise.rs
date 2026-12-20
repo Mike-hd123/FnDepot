@@ -111,7 +111,7 @@ fn push_txt(pkt: &mut Vec<u8>, owner: &str, entries: &[String]) -> anyhow::Resul
 
 /// Build the 30-byte Xiaomi `AppData` blob from an 8-hex-digit Lyra instance
 /// id, following exactly the layout documented in the task brief.
-pub fn build_app_data(lyra_instance: &str) -> anyhow::Result<Vec<u8>> {
+pub fn build_app_data(lyra_instance: &str, name: &str) -> anyhow::Result<Vec<u8>> {
     let hex = lyra_instance.trim();
     ensure!(
         hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -121,29 +121,35 @@ pub fn build_app_data(lyra_instance: &str) -> anyhow::Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut data = vec![
-        0x00, 0x11, // flags
-        0x14, // device_type
-    ];
-    data.extend_from_slice(&device_id); // bytes 3..7
-    data.extend_from_slice(&[0x35, 0x78]); // flags&1: two skipped bytes
-    data.extend_from_slice(&[0x00, 0x05, 0x19, 0x04, 0x13, 0x00, 0x03]); // tag 0
+    // 设备名就嵌在这段 AppData 里（手机列表显示的名字取的是这里，不是 mDNS 的
+    // instance 标签）；之前没带名字，所以列表里是空白项。
+    let mut shown = name.trim().as_bytes().to_vec();
+    while shown.len() > 63 {
+        shown.pop();
+        while std::str::from_utf8(&shown).is_err() {
+            shown.pop();
+        }
+    }
+    let mut data = vec![0x00, 0x40, 0x14]; // flags + device_type(display_speaker)
+    data.extend_from_slice(&device_id);
+    data.extend_from_slice(&[0x00, 0x05, 0x19, 0x24]);
     data.extend_from_slice(&[
-        0x0a, 0x03, 0x01, // tag 10 (connection), f=1
+        0x10, 0x01, 0x03, // 嵌套头
+        0x0a, 0x03, 0x01, // tag 10（连接），f=1
         (CAPTURED_KCP_PORT >> 8) as u8,
         CAPTURED_KCP_PORT as u8,
+        0x01, 0x01, 0x80, 0x02,
     ]);
-    data.extend_from_slice(&[0x01, 0x01, 0x20]); // tag 1
-    data.extend_from_slice(&[0x23, 0x00]); // tag 0x23, empty
-    data.extend_from_slice(&[0x23, 0x02, 0x26, 0x00]); // tag 0x23, len 2
-    ensure!(data.len() == 30, "AppData must be 30 bytes, got {}", data.len());
+    data.push(shown.len() as u8);
+    data.extend_from_slice(&shown);
+    data.extend_from_slice(&[0x25, 0x01, 0x03]);
     Ok(data)
 }
 
 /// `_lyra-mdns._udp.local` response: 4 answers, full (uncompressed) names.
-pub fn build_lyra_announce(ipv4: Ipv4Addr, lyra_instance: &str) -> anyhow::Result<Vec<u8>> {
+pub fn build_lyra_announce(ipv4: Ipv4Addr, lyra_instance: &str, name: &str) -> anyhow::Result<Vec<u8>> {
     let inst = lyra_instance.trim().to_ascii_uppercase();
-    let _ = build_app_data(&inst)?; // validate the hex up front
+    let _ = build_app_data(&inst, name)?; // validate the hex up front
     let instance_fqdn = format!("{inst}.{LYRA_SERVICE}");
     let host = format!("{inst}.local");
 
@@ -155,7 +161,7 @@ pub fn build_lyra_announce(ipv4: Ipv4Addr, lyra_instance: &str) -> anyhow::Resul
     srv.extend(encode_name(&host)?);
     push_record(&mut pkt, &instance_fqdn, TYPE_SRV, &srv)?;
 
-    let app_data = build_app_data(&inst)?;
+    let app_data = build_app_data(&inst, name)?;
     let txt = vec![
         format!("AppData={}", STANDARD.encode(&app_data)),
         "MediumType=256".to_owned(),
@@ -247,7 +253,7 @@ impl Advertiser {
             !ipv4.is_unspecified() && !ipv4.is_broadcast() && !ipv4.is_multicast(),
             "invalid advertise IP {ipv4}"
         );
-        let _ = build_app_data(lyra_instance)?;
+        let _ = build_app_data(lyra_instance, name)?;
         let socket = bind_mdns_socket(ipv4)?;
         Ok(Self {
             socket,
@@ -266,7 +272,7 @@ impl Advertiser {
     pub fn announce(&mut self) -> anyhow::Result<()> {
         // 账号范围设为「关闭」时不广播 lyra（互传）服务，但保留 mi-connect（MiPlay 接收）。
         let lyra_on = crate::handshake::account_scope() != crate::handshake::SCOPE_OFF;
-        let lyra = build_lyra_announce(self.ipv4, &self.lyra_instance)?;
+        let lyra = build_lyra_announce(self.ipv4, &self.lyra_instance, &self.name)?;
         let mi = build_mi_connect_announce(&self.name, &self.id_hash, &self.dev, self.ipv4)?;
         let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
         if lyra_on {
@@ -319,7 +325,7 @@ impl Advertiser {
                     continue;
                 }
                 let packet = if label == "lyra" {
-                    build_lyra_announce(self.ipv4, &self.lyra_instance)
+                    build_lyra_announce(self.ipv4, &self.lyra_instance, &self.name)
                 } else {
                     build_mi_connect_announce(&self.name, &self.id_hash, &self.dev, self.ipv4)
                 };
@@ -484,7 +490,7 @@ mod tests {
 
     #[test]
     fn app_data_uses_instance_hex_as_device_id() {
-        let data = build_app_data("deadbeef").unwrap();
+        let data = build_app_data("deadbeef", "MePro").unwrap();
         assert_eq!(data.len(), 30);
         assert_eq!(&data[3..7], &[0xde, 0xad, 0xbe, 0xef]);
         assert!(build_app_data("xyz").is_err());
