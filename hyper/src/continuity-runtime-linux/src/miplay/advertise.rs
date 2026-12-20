@@ -170,7 +170,12 @@ pub fn build_lyra_announce(ipv4: Ipv4Addr, lyra_instance: &str) -> anyhow::Resul
 /// `_mi-connect._udp.local` response: 1 answer + 3 additional records, same
 /// section layout as the reference capture.  All names are spelled out in
 /// full instead of using the capture's compression pointers.
-pub fn build_mi_connect_announce(name: &str, id_hash: &str, dev: &str) -> anyhow::Result<Vec<u8>> {
+pub fn build_mi_connect_announce(
+    name: &str,
+    id_hash: &str,
+    dev: &str,
+    ipv4: Ipv4Addr,
+) -> anyhow::Result<Vec<u8>> {
     let name = name.trim();
     let id_hash = id_hash.trim();
     ensure!(!name.is_empty() && name.len() <= 32, "invalid service name");
@@ -209,7 +214,7 @@ pub fn build_mi_connect_announce(name: &str, id_hash: &str, dev: &str) -> anyhow
     ];
     push_txt(&mut pkt, &instance_fqdn, &txt)?;
 
-    push_record(&mut pkt, &host, TYPE_A, &[0, 0, 0, 0])?;
+    push_record(&mut pkt, &host, TYPE_A, &ipv4.octets())?;
     ensure!(pkt.len() <= 1500, "mDNS packet too large: {}", pkt.len());
     Ok(pkt)
 }
@@ -262,7 +267,7 @@ impl Advertiser {
         // 账号范围设为「关闭」时不广播 lyra（互传）服务，但保留 mi-connect（MiPlay 接收）。
         let lyra_on = crate::handshake::account_scope() != crate::handshake::SCOPE_OFF;
         let lyra = build_lyra_announce(self.ipv4, &self.lyra_instance)?;
-        let mi = build_mi_connect_announce(&self.name, &self.id_hash, &self.dev)?;
+        let mi = build_mi_connect_announce(&self.name, &self.id_hash, &self.dev, self.ipv4)?;
         let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
         if lyra_on {
             self.socket.send_to(&lyra, dest).context("send lyra announce")?;
@@ -316,7 +321,7 @@ impl Advertiser {
                 let packet = if label == "lyra" {
                     build_lyra_announce(self.ipv4, &self.lyra_instance)
                 } else {
-                    build_mi_connect_announce(&self.name, &self.id_hash, &self.dev)
+                    build_mi_connect_announce(&self.name, &self.id_hash, &self.dev, self.ipv4)
                 };
                 if let Ok(packet) = packet {
                     if self.socket.send_to(&packet, from).is_ok() && !matched.contains(&label.to_owned()) {
@@ -389,7 +394,10 @@ fn bind_mdns_socket(ipv4: Ipv4Addr) -> anyhow::Result<UdpSocket> {
             return Err(io::Error::last_os_error().into());
         }
         let one: libc::c_int = 1;
-        for opt in [libc::SO_REUSEADDR, libc::SO_REUSEPORT] {
+        // 只开 SO_REUSEADDR：本机还有 avahi/core 等多个进程占 5353，
+        // 一旦用 SO_REUSEPORT，内核按四元组哈希把组播查询只投给其中一个 socket，
+        // 我们收不到手机的查询就永远应答不了（现象：列表里看不到设备）。
+        for opt in [libc::SO_REUSEADDR] {
             if libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,

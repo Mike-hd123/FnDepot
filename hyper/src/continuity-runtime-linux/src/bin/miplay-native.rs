@@ -556,6 +556,12 @@ fn run_receive(
     shutdown: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<&'static str> {
+    // 0. mDNS 广告先起来：手机会靠它发现 MePro，不能等到握手/媒体就绪才广播，
+    //    否则一旦没发现对端就整个模式退出，手机永远看不到这台设备。
+    if !args.no_advertise {
+        spawn_advertiser(args, shutdown.clone());
+    }
+
     // 1. Control channel on 8899: a real listener, not a placeholder.
     //    Occupied port -> error event + non-zero exit, never a silent fallback
     //    (same contract the proprietary bridge had).
@@ -643,10 +649,10 @@ fn run_receive(
         thread::sleep(Duration::from_millis(200));
     }
     if endpoints.is_empty() {
-        anyhow::bail!(
-            "no Lyra/MiPlay device discovered in {}s on _lyra-mdns._udp.local (expected-ip={})",
-            args.discovery_seconds,
-            args.expected_ip
+        // 没发现对端不能退出：mDNS 广告和媒体服务要一直活着，否则手机会看不到我们。
+        emit(
+            "discovery_empty",
+            json!({"seconds": args.discovery_seconds, "expected_ip": args.expected_ip}),
         );
     }
 
@@ -655,7 +661,10 @@ fn run_receive(
 
     // 4. Bridge handshake::sync_target into JSON events on a worker thread.
     let (tx, rx) = mpsc::channel::<(String, Value)>();
-    let target: SocketAddr = endpoints[0].addr;
+    let target: SocketAddr = endpoints
+        .first()
+        .map(|ep| ep.addr)
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 9)));
     let cfg_worker = cfg.clone();
     let stop_worker = stop.clone();
     let worker = thread::spawn(move || {

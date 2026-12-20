@@ -166,6 +166,9 @@ class MiPlayReceiver:
                 log.info("PCM 分发口 0.0.0.0:%s（音箱推流订阅）", self._fanout_port)
             cmd = [
                 self.bin_path,
+                # 必须带 --serve：只有 serve 模式才会应答手机的明文握手（cmd 54/41）
+                # 与 cmd 2/3 加密认证；不带就是只观察不应答，手机连上后列表里消失。
+                "--serve",
                 "--name", self.cfg.device_name,
                 "--expected-ip", self.cfg.host,
                 "--pcm-port", str(self._pcm_port),
