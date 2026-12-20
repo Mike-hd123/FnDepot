@@ -26,8 +26,8 @@
 //! 同一条 RTSP 连接上的 `$` 交织帧是 RTP 视频，接收端不需要。
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -210,6 +210,116 @@ pub fn build_ok(cseq: u32, extra: &[(&str, &str)], content_type: Option<&str>, b
     s
 }
 
+/// 手机的 UDP 时钟服务（`wfd_timer_server_port:<u32 ip>:<port>`）。
+///
+/// 40 字节小端报文：
+/// ```text
+/// [0..8)   客户端发送时刻 µs
+/// [16..24) 服务端收到时刻 µs
+/// [24..32) 服务端发出时刻 µs
+/// [32..36) 序号 u32（客户端填写，服务端原样回显）
+/// ```
+/// 参考实现（能正常工作的接收端）在播放期间持续采样；我们此前完全没做，
+/// 手机侧的呈现时钟因此一直锁不上。
+const TIMER_PACKET_BYTES: usize = 40;
+const TIMER_SAMPLES_PER_ROUND: usize = 10;
+const TIMER_SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
+
+fn parse_timer_endpoint(body: &str) -> Option<SocketAddr> {
+    let rest = body
+        .lines()
+        .find_map(|line| line.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("wfd_timer_server_port")).map(|(_, v)| v.trim()))?;
+    // 形如 `3232236992:46092`：前段是点分 IP 的 u32，后段是端口
+    let (ip_part, port_part) = rest.rsplit_once(':')?;
+    let raw: u32 = ip_part.trim().parse().ok()?;
+    let port: u16 = port_part.trim().split_whitespace().next()?.parse().ok()?;
+    let ip = std::net::Ipv4Addr::from(raw);
+    Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// 起一条采样线程：每轮 10 个样本，取 RTT 最小的那个作为时钟偏移。
+fn spawn_timer_sync(
+    server: SocketAddr,
+    local_ip: Ipv4Addr,
+    stop: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("miplay-timer-sync".into())
+        .spawn(move || {
+            let socket = match UdpSocket::bind(SocketAddrV4::new(local_ip, 0)) {
+                Ok(s) => s,
+                Err(e) => {
+                    emit_line("timer_bind_error", serde_json::json!({"error": e.to_string()}));
+                    return;
+                }
+            };
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut sequence: u32 = 0;
+            let mut last_report = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                let mut best: Option<(i64, i64)> = None; // (offset_us, rtt_us)
+                for _ in 0..TIMER_SAMPLES_PER_ROUND {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    sequence = sequence.wrapping_add(1);
+                    let mut packet = [0u8; TIMER_PACKET_BYTES];
+                    let send_ts = now_micros();
+                    packet[0..8].copy_from_slice(&send_ts.to_le_bytes());
+                    packet[32..36].copy_from_slice(&sequence.to_le_bytes());
+                    if socket.send_to(&packet, server).is_err() {
+                        continue;
+                    }
+                    let mut resp = [0u8; TIMER_PACKET_BYTES];
+                    let n = match socket.recv(&mut resp) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    let recv_ts = now_micros();
+                    if n != TIMER_PACKET_BYTES
+                        || u32::from_le_bytes([resp[32], resp[33], resp[34], resp[35]]) != sequence
+                    {
+                        continue;
+                    }
+                    let srv_recv = i64::from_le_bytes(resp[16..24].try_into().unwrap());
+                    let srv_send = i64::from_le_bytes(resp[24..32].try_into().unwrap());
+                    let rtt = (recv_ts - send_ts) - (srv_send - srv_recv);
+                    if !(0..5_000_000).contains(&rtt) {
+                        continue;
+                    }
+                    let offset = ((srv_recv - send_ts) + (srv_send - recv_ts)) / 2;
+                    // 手机时钟 - 本机时钟；符号按参考实现保持一致
+                    let offset = -offset;
+                    if best.map(|(_, b)| rtt < b).unwrap_or(true) {
+                        best = Some((offset, rtt));
+                    }
+                    std::thread::sleep(TIMER_SAMPLE_INTERVAL);
+                }
+                if let Some((offset, rtt)) = best {
+                    TIMER_OFFSET_US.store(offset, Ordering::Relaxed);
+                    TIMER_RTT_US.store(rtt, Ordering::Relaxed);
+                    if last_report.elapsed() >= Duration::from_secs(5) {
+                        last_report = Instant::now();
+                        emit_line(
+                            "timer_sync",
+                            serde_json::json!({"offset_us": offset, "rtt_us": rtt, "server": server.to_string()}),
+                        );
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        })
+        .ok()
+}
+
 /// 反馈给手机的标称延迟（毫秒）。手机用它调整发送节奏，报 0 会让它以为
 /// 接收端没有缓冲。
 const MIPLAY_REPORT_LATENCY_MS: u64 = 150;
@@ -235,6 +345,10 @@ pub fn build_video_latency(
 /// 媒体线程实时发布的计数（RTP 包数 / TS 字节数）。
 /// 控制通道的 VIDEO_LATENCY 反馈要用它们算码率、报包序号；之前这里恒为 0，
 /// 等于一直告诉手机「我没收到数据、码率 0」。
+/// 手机时钟相对本机时钟的偏移（µs），由 UDP 采样得出。
+pub static TIMER_OFFSET_US: AtomicI64 = AtomicI64::new(0);
+pub static TIMER_RTT_US: AtomicI64 = AtomicI64::new(0);
+
 pub static MEDIA_RTP_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static MEDIA_TS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
@@ -867,6 +981,7 @@ pub fn run_session(
     let mut last_latency = Instant::now();
     let mut latency_cseq = 1000u32;
     let mut last_ts_bytes = 0u64;
+    let mut timer_started = false;
     let mut buf = vec![0u8; 32 * 1024];
 
     while !stop.load(Ordering::Relaxed) {
@@ -953,6 +1068,16 @@ pub fn run_session(
                         "wfd_reply",
                         serde_json::json!({"method": method, "cseq": cseq, "body": body_show}),
                     );
+
+                    // 手机在 SET_PARAMETER 里给出它的 UDP 时钟服务端口，
+                    // 收到就去采样；没有这一步，手机侧的呈现时钟锁不上。
+                    if !timer_started {
+                        if let Some(ep) = parse_timer_endpoint(&body_text) {
+                            timer_started = true;
+                            emit("timer_endpoint", serde_json::json!({"server": ep.to_string()}));
+                            spawn_timer_sync(ep, local_ip, stop.clone());
+                        }
+                    }
 
                     if method == "OPTIONS" && !sent_options {
                         sent_options = true;
