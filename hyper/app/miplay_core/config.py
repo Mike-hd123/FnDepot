@@ -171,7 +171,9 @@ class Config:
     sample_rate: int = DEFAULT_SAMPLE_RATE
     channels: int = DEFAULT_CHANNELS
     sample_width: int = DEFAULT_SAMPLE_WIDTH
-    ring_seconds: float = 2.0
+    # 环太短时，音箱哪怕只卡一下（TCP 背压、它自己缓冲满），游标就会被覆盖区
+    # 甩到后面去，直接丢一段音频 —— 听感就是断续。给到 5 秒余量。
+    ring_seconds: float = 5.0
 
     # Local sound card
     alsa_device: str = "default"

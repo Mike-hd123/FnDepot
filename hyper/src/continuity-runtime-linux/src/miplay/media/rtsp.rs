@@ -474,6 +474,8 @@ pub struct MediaSink {
     pcm_bytes: Arc<AtomicU64>,
     pub ts_bytes: u64,
     pub adts_bytes: u64,
+    /// 解码队列满而被丢掉的批次数。不为 0 就说明供给跟不上，听感是断续。
+    pub drops: u64,
 }
 
 impl MediaSink {
@@ -487,6 +489,7 @@ impl MediaSink {
             pcm_bytes,
             ts_bytes: 0,
             adts_bytes: 0,
+            drops: 0,
         })
     }
 
@@ -502,7 +505,9 @@ impl MediaSink {
         }
         self.adts_bytes += adts.len() as u64;
         // 队列满就丢这一批：绝不能因为解码慢而停住 socket 读取。
-        let _ = self.adts_tx.try_send(adts);
+        if self.adts_tx.try_send(adts).is_err() {
+            self.drops += 1;
+        }
         Ok(())
     }
 }
@@ -552,17 +557,6 @@ fn spawn_audio_worker(
                     continue;
                 }
                 pcm_bytes.fetch_add(out.pcm.len() as u64, Ordering::Relaxed);
-                produced += out.pcm.len() as u64;
-                let target = produced as f64 / bytes_per_sec;
-                let elapsed = started.elapsed().as_secs_f64();
-                if target > elapsed {
-                    let mut wait = target - elapsed;
-                    if wait > 0.25 {
-                        // 落后太多（例如手机侧断了一阵）就不要一次补这么多
-                        wait = 0.25;
-                    }
-                    std::thread::sleep(Duration::from_secs_f64(wait));
-                }
                 if let Some(sock) = pcm.as_mut() {
                     match sock.write_all(&out.pcm) {
                         Ok(()) => {}
@@ -573,6 +567,13 @@ fn spawn_audio_worker(
                             ) => {}
                         Err(_) => pcm = None,
                     }
+                }
+                // 交付完再限速：先让下游拿到数据，再按 48000×4 字节/秒的
+                // 节奏睡到该停的位置。睡在写之前等于自己制造延迟。
+                produced += out.pcm.len() as u64;
+                let ahead = produced as f64 / bytes_per_sec - started.elapsed().as_secs_f64();
+                if ahead > 0.0 {
+                    std::thread::sleep(Duration::from_secs_f64(ahead.min(0.2)));
                 }
                 if let Some(dev) = alsa_device.clone() {
                     let need = match alsa.as_ref() {
@@ -741,6 +742,7 @@ pub fn run_media_channel(
                             "elapsed_s": started.elapsed().as_secs_f64().round(),
                             "ts_bytes": sink.ts_bytes,
                             "adts_bytes": sink.adts_bytes,
+                            "drops": sink.drops,
                             "pcm_bytes": sink.pcm_bytes(),
                             "rtp_packets": rtp_packets,
 
