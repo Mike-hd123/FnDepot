@@ -214,9 +214,13 @@ class MiPlayReceiver:
             if getattr(self.cfg, "interface_name", ""):
                 cmd += ["--interface-name", self.cfg.interface_name]
             # 本机声卡输出：妙播解出来的 PCM 直接灌给 aplay，省掉下游播放器。
-            alsa = resolve_alsa_device(
-                str(getattr(self.cfg, "alsa_device", "") or os.environ.get("MIPLAY_ALSA_DEVICE", ""))
-            )
+            from .xiaomi import local_output_enabled
+
+            alsa = ""
+            if local_output_enabled(self.cfg):
+                alsa = resolve_alsa_device(
+                    str(getattr(self.cfg, "alsa_device", "") or os.environ.get("MIPLAY_ALSA_DEVICE", ""))
+                )
             if alsa:
                 cmd += ["--alsa-device", alsa]
                 log.info("alsa output: %s", alsa)

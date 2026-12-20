@@ -123,8 +123,12 @@ async def _serve_async(args: argparse.Namespace) -> int:
     if args.name:
         cfg.device_name = args.name
     fanout = build_fanout(cfg)
-    devices = list(cfg.alsa_devices) if cfg.alsa_enabled else []
-    if args.alsa_device:
+    # 本机声卡输出必须跟界面上的勾选一致：本地和音箱同时放，等于把同一段
+    # 音频差几百毫秒叠在一起，听感就是回声、忽大忽小、"像在互相追"。
+    from .xiaomi import local_output_enabled
+    local_on = cfg.alsa_enabled and local_output_enabled(cfg)
+    devices = list(cfg.alsa_devices) if local_on else []
+    if args.alsa_device and local_on:
         devices = [args.alsa_device]
     for i, dev in enumerate(devices):
         fanout.add_sink("local%d" % i, AlsaSink(device=dev,

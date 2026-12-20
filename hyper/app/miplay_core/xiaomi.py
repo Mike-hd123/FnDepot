@@ -67,6 +67,28 @@ def selected_dids(cfg: Any) -> set[str] | None:
         return None
 
 
+def local_output_enabled(cfg: Any) -> bool:
+    """本机声卡输出是否被勾选（没有选择文件时按"勾选"处理）。
+
+    妙播解出来的 PCM 会同时走本机 aplay 和音箱 HTTP 流两条路，两者延迟不同，
+    同时开就是"同一段音频差几百毫秒叠在一起"——听起来是回声、忽大忽小。
+    所以本地输出必须跟勾选一致。
+    """
+    path = (os.environ.get("MIKE_MIPLAY_OUTPUTS_FILE")
+            or getattr(cfg, "outputs_file", "") or "")
+    if not path or not os.path.isfile(path):
+        return True
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw = data.get("outputs") if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            return True
+        return any(str(x) == "local_speaker" for x in raw)
+    except Exception:
+        return True
+
+
 class XiaomiController:
     """Thin async wrapper around ``MiAccount`` + ``MiNAService``."""
 
