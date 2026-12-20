@@ -995,6 +995,9 @@ pub fn run_session(
     let mut timer_started = false;
     let mut last_keepalive = Instant::now();
     let mut keepalive_cseq = 500u32;
+    let keepalive_on = std::env::var("MIPLAY_RTSP_KEEPALIVE")
+        .map(|v| v != "0" && !v.is_empty())
+        .unwrap_or(false);
     let mut buf = vec![0u8; 32 * 1024];
 
     while !stop.load(Ordering::Relaxed) {
@@ -1032,21 +1035,30 @@ pub fn run_session(
                                 "transport": msg.header("Transport"),
                             }),
                         );
-                        if msg.is_ok() && sent_setup && !sent_play && msg.session_id().is_some() {
-                            session = msg.session_id().unwrap_or_default();
-                            let body = build_play(phone.ip().to_owned(), 3, &session);
-                            stream.write_all(body.as_bytes())?;
-                            sent_play = true;
-                            // 真机在 PLAY 发出后约 0.4 秒就把媒体通道连上了，
-                            // 这里紧跟 PLAY 拉起，避免手机等不到接收端。
-                            if let Some(sock) = media_sock.take() {
-                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+                        // 手机每轮协商的 CSeq 固定：SETUP 用 2、PLAY 用 3。
+                        // 所以按 CSeq 判定，手机反复 trigger SETUP 时能自动重放
+                        // 一轮 SETUP+PLAY（参考实现 FusionPlay 就是这么做的）。
+                        if msg.is_ok() && cseq == 2 {
+                            if let Some(id) = msg.session_id() {
+                                session = id.to_owned();
                             }
-                            emit("wfd_play", serde_json::json!({"session": session}));
-                        } else if msg.is_ok() && sent_play && !playing {
-                            playing = true;
-                            if let Some(sock) = media_sock.take() {
-                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+                            if !session.is_empty() {
+                                let body = build_play(phone.ip().to_owned(), 3, &session);
+                                stream.write_all(body.as_bytes())?;
+                                sent_play = true;
+                                // 真机在 PLAY 发出后约 0.4 秒就把媒体通道连上了，
+                                // 这里紧跟 PLAY 拉起，避免手机等不到接收端。
+                                if let Some(sock) = media_sock.take() {
+                                    start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+                                }
+                                emit("wfd_play", serde_json::json!({"session": session}));
+                            }
+                        } else if msg.is_ok() && cseq == 3 {
+                            if !playing {
+                                playing = true;
+                                if let Some(sock) = media_sock.take() {
+                                    start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+                                }
                             }
                             emit("wfd_playing", serde_json::json!({"session": session}));
                         }
@@ -1064,6 +1076,16 @@ pub fn run_session(
                             None,
                             "",
                         ),
+                        "TIME_OFFSET" => {
+                            if let Some(v) = msg
+                                .header("timeoffset")
+                                .and_then(|v| v.trim().parse::<i64>().ok())
+                            {
+                                TIMER_OFFSET_US.store(v, Ordering::Relaxed);
+                                emit("wfd_time_offset", serde_json::json!({"offset_us": v}));
+                            }
+                            build_ok(cseq, &[], None, "")
+                        }
                         "GET_PARAMETER" => {
                             let body = capability_body();
                             build_ok(cseq, &[], Some("text/parameters"), &body)
@@ -1114,6 +1136,10 @@ pub fn run_session(
                         }
                     }
 
+                    if method == "TEARDOWN" {
+                        emit("wfd_teardown", serde_json::json!({"session": session}));
+                        break;
+                    }
                     if method == "OPTIONS" && !sent_options {
                         sent_options = true;
                         let body = build_options(1);
@@ -1135,10 +1161,7 @@ pub fn run_session(
                             start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
                         }
                     }
-                    if method == "SET_PARAMETER"
-                        && msg.body_text().contains("wfd_trigger_method")
-                        && !sent_setup
-                    {
+                    if method == "SET_PARAMETER" && msg.body_text().contains("wfd_trigger_method") {
                         sent_setup = true;
                         let body = build_setup(phone.ip().to_owned(), 2, image_port, multi_port);
                         stream.write_all(body.as_bytes())?;
@@ -1150,8 +1173,11 @@ pub fn run_session(
                 }
             }
         }
-        // 会话保活：手机给的 timeout=20，这里每 5 秒续一次。
-        if !session.is_empty() && last_keepalive.elapsed() >= Duration::from_secs(5) {
+        // 会话保活（默认关闭）：手机自己每 10 秒发一次不带 body 的 GET_PARAMETER
+        // 做保活，本来就够。我们主动发 OPTIONS * 反而会让手机把整套协商
+        // （GET_PARAMETER → wfd_type_encryp → trigger SETUP）重放一遍，
+        // 5 秒一轮死循环，所以只在排障时用 MIPLAY_RTSP_KEEPALIVE=1 打开。
+        if keepalive_on && !session.is_empty() && last_keepalive.elapsed() >= Duration::from_secs(5) {
             last_keepalive = Instant::now();
             keepalive_cseq = keepalive_cseq.wrapping_add(1);
             let body = build_keepalive(keepalive_cseq, &session);
