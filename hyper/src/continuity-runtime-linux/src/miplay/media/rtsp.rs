@@ -242,6 +242,40 @@ impl Drop for ReservedPort {
     }
 }
 
+/// 绑定固定端口（媒体通道）。手机手里缓存的是上一次通告的端口，
+/// 每次随机会导致它连到旧端口上直接失败，所以这里用固定端口。
+fn reserve_fixed_port(local_ip: Ipv4Addr, port: u16) -> Result<ReservedPort> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(anyhow::anyhow!("socket() 失败: {}", std::io::Error::last_os_error()));
+        }
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = port.to_be();
+        addr.sin_addr.s_addr = u32::from_ne_bytes(local_ip.octets());
+        if libc::bind(
+            fd,
+            &addr as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(anyhow::anyhow!("绑定固定端口 {port} 失败: {err}"));
+        }
+        Ok(ReservedPort { fd, port })
+    }
+}
+
 fn reserve_port(local_ip: Ipv4Addr) -> Result<ReservedPort> {
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
@@ -278,6 +312,57 @@ fn reserve_port(local_ip: Ipv4Addr) -> Result<ReservedPort> {
             return Err(anyhow::anyhow!("getsockname 失败: {e}"));
         }
         Ok(ReservedPort { fd, port: u16::from_be(got.sin_port) })
+    }
+}
+
+/// 手机是主动方：它连到我们预留的端口，所以要 listen + accept。
+///
+/// 之前这里用 connect（我们主动连手机），方向反了——手机连过来的 SYN 被已连接
+/// 的 socket 拒绝，表现就是时而收到 1 秒音频、时而被 RST。
+fn accept_reserved(
+    rp: &ReservedPort,
+    stop: &Arc<AtomicBool>,
+) -> Result<Option<(TcpStream, u16)>> {
+    unsafe {
+        if libc::listen(rp.fd, 8) != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINVAL) {
+                return Err(anyhow::anyhow!("listen({}) 失败: {err}", rp.port));
+            }
+        }
+        let mut pfd = libc::pollfd {
+            fd: rp.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let ready = libc::poll(&mut pfd, 1, 300);
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(anyhow::anyhow!("poll({}) 失败: {err}", rp.port));
+            }
+            if ready == 0 {
+                continue;
+            }
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let fd = libc::accept(rp.fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len);
+            if fd >= 0 {
+                let stream: TcpStream = std::os::fd::FromRawFd::from_raw_fd(fd);
+                return Ok(Some((stream, rp.port)));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow::anyhow!("accept({}) 失败: {err}", rp.port));
+        }
     }
 }
 
@@ -386,7 +471,11 @@ impl MediaSink {
         Ok(Self {
             demux: TsDemuxer::new(),
             decoder: MediaDecoder::new_plaintext()?,
-            pcm: pcm_addr.and_then(|a| TcpStream::connect(a).ok()),
+            pcm: pcm_addr.and_then(|a| TcpStream::connect(a).ok()).map(|sock| {
+                // 下游（分发/音箱）跟不上时宁可丢帧，也不能让写操作阻塞媒体读取。
+                sock.set_write_timeout(Some(Duration::from_millis(200))).ok();
+                sock
+            }),
             alsa_device,
             alsa: None,
             ts_bytes: 0,
@@ -412,7 +501,15 @@ impl MediaSink {
         self.channels = out.channels;
         self.pcm_bytes += out.pcm.len() as u64;
         if let Some(s) = self.pcm.as_mut() {
-            s.write_all(&out.pcm)?;
+            match s.write_all(&out.pcm) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         // 本机声卡输出：采样率/声道变了就重启 aplay。
         if let Some(dev) = self.alsa_device.clone() {
@@ -446,26 +543,50 @@ pub fn run_media_channel(
     pcm_addr: Option<SocketAddr>,
     alsa: Option<String>,
     stop: Arc<AtomicBool>,
+    local_ip: Ipv4Addr,
     mut emit: impl FnMut(&str, serde_json::Value),
 ) -> Result<()> {
-    let (mut stream, local_port) = connect_reserved(sock, phone)?;
+    // 手机每推一段就会关掉媒体连接再重连（实测每次约 1 秒音频）。
+    // 之前只连一次，读完就退出，表现就是「断断续续」。
+    let mut listener: Option<ReservedPort> = Some(sock);
+    let mut sink: Option<MediaSink> = None;
+    let _ = phone;
+    loop {
+    if listener.is_none() {
+        listener = Some(reserve_port(local_ip)?);
+    }
+    let (mut stream, local_port) = {
+        let lp = listener.as_ref().expect("listener");
+        match accept_reserved(lp, &stop)? {
+            Some(v) => v,
+            None => break,
+        }
+    };
     let local = format!("source_port={local_port}");
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
+    // 写也要有超时：手机不一定读我们的 RTSP 应答，一旦发送缓冲写满，
+    // 阻塞在 write_all 上就会连带停止读，接收队列堆到 50KB 都读不进来。
+    stream.set_write_timeout(Some(Duration::from_millis(300))).ok();
     emit(
         "media_connected",
         serde_json::json!({"local": local, "peer": phone.to_string()}),
     );
-    let mut sink = MediaSink::new(pcm_addr, alsa)?;
+    if sink.is_none() {
+        sink = Some(MediaSink::new(pcm_addr, alsa.clone())?);
+    }
+    let sink = sink.as_mut().expect("sink");
     let mut parser = RtspParser::new();
     let mut buf = vec![0u8; 64 * 1024];
     let started = Instant::now();
     let mut last_report = Instant::now();
     let mut rtp_packets: u64 = 0;
+    let mut eof = false;
     while !stop.load(Ordering::Relaxed) {
         match stream.read(&mut buf) {
             Ok(0) => {
                 emit("media_eof", serde_json::json!({"ts_bytes": sink.ts_bytes, "rtp": rtp_packets}));
+                eof = true;
                 break;
             }
             Ok(n) => {
@@ -480,7 +601,11 @@ pub fn run_media_channel(
                             let off = 12 + 4 * cc;
                             if payload.len() > off {
                                 let body = &payload[off..];
-                                sink.feed_ts(body)?;
+                                // 只喂真正的 MPEG-TS（0x47 同步字节）。另一条通道
+                                // 是加密的镜像流，硬喂会把 PCM 搅成噪音。
+                                if body.first() == Some(&0x47) {
+                                    sink.feed_ts(body)?;
+                                }
                             }
                         }
                         RtspItem::Message(m) => {
@@ -527,6 +652,13 @@ pub fn run_media_channel(
             "rtp_packets": rtp_packets,
         }),
     );
+    // 正常 EOF 就重连下一条媒体通道（手机每段大约 1 秒就换连接），
+    // 只有被要求停止或异常才退出。
+    if stop.load(Ordering::Relaxed) || !eof {
+        break;
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    }
     Ok(())
 }
 
@@ -537,10 +669,11 @@ fn start_media_thread(
     pcm: Option<SocketAddr>,
     alsa: Option<String>,
     stop: Arc<AtomicBool>,
+    local_ip: Ipv4Addr,
 ) {
     std::thread::spawn(move || {
         let mut log = |ev: &str, v: serde_json::Value| emit_line(ev, v);
-        if let Err(e) = run_media_channel(sock, phone, pcm, alsa, stop, &mut log) {
+        if let Err(e) = run_media_channel(sock, phone, pcm, alsa, stop, local_ip, &mut log) {
             emit_line("media_error", serde_json::json!({"error": e.to_string()}));
         }
     });
@@ -561,10 +694,35 @@ pub fn run_session(
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
 
-    let image_sock = reserve_port(local_ip)?;
-    let mut media_sock = Some(reserve_port(local_ip)?);
-    let image_port = image_sock.port;
+    let mut image_sock = Some(reserve_port(local_ip)?);
+    // 媒体端口固定（默认 7237，来自专有引擎配置 miplay.media_port）：
+    // 手机缓存的是这个端口，随机端口会让它连到旧端口上。
+    let media_port_pref: u16 = std::env::var("MIPLAY_MEDIA_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(7237);
+    let mut media_sock = Some(match reserve_fixed_port(local_ip, media_port_pref) {
+        Ok(sock) => sock,
+        Err(e) => {
+            emit("media_port_busy", serde_json::json!({"port": media_port_pref, "error": e.to_string()}));
+            reserve_port(local_ip)?
+        }
+    });
+    let image_port = image_sock.as_ref().map(|s| s.port).unwrap_or(0);
     let multi_port = media_sock.as_ref().map(|s| s.port).unwrap_or(0);
+    // 一建立会话就开始 listen，不等具体某条 SET_PARAMETER 消息——
+    // 手机可能在任何一条命令之后就发起媒体连接。
+    emit(
+        "media_listening",
+        serde_json::json!({"image_port": image_port, "multi_port": multi_port}),
+    );
+    if let Some(sock) = image_sock.take() {
+        start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+    }
+    if let Some(sock) = media_sock.take() {
+        start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+    }
 
     let mut parser = RtspParser::new();
     let mut sent_options = false;
@@ -620,13 +778,13 @@ pub fn run_session(
                             // 真机在 PLAY 发出后约 0.4 秒就把媒体通道连上了，
                             // 这里紧跟 PLAY 拉起，避免手机等不到接收端。
                             if let Some(sock) = media_sock.take() {
-                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone());
+                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
                             }
                             emit("wfd_play", serde_json::json!({"session": session}));
                         } else if msg.is_ok() && sent_play && !playing {
                             playing = true;
                             if let Some(sock) = media_sock.take() {
-                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone());
+                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
                             }
                             emit("wfd_playing", serde_json::json!({"session": session}));
                         }
@@ -673,8 +831,14 @@ pub fn run_session(
                     if method == "SET_PARAMETER"
                         && msg.body_text().contains("wfd_presentation_URL")
                     {
+                        // 两个保留端口都要有人接：真机上音频走其中一个，另一个
+                        // 是镜像/加密流。之前只接了 media_sock，结果音频那条连接
+                        // 没人 accept，直接 RST。
+                        if let Some(sock) = image_sock.take() {
+                            start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+                        }
                         if let Some(sock) = media_sock.take() {
-                            start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone());
+                            start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
                         }
                     }
                     if method == "SET_PARAMETER"
@@ -691,6 +855,12 @@ pub fn run_session(
                     }
                 }
             }
+        }
+        if playing && last_latency.elapsed() >= Duration::from_millis(500) {
+            emit(
+                "wfd_interleaved",
+                serde_json::json!({"rtp_packets": rtp_packets}),
+            );
         }
         if playing && last_latency.elapsed() >= Duration::from_millis(300) {
             last_latency = Instant::now();
