@@ -17,6 +17,9 @@ pub const STREAM_MAGIC: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
 
 const PID_PAT: u16 = 0x0000;
 const STREAM_TYPE_AAC_ADTS: u8 = 0x0f;
+/// 真机实测的音频 PID。参考实现直接写死它、不依赖 PAT/PMT；
+/// 这里作为兜底：PAT/PMT 还没到（或压根没发）时也不至于一个包都不认。
+const FALLBACK_AUDIO_PID: u16 = 0x1100;
 
 /// 解复用统计，便于日志核对是否真的在收流。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +158,9 @@ impl TsDemuxer {
         match pid {
             PID_PAT => self.parse_pat(payload),
             p if Some(p) == self.pmt_pid => self.parse_pmt(payload),
-            p if Some(p) == self.audio_pid => self.parse_audio(payload, pusi),
+            p if Some(p) == self.audio_pid || (self.audio_pid.is_none() && p == FALLBACK_AUDIO_PID) => {
+                self.parse_audio(payload, pusi)
+            }
             _ => {}
         }
     }
@@ -236,6 +241,10 @@ impl TsDemuxer {
         self.stats.audio_packets += 1;
 
         // PES 头可能跨 TS 包，用 pes_buf 暂存到剥完为止。
+        // 新的 PES 开始时，先把上一个还没交出去的收尾，否则它会被新数据污染。
+        if pusi && !self.pes_buf.is_empty() {
+            self.finish_pes();
+        }
         if pusi || !self.pes_buf.is_empty() {
             self.pes_buf.extend_from_slice(payload);
         } else {
@@ -257,8 +266,38 @@ impl TsDemuxer {
         if self.pes_buf.len() < 9 + header_len {
             return; // 头还没齐，等下一包
         }
-        let body = self.pes_buf[9 + header_len..].to_vec();
-        self.pes_buf.clear();
+        // 头齐了但 PES 可能还没收完：等够声明长度再交出去。
+        let declared = u16::from_be_bytes([self.pes_buf[4], self.pes_buf[5]]) as usize;
+        if declared > 0 && self.pes_buf.len() < declared + 6 {
+            return;
+        }
+        self.finish_pes();
+    }
+
+    /// 把 `pes_buf` 里的 PES 剥头交出去。PES 声明了长度就按它截断，
+    /// 否则尾部的填充字节会被当成 ADTS 喂给解码器。
+    fn finish_pes(&mut self) {
+        let buf = std::mem::take(&mut self.pes_buf);
+        if buf.len() < 9 {
+            return;
+        }
+        if !buf.starts_with(&[0x00, 0x00, 0x01]) {
+            self.emit_pes_payload(&buf);
+            return;
+        }
+        let header_len = buf[8] as usize;
+        if buf.len() < 9 + header_len {
+            // 头都没齐，只能丢掉
+            self.stats.dropped_bytes += buf.len() as u64;
+            return;
+        }
+        let declared = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+        let end = if declared > 0 {
+            (declared + 6).min(buf.len())
+        } else {
+            buf.len()
+        };
+        let body = buf[9 + header_len..end].to_vec();
         self.emit_pes_payload(&body);
     }
 

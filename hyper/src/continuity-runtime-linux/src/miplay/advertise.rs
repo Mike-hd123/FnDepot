@@ -503,6 +503,6 @@ mod tests {
         let data = build_app_data("deadbeef", "MePro").unwrap();
         assert_eq!(data.len(), 30);
         assert_eq!(&data[3..7], &[0xde, 0xad, 0xbe, 0xef]);
-        assert!(build_app_data("xyz").is_err());
+        assert!(build_app_data("xyz", "MePro").is_err());
     }
 }

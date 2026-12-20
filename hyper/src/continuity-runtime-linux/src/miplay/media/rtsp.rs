@@ -27,8 +27,8 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -463,37 +463,35 @@ impl AlsaOut {
 }
 
 /// 媒体通道回调：拿到裸 MPEG-TS 就喂进来。
+///
+/// 解码（ffmpeg）与 PCM 输出都在独立线程里做，读 socket 的线程只负责
+/// 解复用 + 投递。原因：`FfmpegAac::feed_and_read` 会按「安静窗口」等 PCM，
+/// 一旦在读线程里同步等待，socket 就停止被读，手机侧发送缓冲很快写满，
+/// 表现正是「每段只有 0.3~1 秒、然后连接被对端关掉」。
 pub struct MediaSink {
     demux: TsDemuxer,
-    decoder: MediaDecoder,
-    pcm: Option<TcpStream>,
-    alsa_device: Option<String>,
-    alsa: Option<AlsaOut>,
+    adts_tx: mpsc::SyncSender<Vec<u8>>,
+    pcm_bytes: Arc<AtomicU64>,
     pub ts_bytes: u64,
     pub adts_bytes: u64,
-    pub pcm_bytes: u64,
-    pub sample_rate: u32,
-    pub channels: u16,
 }
 
 impl MediaSink {
     pub fn new(pcm_addr: Option<SocketAddr>, alsa_device: Option<String>) -> Result<Self> {
+        let (adts_tx, adts_rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let pcm_bytes = Arc::new(AtomicU64::new(0));
+        spawn_audio_worker(adts_rx, pcm_addr, alsa_device, Arc::clone(&pcm_bytes));
         Ok(Self {
             demux: TsDemuxer::new(),
-            decoder: MediaDecoder::new_plaintext()?,
-            pcm: pcm_addr.and_then(|a| TcpStream::connect(a).ok()).map(|sock| {
-                // 下游（分发/音箱）跟不上时宁可丢帧，也不能让写操作阻塞媒体读取。
-                sock.set_write_timeout(Some(Duration::from_millis(200))).ok();
-                sock
-            }),
-            alsa_device,
-            alsa: None,
+            adts_tx,
+            pcm_bytes,
             ts_bytes: 0,
             adts_bytes: 0,
-            pcm_bytes: 0,
-            sample_rate: 0,
-            channels: 0,
         })
+    }
+
+    pub fn pcm_bytes(&self) -> u64 {
+        self.pcm_bytes.load(Ordering::Relaxed)
     }
 
     pub fn feed_ts(&mut self, data: &[u8]) -> Result<()> {
@@ -503,47 +501,96 @@ impl MediaSink {
             return Ok(());
         }
         self.adts_bytes += adts.len() as u64;
-        let out = self.decoder.push_adts(&adts)?;
-        if out.pcm.is_empty() {
-            return Ok(());
-        }
-        self.sample_rate = out.sample_rate;
-        self.channels = out.channels;
-        self.pcm_bytes += out.pcm.len() as u64;
-        if let Some(s) = self.pcm.as_mut() {
-            match s.write_all(&out.pcm) {
-                Ok(()) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        // 本机声卡输出：采样率/声道变了就重启 aplay。
-        if let Some(dev) = self.alsa_device.clone() {
-            let need = match self.alsa.as_ref() {
-                Some(a) => a.rate != out.sample_rate || a.channels != out.channels,
-                None => true,
-            };
-            if need {
-                let a = AlsaOut::spawn(&dev, out.sample_rate, out.channels)?;
-                emit_line("alsa_start", a.describe());
-                self.alsa = Some(a);
-            }
-            if let Some(a) = self.alsa.as_mut() {
-                if let Err(e) = a.write(&out.pcm) {
-                    emit_line(
-                        "alsa_error",
-                        serde_json::json!({"error": e.to_string(), "bytes": a.bytes}),
-                    );
-                    self.alsa = None;
-                }
-            }
-        }
+        // 队列满就丢这一批：绝不能因为解码慢而停住 socket 读取。
+        let _ = self.adts_tx.try_send(adts);
         Ok(())
     }
+}
+
+/// 解码 + 输出线程：串行消费 ADTS，产出 PCM 写到分发口和本机声卡。
+fn spawn_audio_worker(
+    rx: mpsc::Receiver<Vec<u8>>,
+    pcm_addr: Option<SocketAddr>,
+    alsa_device: Option<String>,
+    pcm_bytes: Arc<AtomicU64>,
+) {
+    std::thread::Builder::new()
+        .name("miplay-audio-out".into())
+        .spawn(move || {
+            let mut decoder = match MediaDecoder::new_plaintext() {
+                Ok(d) => d,
+                Err(e) => {
+                    emit_line(
+                        "media_decoder_error",
+                        serde_json::json!({"error": format!("{e:#}")}),
+                    );
+                    return;
+                }
+            };
+            let mut pcm = pcm_addr.and_then(|a| TcpStream::connect(a).ok()).map(|sock| {
+                sock.set_write_timeout(Some(Duration::from_millis(200))).ok();
+                sock
+            });
+            let mut alsa: Option<AlsaOut> = None;
+            while let Ok(adts) = rx.recv() {
+                let out = match decoder.push_adts(&adts) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        emit_line(
+                            "media_decode_error",
+                            serde_json::json!({"error": format!("{e:#}")}),
+                        );
+                        continue;
+                    }
+                };
+                if out.pcm.is_empty() {
+                    continue;
+                }
+                pcm_bytes.fetch_add(out.pcm.len() as u64, Ordering::Relaxed);
+                if let Some(sock) = pcm.as_mut() {
+                    match sock.write_all(&out.pcm) {
+                        Ok(()) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => pcm = None,
+                    }
+                }
+                if let Some(dev) = alsa_device.clone() {
+                    let need = match alsa.as_ref() {
+                        Some(a) => a.rate != out.sample_rate || a.channels != out.channels,
+                        None => true,
+                    };
+                    if need {
+                        match AlsaOut::spawn(&dev, out.sample_rate, out.channels) {
+                            Ok(a) => {
+                                emit_line("alsa_start", a.describe());
+                                alsa = Some(a);
+                            }
+                            Err(e) => {
+                                emit_line(
+                                    "alsa_error",
+                                    serde_json::json!({"error": format!("{e:#}")}),
+                                );
+                                alsa = None;
+                            }
+                        }
+                    }
+                    if let Some(a) = alsa.as_mut() {
+                        if let Err(e) = a.write(&out.pcm) {
+                            emit_line(
+                                "alsa_error",
+                                serde_json::json!({"error": e.to_string(), "bytes": a.bytes}),
+                            );
+                            alsa = None;
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
 }
 
 /// 媒体通道：从预留端口连回手机，读裸 TS。
@@ -601,7 +648,7 @@ pub fn run_media_channel(
             "media_sink",
             serde_json::json!({
                 "pcm_addr": pcm_addr.map(|a| a.to_string()),
-                "pcm_connected": created.pcm.is_some(),
+                "pcm_addr_set": pcm_addr.is_some(),
             }),
         );
         sink = Some(created);
@@ -612,16 +659,26 @@ pub fn run_media_channel(
     let started = Instant::now();
     let mut last_report = Instant::now();
     let mut rtp_packets: u64 = 0;
+    let mut read_bytes: u64 = 0;
     let mut eof = false;
     let mut raw_logged = false;
     while !stop.load(Ordering::Relaxed) {
         match stream.read(&mut buf) {
             Ok(0) => {
-                emit("media_eof", serde_json::json!({"ts_bytes": sink.ts_bytes, "rtp": rtp_packets}));
+                emit(
+                    "media_eof",
+                    serde_json::json!({
+                        "local": local_port,
+                        "read_bytes": read_bytes,
+                        "rtp": rtp_packets,
+                        "ts_bytes": sink.ts_bytes,
+                    }),
+                );
                 eof = true;
                 break;
             }
             Ok(n) => {
+                read_bytes += n as u64;
                 // 抓包里这条连接是 RTSP `$` 交织帧（协议本身没有裸 RTP）。
                 // 第一条数据打一次前 16 字节，格式不对时能一眼看出来。
                 if !raw_logged {
@@ -663,13 +720,14 @@ pub fn run_media_channel(
                     emit(
                         "media_stats",
                         serde_json::json!({
+                            "local": local_port,
+                            "read_bytes": read_bytes,
                             "elapsed_s": started.elapsed().as_secs_f64().round(),
                             "ts_bytes": sink.ts_bytes,
                             "adts_bytes": sink.adts_bytes,
-                            "pcm_bytes": sink.pcm_bytes,
+                            "pcm_bytes": sink.pcm_bytes(),
                             "rtp_packets": rtp_packets,
-                            "sample_rate": sink.sample_rate,
-                            "channels": sink.channels,
+
                         }),
                     );
                 }
@@ -688,9 +746,11 @@ pub fn run_media_channel(
     emit(
         "media_done",
         serde_json::json!({
+            "local": local_port,
+            "read_bytes": read_bytes,
             "elapsed_s": started.elapsed().as_secs_f64().round(),
             "ts_bytes": sink.ts_bytes,
-            "pcm_bytes": sink.pcm_bytes,
+            "pcm_bytes": sink.pcm_bytes(),
             "rtp_packets": rtp_packets,
         }),
     );
