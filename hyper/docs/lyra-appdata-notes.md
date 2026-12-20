@@ -119,3 +119,22 @@ output += tlv(NETWORKING_TYPE, pack("<H", ver))  # 扩展数据 = 状态版本
 2. 用 `tools/lyra-advert-test.py` 的思路补一个 mi-connect 广播脚本，把它发到线上并抓包确认
    `name=MePro`、`appsData=`、`idHash=` 三项齐全。
 3. 三项齐全后再让用户看一次列表；若还不行，再转 AirPlay 方案（本地已验证可自定名）。
+
+## 结论（2026-12-20 10:27 验证通过）
+
+**根因：`_mi-connect` TXT 的 `idHash` 编码错了。**
+
+- 规则（参考实现注释）：`idHash` = **三字符 IDM 短 ID 的 Base64**，不是短 ID 本身。
+  例：账号身份 `bsl` → `YnNs`。
+- 我们之前发的是裸短 ID `R6j`；正确值是 `UjZq` = `base64("R6j")`。
+- 手机靠 `idHash` 把广播记录关联到账号身份，对不上就只显示一条没有名字的项。
+- 改成 `UjZq` 后，手机列表立即显示「MePro」。
+
+顺带确认的事实（别再重复试）：
+
+1. 名字**不在** Lyra AppData 里（`pengpai.yueqihe` 的 `lyra_advertising.py` 原样实现就没有名字字段，
+   而它那条记录在手机上正是空白）。
+2. 名字在 `_mi-connect._udp.local` 的 TXT `name=` 里；这份 TXT 的字段集必须与参考实现一致：
+   `version / apps / flags / name / idHash / dev / sec / appsData`。
+3. `idHash` 必须 Base64（4 字符），这是唯一的坑。
+4. mi-connect 广播是 60 秒一轮，抓包要等 60 秒以上才看得到（短抓包会以为没发）。
