@@ -197,6 +197,19 @@ pub fn build_play(phone_ip: Ipv4Addr, cseq: u32, session: &str) -> String {
     )
 }
 
+/// RTSP 会话保活。
+///
+/// 手机在 SETUP 应答里给出 `Session: <id>;timeout=20`：20 秒内收不到任何
+/// 带 `Session` 头的 RTSP 报文，它就认为接收端掉了，主动发
+/// `SET_PARAMETER wfd_trigger_method: TEARDOWN` 收摊（实测 34~39 秒）。
+/// 按 RFC 2326，保活报文必须带 `Session` 头才算续命，所以这里单独发一条
+/// `OPTIONS *`，而不是给 VIDEO_LATENCY 加头（那条报文手机可能不认）。
+pub fn build_keepalive(cseq: u32, session: &str) -> String {
+    format!(
+        "OPTIONS * RTSP/1.0\r\nUser-Agent: {RTSP_UA}\r\nCSeq: {cseq}\r\nSession: {session}\r\n\r\n"
+    )
+}
+
 pub fn build_ok(cseq: u32, extra: &[(&str, &str)], content_type: Option<&str>, body: &str) -> String {
     let mut s = format!("RTSP/1.0 200 OK\r\nUser-Agent: {RTSP_UA}\r\nCSeq: {cseq}\r\n");
     for (k, v) in extra {
@@ -980,6 +993,8 @@ pub fn run_session(
     let mut latency_cseq = 1000u32;
     let mut last_ts_bytes = 0u64;
     let mut timer_started = false;
+    let mut last_keepalive = Instant::now();
+    let mut keepalive_cseq = 500u32;
     let mut buf = vec![0u8; 32 * 1024];
 
     while !stop.load(Ordering::Relaxed) {
@@ -1134,6 +1149,17 @@ pub fn run_session(
                     }
                 }
             }
+        }
+        // 会话保活：手机给的 timeout=20，这里每 5 秒续一次。
+        if !session.is_empty() && last_keepalive.elapsed() >= Duration::from_secs(5) {
+            last_keepalive = Instant::now();
+            keepalive_cseq = keepalive_cseq.wrapping_add(1);
+            let body = build_keepalive(keepalive_cseq, &session);
+            let _ = stream.write_all(body.as_bytes());
+            emit(
+                "wfd_keepalive",
+                serde_json::json!({"cseq": keepalive_cseq, "session": session}),
+            );
         }
         if playing && last_latency.elapsed() >= Duration::from_millis(250) {
             let interval_ms = last_latency.elapsed().as_millis().max(1) as u64;
