@@ -246,6 +246,11 @@ pub struct Advertiser {
     round: u64,
     last_bytes: usize,
     pending_query: Option<(SocketAddr, String)>,
+    /// IPv6 组播 socket。手机的 mDNS 查询大量走 IPv6（ff02::fb），只应答
+    /// IPv4 查询时那些 QU 查询全部石沉大海，表现就是"设备列表里时有时无"。
+    v6: Option<UdpSocket>,
+    /// v6 绑定失败时的原因，随 `advertise_listening` 一起报出来
+    v6_note: Option<String>,
 }
 
 impl Advertiser {
@@ -258,6 +263,7 @@ impl Advertiser {
         name: &str,
         id_hash: &str,
         dev: &str,
+        iface: &str,
     ) -> anyhow::Result<Self> {
         ensure!(
             !ipv4.is_unspecified() && !ipv4.is_broadcast() && !ipv4.is_multicast(),
@@ -265,7 +271,17 @@ impl Advertiser {
         );
         let _ = build_app_data(lyra_instance, name)?;
         let socket = bind_mdns_socket(ipv4)?;
+        socket.set_nonblocking(true).ok();
+        let (v6, v6_note) = match bind_mdns_socket_v6(iface) {
+            Ok(sock) => {
+                sock.set_nonblocking(true).ok();
+                (Some(sock), None)
+            }
+            Err(e) => (None, Some(e.to_string())),
+        };
         Ok(Self {
+            v6,
+            v6_note,
             socket,
             ipv4,
             lyra_instance: lyra_instance.trim().to_ascii_uppercase(),
@@ -303,6 +319,12 @@ impl Advertiser {
     /// mDNS when the query came from a unicast socket; a phone may also just
     /// listen to our periodic multicast announcements.
     pub fn handle_query(&mut self, from: SocketAddr, dns: &[u8]) {
+        self.handle_query_via(from, dns, false)
+    }
+
+    /// 与 [`Self::handle_query`] 相同，但可以指定从 IPv6 socket 回包
+    /// （查询来自 ff02::fb 时必须原路回，否则对端收不到）。
+    pub fn handle_query_via(&mut self, from: SocketAddr, dns: &[u8], via_v6: bool) {
         if dns.len() < 12 {
             return;
         }
@@ -340,7 +362,15 @@ impl Advertiser {
                     build_mi_connect_announce(&self.name, &self.id_hash, &self.dev, self.ipv4)
                 };
                 if let Ok(packet) = packet {
-                    if self.socket.send_to(&packet, from).is_ok() && !matched.contains(&label.to_owned()) {
+                    let sent = if via_v6 {
+                        self.v6
+                            .as_ref()
+                            .map(|sock| sock.send_to(&packet, from).is_ok())
+                            .unwrap_or(false)
+                    } else {
+                        self.socket.send_to(&packet, from).is_ok()
+                    };
+                    if sent && !matched.contains(&label.to_owned()) {
                         matched.push(label.to_owned());
                     }
                 }
@@ -361,7 +391,12 @@ impl Advertiser {
     ) -> anyhow::Result<()> {
         on_event(
             "advertise_listening",
-            json!({"ipv4": self.ipv4.to_string(), "lyra_instance": self.lyra_instance}),
+            json!({
+                "ipv4": self.ipv4.to_string(),
+                "lyra_instance": self.lyra_instance,
+                "v6": self.v6.is_some(),
+                "v6_note": self.v6_note,
+            }),
         );
         self.announce()?;
         on_event(
@@ -371,21 +406,37 @@ impl Advertiser {
         let mut next_announce = Instant::now() + REANNOUNCE;
         let mut buf = [0u8; 4096];
         while !shutdown.load(Ordering::Relaxed) {
+            // IPv6 查询（ff02::fb）同样要应答，否则手机的 mDNS 走 IPv6 时
+            // 就看不到我们。两个 socket 都设成非阻塞，轮询后短睡。
+            let mut saw_v6 = false;
+            if let Some(sock) = self.v6.as_ref() {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        saw_v6 = true;
+                        self.handle_query_via(from, &buf[..n], true);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => {}
+                }
+            }
             match self.socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
                     self.handle_query(from, &buf[..n]);
-                    if let Some((peer, service)) = self.pending_query.take() {
-                        on_event(
-                            "advertise_query",
-                            json!({"from": peer.to_string(), "service": service}),
-                        );
-                    }
+                    saw_v6 = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
                 Err(e) => {
                     on_event("advertise_error", json!({"error": e.to_string()}));
                     break;
                 }
+            }
+            if let Some((peer, service)) = self.pending_query.take() {
+                on_event(
+                    "advertise_query",
+                    json!({"from": peer.to_string(), "service": service, "v6": !peer.is_ipv4()}),
+                );
+            } else if !saw_v6 {
+                std::thread::sleep(Duration::from_millis(10));
             }
             if Instant::now() >= next_announce {
                 if let Err(e) = self.announce() {
@@ -491,6 +542,95 @@ fn bind_mdns_socket(ipv4: Ipv4Addr) -> anyhow::Result<UdpSocket> {
             .set_read_timeout(Some(Duration::from_millis(300)))
             .context("set read timeout")?;
         Ok(socket)
+    }
+}
+
+/// 绑定 `[::]:5353` 并加入 ff02::fb 组播组。
+///
+/// 与 IPv4 socket 一样只开 SO_REUSEADDR（不能用 SO_REUSEPORT，否则内核会
+/// 按四元组把组播查询哈希给别的进程）。失败时上层会退化成只应答 IPv4。
+fn bind_mdns_socket_v6(iface: &str) -> anyhow::Result<UdpSocket> {
+    use std::ffi::CString;
+    let name = CString::new(iface.trim())?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    ensure!(index != 0, "unknown interface {iface}");
+    unsafe {
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let one: libc::c_int = 1;
+        let set = |level: libc::c_int, opt: libc::c_int, ptr: *const libc::c_void, len: libc::socklen_t| -> io::Result<()> {
+            if libc::setsockopt(fd, level, opt, ptr, len) != 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        let result = (|| -> io::Result<()> {
+            set(
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )?;
+            // 只处理 IPv6，避免与 IPv4 socket 抢同一个端口上的 IPv4 流量
+            set(
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )?;
+            let addr = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: MDNS_PORT.to_be(),
+                sin6_flowinfo: 0,
+                sin6_addr: libc::in6_addr { s6_addr: [0; 16] },
+                sin6_scope_id: 0,
+            };
+            if libc::bind(
+                fd,
+                (&addr as *const libc::sockaddr_in6).cast(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // ff02::1 = 链路本地所有节点；ff02::fb = mDNS
+            let mut group = [0u8; 16];
+            group[0] = 0xff;
+            group[1] = 0x02;
+            group[15] = 0xfb;
+            let mreq = libc::ipv6_mreq {
+                ipv6mr_multiaddr: libc::in6_addr { s6_addr: group },
+                ipv6mr_interface: index,
+            };
+            set(
+                libc::IPPROTO_IPV6,
+                libc::IPV6_ADD_MEMBERSHIP,
+                (&mreq as *const libc::ipv6_mreq).cast(),
+                std::mem::size_of::<libc::ipv6_mreq>() as libc::socklen_t,
+            )?;
+            let hops: libc::c_int = 255;
+            set(
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MULTICAST_HOPS,
+                (&hops as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )?;
+            set(
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MULTICAST_IF,
+                (&index as *const libc::c_uint).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            )?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            libc::close(fd);
+            return Err(err.into());
+        }
+        Ok(UdpSocket::from_raw_fd(fd))
     }
 }
 
