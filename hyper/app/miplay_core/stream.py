@@ -40,6 +40,9 @@ class StreamServer:
         # PCM 断流超过 idle_timeout 就主动关掉这条 HTTP 流：音箱读到 EOF 才会
         # 退出"播放中"状态。否则连接一直挂着但没数据，音箱会永远显示在播放。
         self.idle_timeout = float(idle_timeout)
+        # 每个音箱连接都回退这么多音频再开始播：两台音箱因此对齐到同一时间轴。
+        frame = int(cfg.channels) * int(cfg.sample_width)
+        self._prefill_bytes = int(cfg.sample_rate) * frame * 300 // 1000
         self._subs: set[Subscription] = set()
         self._lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
@@ -93,7 +96,10 @@ class StreamServer:
     def _serve(self, handler: BaseHTTPRequestHandler) -> None:
         log.info("stream GET %s from %s", handler.path,
                  handler.client_address[0] if handler.client_address else "?")
-        sub = self.fanout.subscribe(f"http:{handler.client_address[0]}:{id(handler)}")
+        sub = self.fanout.subscribe(
+            f"http:{handler.client_address[0]}:{id(handler)}",
+            prefill_bytes=self._prefill_bytes,
+        )
         # 先等到第一块 PCM 再回 200。断流期间（用户已经停止投送）直接 404：
         # 音箱拿到失败会退出播放，而"能打开、立刻 EOF"的流会让它一直停在
         # “播放中”并每 2~4.5 秒重连一次，界面看起来像没停。

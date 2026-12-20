@@ -98,10 +98,16 @@ class RingBuffer:
 class Subscription:
     """Per-consumer cursor over a shared :class:`RingBuffer`."""
 
-    def __init__(self, name: str, ring: RingBuffer, max_bytes: int = 16384):
+    def __init__(self, name: str, ring: RingBuffer, max_bytes: int = 16384,
+                 prefill_bytes: int = 0):
         self.name = name
         self._ring = ring
-        self._cursor = ring.written_bytes
+        # 从「当前写入位置 - prefill」开始，而不是从最新字节开始：
+        # 两台音箱是各自独立拉 HTTP 的，连接时间差几百毫秒，若都从"此刻"开始
+        # 它们播放的音频就相差同样多，听起来是回声、忽大忽小、像在互相追。
+        # 统一回溯固定一段，两者就落在同一条时间轴上（还顺带是个抖动缓冲）。
+        oldest = max(0, ring.written_bytes - ring.capacity)
+        self._cursor = max(ring.written_bytes - max(0, int(prefill_bytes)), oldest)
         self._max_bytes = max_bytes
         self._delivered = 0
         self._skipped = 0
@@ -199,8 +205,8 @@ class Fanout:
     def publish(self, data: bytes) -> None:
         self.ring.write(data)
 
-    def subscribe(self, name: str) -> Subscription:
-        return Subscription(name, self.ring, self.max_chunk_bytes)
+    def subscribe(self, name: str, prefill_bytes: int = 0) -> Subscription:
+        return Subscription(name, self.ring, self.max_chunk_bytes, prefill_bytes)
 
     def add_sink(self, name: str, sink: Sink) -> None:
         """Start a sink.  Raises if it cannot be opened (e.g. bad ALSA card)."""
