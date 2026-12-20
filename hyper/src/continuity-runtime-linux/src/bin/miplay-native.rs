@@ -1148,6 +1148,25 @@ fn serve_one_connection(
                         emit("serve_reply", json!({"cid": 13, "sealed": true, "count": head.count, "len": env.len(), "note": "setVolumeAck"}));
                     }
                 }
+                // ACK 之后必须再把「已应用」的音量推回去（cmd 34 通知，
+                // body = 06 "volume" 07 <percent BE u32>）。少了这一条，
+                // HyperOS 会在滑动手势结束后把它缓存的旧音量恢复回去，
+                // 表现就是「调了又自己弹回来」。
+                static VOL_SEQ: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(10);
+                if let Some(c) = cipher_out.as_mut() {
+                    let mut body = Vec::with_capacity(12);
+                    body.push(6);
+                    body.extend_from_slice(b"volume");
+                    body.push(7);
+                    body.extend_from_slice(&(percent as u32).min(100).to_be_bytes());
+                    if let Ok(env) = c.seal(&body) {
+                        let seq = VOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let wire = outer::encode(34, outer::outer_type_for(34), seq, &env)?;
+                        stream.write_all(&wire)?;
+                        emit("serve_reply", json!({"cid": 34, "sealed": true, "count": seq, "len": env.len(), "note": "volumeNotify"}));
+                    }
+                }
                 continue;
             }
 

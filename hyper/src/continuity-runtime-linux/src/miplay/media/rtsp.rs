@@ -532,6 +532,11 @@ fn spawn_audio_worker(
                 sock
             });
             let mut alsa: Option<AlsaOut> = None;
+            // 按实时速率往外送 PCM。ffmpeg 解码比实时快得多，全速灌进去会让
+            // 音箱侧的缓冲一直涨、涨到上限就被丢掉，听感是周期性「跳一下」。
+            let bytes_per_sec = 48_000f64 * 4.0;
+            let started = Instant::now();
+            let mut produced: u64 = 0;
             while let Ok(adts) = rx.recv() {
                 let out = match decoder.push_adts(&adts) {
                     Ok(o) => o,
@@ -547,6 +552,17 @@ fn spawn_audio_worker(
                     continue;
                 }
                 pcm_bytes.fetch_add(out.pcm.len() as u64, Ordering::Relaxed);
+                produced += out.pcm.len() as u64;
+                let target = produced as f64 / bytes_per_sec;
+                let elapsed = started.elapsed().as_secs_f64();
+                if target > elapsed {
+                    let mut wait = target - elapsed;
+                    if wait > 0.25 {
+                        // 落后太多（例如手机侧断了一阵）就不要一次补这么多
+                        wait = 0.25;
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(wait));
+                }
                 if let Some(sock) = pcm.as_mut() {
                     match sock.write_all(&out.pcm) {
                         Ok(()) => {}
