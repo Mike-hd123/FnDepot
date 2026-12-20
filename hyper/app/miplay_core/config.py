@@ -13,7 +13,9 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-DEFAULT_SAMPLE_RATE = 44100
+# 妙播的 AAC-LC 固定 48 kHz（参考实现见非 48k 直接报错，不做重采样）。
+# 这里若写 44100，音箱拿到的 WAV 头与真实采样率不符，音高/速度都会错。
+DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
 DEFAULT_SAMPLE_WIDTH = 2  # signed 16-bit little endian
 DEFAULT_AUDIO_ID = "1582971365183456177"

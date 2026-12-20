@@ -276,6 +276,15 @@ fn reserve_fixed_port(local_ip: Ipv4Addr, port: u16) -> Result<ReservedPort> {
     }
 }
 
+/// 媒体通道端口（默认 7237，可用 MIPLAY_MEDIA_PORT 覆盖）。
+fn media_port_of(_local_ip: Ipv4Addr) -> u16 {
+    std::env::var("MIPLAY_MEDIA_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|p: &u16| *p > 0)
+        .unwrap_or(7237)
+}
+
 fn reserve_port(local_ip: Ipv4Addr) -> Result<ReservedPort> {
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
@@ -319,6 +328,7 @@ fn reserve_port(local_ip: Ipv4Addr) -> Result<ReservedPort> {
 ///
 /// 之前这里用 connect（我们主动连手机），方向反了——手机连过来的 SYN 被已连接
 /// 的 socket 拒绝，表现就是时而收到 1 秒音频、时而被 RST。
+#[allow(dead_code)]
 fn accept_reserved(
     rp: &ReservedPort,
     stop: &Arc<AtomicBool>,
@@ -555,11 +565,24 @@ pub fn run_media_channel(
     if listener.is_none() {
         listener = Some(reserve_port(local_ip)?);
     }
-    let (mut stream, local_port) = {
-        let lp = listener.as_ref().expect("listener");
-        match accept_reserved(lp, &stop)? {
-            Some(v) => v,
-            None => break,
+    // 媒体通道是我们主动连手机（真机时序）：手机在同一条连接上回 RTP，
+    // 用 accept 模式等于不发起连接，手机就无路可推。
+    let sock = match listener.take() {
+        Some(s) => s,
+        None => match reserve_fixed_port(local_ip, media_port_of(local_ip)) {
+            Ok(s) => s,
+            Err(_) => reserve_port(local_ip)?,
+        },
+    };
+    let (mut stream, local_port) = match connect_reserved(sock, phone) {
+        Ok(v) => v,
+        Err(e) => {
+            emit("media_connect_failed", serde_json::json!({"error": e.to_string()}));
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
         }
     };
     let local = format!("source_port={local_port}");
@@ -573,7 +596,15 @@ pub fn run_media_channel(
         serde_json::json!({"local": local, "peer": phone.to_string()}),
     );
     if sink.is_none() {
-        sink = Some(MediaSink::new(pcm_addr, alsa.clone())?);
+        let created = MediaSink::new(pcm_addr, alsa.clone())?;
+        emit(
+            "media_sink",
+            serde_json::json!({
+                "pcm_addr": pcm_addr.map(|a| a.to_string()),
+                "pcm_connected": created.pcm.is_some(),
+            }),
+        );
+        sink = Some(created);
     }
     let sink = sink.as_mut().expect("sink");
     let mut parser = RtspParser::new();
@@ -582,6 +613,7 @@ pub fn run_media_channel(
     let mut last_report = Instant::now();
     let mut rtp_packets: u64 = 0;
     let mut eof = false;
+    let mut raw_logged = false;
     while !stop.load(Ordering::Relaxed) {
         match stream.read(&mut buf) {
             Ok(0) => {
@@ -590,6 +622,16 @@ pub fn run_media_channel(
                 break;
             }
             Ok(n) => {
+                // 抓包里这条连接是 RTSP `$` 交织帧（协议本身没有裸 RTP）。
+                // 第一条数据打一次前 16 字节，格式不对时能一眼看出来。
+                if !raw_logged {
+                    raw_logged = true;
+                    let head: String = buf[..n.min(16)]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    emit("media_first_bytes", serde_json::json!({"hex": head, "len": n}));
+                }
                 parser.push(&buf[..n]);
                 while let Some(item) = parser.next_item() {
                     match item {
@@ -697,11 +739,7 @@ pub fn run_session(
     let mut image_sock = Some(reserve_port(local_ip)?);
     // 媒体端口固定（默认 7237，来自专有引擎配置 miplay.media_port）：
     // 手机缓存的是这个端口，随机端口会让它连到旧端口上。
-    let media_port_pref: u16 = std::env::var("MIPLAY_MEDIA_PORT")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|p| *p > 0)
-        .unwrap_or(7237);
+    let media_port_pref: u16 = media_port_of(local_ip);
     let mut media_sock = Some(match reserve_fixed_port(local_ip, media_port_pref) {
         Ok(sock) => sock,
         Err(e) => {

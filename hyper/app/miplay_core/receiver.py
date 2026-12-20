@@ -112,7 +112,7 @@ _DIAG_EVENTS = {
     "serve_auth_error", "serve_secure_channel", "serve_conn_error",
     "wfd_open", "wfd_error", "wfd_open_bad_addr", "wfd_start", "wfd_eof",
     "wfd_setup", "wfd_playing", "wfd_reply", "wfd_video_latency",
-    "media_listening", "wfd_interleaved",
+    "media_listening", "wfd_interleaved", "media_raw_rtp", "media_sink", "media_first_bytes",
     "wfd_response", "wfd_play", "media_connected", "media_eof", "media_error",
     "media_done", "media_rtsp",
     "media_channel_open", "media_channel_closed", "stream_started",
@@ -123,7 +123,8 @@ _DIAG_EVENTS = {
 def _diag_brief(event: dict) -> str:
     keep = ("cid", "sealed", "count", "len", "stage", "handled", "url", "error",
             "addr", "note", "peer", "from", "service", "image_port", "multi_port",
-            "session", "rtp_packets", "ts_bytes", "pcm_bytes", "adts_bytes")
+            "session", "rtp_packets", "ts_bytes", "pcm_bytes", "adts_bytes",
+            "method", "cseq", "body", "transport", "local", "pcm_addr", "pcm_connected")
     parts = []
     for key in keep:
         if key in event and event[key] not in (None, "", []):
