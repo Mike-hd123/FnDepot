@@ -518,6 +518,12 @@ fn map_sync_event(event: &SyncEvent) -> (String, Value) {
     }
 }
 
+/// 当前 WFD 会话的 stop 标志。run_session 只在退出后自己 store(true)，
+/// 控制线程在开新会话前用它叫停旧的，防止会话泄漏（每轮泄漏一对线程 + 一个
+/// ffmpeg 子进程，日常收流只有 ~30MB，但泄漏多了会推高整机内存）。
+static WFD_SESSION_STOP: std::sync::Mutex<Option<Arc<AtomicBool>>> =
+    std::sync::Mutex::new(None);
+
 fn watch_stdin(shutdown: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
@@ -799,8 +805,9 @@ fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(idm_short_id(&id_seed).as_bytes())
     };
+    let iface_name = args.interface_name.trim().to_owned();
     thread::spawn(move || {
-        match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev) {
+        match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev, &iface_name) {
             Ok(mut adv) => {
                 if let Err(e) = adv.serve(shutdown, |n, f| emit(n, f)) {
                     emit("advertise_error", json!({"error": e.to_string()}));
@@ -966,6 +973,11 @@ fn serve_one_connection(
 
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
+    // 媒体真正开始后要补发的两条 NOTIFY（first-audiopcm=1 / state=2）。
+    // 手机收到这两条才会把 UI 从「连接中」切成「播放中」；不发就一直卡在
+    // 连接中，约 30 秒后主动发 wfd_trigger_method: TEARDOWN 收摊。
+    let mut notify_seq: u32 = 100;
+    let mut notify_sent = false;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
@@ -985,6 +997,28 @@ fn serve_one_connection(
                 continue;
             }
             Err(e) => return Err(e.into()),
+        }
+        if !notify_sent
+            && mi_continuity_linux::miplay::media::rtsp::MEDIA_RTP_TOTAL.load(Ordering::Relaxed) > 0
+        {
+            notify_sent = true;
+            for (label, value) in [("first-audiopcm", 1u8), ("state", 2u8)] {
+                let mut payload = vec![label.len() as u8];
+                payload.extend_from_slice(label.as_bytes());
+                payload.push(0x03); // 标量类型标记
+                payload.push(value);
+                if let Some(c) = cipher_out.as_mut() {
+                    if let Ok(env) = c.seal(&payload) {
+                        let wire = outer::encode(34, outer::outer_type_for(34), notify_seq, &env)?;
+                        notify_seq = notify_seq.wrapping_add(1);
+                        stream.write_all(&wire)?;
+                        emit(
+                            "serve_notify",
+                            json!({"cid": 34, "label": label, "value": value}),
+                        );
+                    }
+                }
+            }
         }
         loop {
             let Some((head, body, used)) = outer::take(&buf) else {
@@ -1202,7 +1236,18 @@ fn serve_one_connection(
                             let local_ip = media.local_ip;
                             let pcm = media.pcm;
                             let alsa = media.alsa.clone();
-                            let stop = shutdown.clone();
+                            let stop = Arc::new(AtomicBool::new(false));
+                            // 记下本次会话的 stop 标志：同一控制连接上收到新一轮
+                            // wfd:// 时（TEARDOWN 后重投），旧会话必须被叫停，
+                            // 否则每轮留下一对「读线程 + 解码线程 + ffmpeg」。
+                            {
+                                let mut guard =
+                                    WFD_SESSION_STOP.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(old) = guard.take() {
+                                    old.store(true, Ordering::Relaxed);
+                                }
+                                *guard = Some(stop.clone());
+                            }
                             std::thread::spawn(move || {
                                 if let Err(e) =
                                     mi_continuity_linux::miplay::media::rtsp::run_session(
