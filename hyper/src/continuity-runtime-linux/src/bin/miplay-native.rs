@@ -792,7 +792,13 @@ fn spawn_advertiser(args: &Args, shutdown: Arc<AtomicBool>) {
     } else {
         args.idm_instance_id.clone()
     };
-    let id_hash: String = idm_short_id(&id_seed);
+    // idHash 是「三字符短 ID 的 Base64」，不是短 ID 本身。参考实现里的例子：
+    // 账号身份 `bsl` 广播成 `YnNs`。我们之前直接把 `R6j` 当成 idHash 发出去，
+    // 手机拿它对不上账号身份，记录就只是列表里一条没有名字的项。
+    let id_hash: String = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(idm_short_id(&id_seed).as_bytes())
+    };
     thread::spawn(move || {
         match advertise::Advertiser::bind(ipv4, &lyra_instance, &name, &id_hash, &dev) {
             Ok(mut adv) => {
@@ -850,7 +856,13 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
     } else {
         args.idm_instance_id.clone()
     };
-    let id_hash: String = idm_short_id(&id_seed);
+    // idHash 是「三字符短 ID 的 Base64」，不是短 ID 本身。参考实现里的例子：
+    // 账号身份 `bsl` 广播成 `YnNs`。我们之前直接把 `R6j` 当成 idHash 发出去，
+    // 手机拿它对不上账号身份，记录就只是列表里一条没有名字的项。
+    let id_hash: String = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(idm_short_id(&id_seed).as_bytes())
+    };
 
     // 媒体通道参数：PCM 落点（--pcm-port 为 0 时只统计不落地）+ 本端网卡地址
     // （真机 MultiPort 里声明的是本端源端口，必须绑定在这块网卡上）。

@@ -196,7 +196,9 @@ pub fn build_mi_connect_announce(
     ensure!(
         !id_hash.is_empty()
             && id_hash.len() <= 16
-            && id_hash.bytes().all(|b| b.is_ascii_alphanumeric()),
+            && id_hash
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')),
         "invalid id hash {id_hash:?}"
     );
     let instance = format!("{name}({id_hash})");
