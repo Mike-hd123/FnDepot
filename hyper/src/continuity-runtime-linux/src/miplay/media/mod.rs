@@ -49,6 +49,23 @@ impl MediaDecoder {
         })
     }
 
+    /// 明文实时流：不解密，且把 PCM 读取窗口调短。
+    ///
+    /// 默认窗口是「首批 800ms + 每批 200ms 安静期」，那是给一次性喂大块数据的
+    /// 离线路径用的；实时推流用它会让解码线程永远追不上，PCM 越积越少。
+    pub fn new_plaintext_rt() -> Result<Self> {
+        let decoder = aac::FfmpegAac::with_timeouts(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(2),
+        )?;
+        Ok(Self {
+            key: Vec::new(),
+            iv: Vec::new(),
+            decoder,
+            adts_buf: Vec::new(),
+        })
+    }
+
     /// 是否为明文媒体模式（无 AES-CBC）。
     pub fn is_plaintext(&self) -> bool {
         self.key.is_empty()

@@ -97,7 +97,9 @@ class StreamServer:
         # 先等到第一块 PCM 再回 200。断流期间（用户已经停止投送）直接 404：
         # 音箱拿到失败会退出播放，而"能打开、立刻 EOF"的流会让它一直停在
         # “播放中”并每 2~4.5 秒重连一次，界面看起来像没停。
-        first = sub.read(0.4)
+        # 推流刚开始、或手机侧刚重连时，PCM 可能要等一会儿才来。
+        # 只等 0.4 秒就回 404 会让音箱直接退出播放，这里放宽到 3 秒。
+        first = sub.read(3.0)
         if first is None:
             sub.close()
             log.info("stream GET %s refused: no pcm", handler.path)
@@ -126,11 +128,19 @@ class StreamServer:
             while True:
                 chunk = sub.read(0.5)
                 if chunk is None:
-                    if time.monotonic() - last_data > self.idle_timeout:
+                    idle = time.monotonic() - last_data
+                    if idle > self.idle_timeout:
                         log.info("stream idle %.1fs, closing client %s",
                                  self.idle_timeout,
                                  handler.client_address[0] if handler.client_address else "?")
                         break
+                    # 空档里补静音，而不是干等：音箱拿到的是连续数据流，
+                    # 不会因为几百毫秒没数据就重开连接（重开会导致音量/进度重置）。
+                    frame = self.cfg.channels * self.cfg.sample_width
+                    handler.wfile.write(
+                        b"\x00" * (self.cfg.sample_rate * frame // 20)
+                    )
+                    handler.wfile.flush()
                     continue
                 last_data = time.monotonic()
                 handler.wfile.write(chunk)

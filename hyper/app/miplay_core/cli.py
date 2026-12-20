@@ -132,7 +132,9 @@ async def _serve_async(args: argparse.Namespace) -> int:
                                                 name="local%d" % i))
     # PCM 断流 2 秒就关掉音箱的 HTTP 流，让它读到 EOF 退出播放态；
     # 4 秒还没恢复就下发 player_stop 兜底（原来 30 秒太长，音箱会一直"在播放"）。
-    STREAM_IDLE_CLOSE_SECONDS = 2.0
+    # 手机推流本身是突发的：PCM 供给会有几百毫秒到一两秒的空档。
+    # 阈值给到 12 秒，避免正常播放中被判成"断流"而把音箱停掉。
+    STREAM_IDLE_CLOSE_SECONDS = 12.0
     stream = StreamServer(cfg, fanout, idle_timeout=STREAM_IDLE_CLOSE_SECONDS)
     stream.start()
     xiaomi = None
@@ -259,7 +261,9 @@ async def _serve_async(args: argparse.Namespace) -> int:
             await asyncio.sleep(1.0)
             selected = selected_dids(cfg)
             age = receiver.state().get("last_frame_age_ms")
-            live = age is not None and age < 1000
+            # 1 秒太紧：RTP 是突发的，正常播放里也会出现 >1s 的空档，
+            # 那样会反复 stop → 再 push，表现就是"一会儿有一会儿没"。
+            live = age is not None and age < 5000
             if not pushed_dids:
                 first_frame.clear()
                 # 停播后音箱会自己反复重连我们的 WAV 流（实测每 2~4.5 秒一次，

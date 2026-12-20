@@ -517,7 +517,7 @@ fn spawn_audio_worker(
     std::thread::Builder::new()
         .name("miplay-audio-out".into())
         .spawn(move || {
-            let mut decoder = match MediaDecoder::new_plaintext() {
+            let mut decoder = match MediaDecoder::new_plaintext_rt() {
                 Ok(d) => d,
                 Err(e) => {
                     emit_line(

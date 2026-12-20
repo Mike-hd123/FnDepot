@@ -1129,6 +1129,29 @@ fn serve_one_connection(
                 continue;
             }
 
+            // cmd 12（SetVolume）：载荷前 4 字节是大端百分比（0..100）。
+            // 真机回一个空 body 的 ACK（cmd 13），音量值只体现在事件里。
+            // 这里把音量转成事件交给控制台，由它去调云端把音箱设成同一个值。
+            if head.cid == 12 {
+                let percent = if inner.len() >= 4 {
+                    i32::from_be_bytes([inner[0], inner[1], inner[2], inner[3]]).clamp(0, 100)
+                } else {
+                    100
+                };
+                emit(
+                    "volume",
+                    json!({"percent": percent, "source": "xiaomi", "raw_len": inner.len()}),
+                );
+                if let Some(c) = cipher_out.as_mut() {
+                    if let Ok(env) = c.seal(&[]) {
+                        let wire = outer::encode(13, outer::outer_type_for(13), head.count, &env)?;
+                        stream.write_all(&wire)?;
+                        emit("serve_reply", json!({"cid": 13, "sealed": true, "count": head.count, "len": env.len(), "note": "setVolumeAck"}));
+                    }
+                }
+                continue;
+            }
+
             // cmd 20（GetMediaInfo）→ 真机回的是 cmd 34 推送 mediaInfoEx。
             // 明文 29 字节，与开机时那条 cmd 34 完全一致（无 OPack 头）。
             const MEDIA_INFO_EX: &[u8] = &[
