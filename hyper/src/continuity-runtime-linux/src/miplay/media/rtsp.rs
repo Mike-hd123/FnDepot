@@ -210,18 +210,33 @@ pub fn build_ok(cseq: u32, extra: &[(&str, &str)], content_type: Option<&str>, b
     s
 }
 
-pub fn build_video_latency(cseq: u32, bitrate: u64, rtp_packets: u64) -> String {
+/// 反馈给手机的标称延迟（毫秒）。手机用它调整发送节奏，报 0 会让它以为
+/// 接收端没有缓冲。
+const MIPLAY_REPORT_LATENCY_MS: u64 = 150;
+
+pub fn build_video_latency(
+    cseq: u32,
+    latency_ms: u64,
+    bitrate: u64,
+    rtp_packets: u64,
+) -> String {
     format!(
         "VIDEO_LATENCY rtsp://localhost/wfd1.0 RTSP/1.0\r\n\
          User-Agent: {RTSP_UA}\r\n\
          CSeq: {cseq}\r\n\
          Content-Type: text/parameters\r\n\
-         latency:0\r\n\
+         latency:{latency_ms}\r\n\
          bitrate:{bitrate}\r\n\
          rtpPacketNum:{rtp_packets}\r\n\
          Content-Length:0\r\n\r\n"
     )
 }
+
+/// 媒体线程实时发布的计数（RTP 包数 / TS 字节数）。
+/// 控制通道的 VIDEO_LATENCY 反馈要用它们算码率、报包序号；之前这里恒为 0，
+/// 等于一直告诉手机「我没收到数据、码率 0」。
+pub static MEDIA_RTP_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static MEDIA_TS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// 预留一个本地端口（用于 `MultiPort` 里的 image_port / multi_port）。
 ///
@@ -499,6 +514,7 @@ impl MediaSink {
 
     pub fn feed_ts(&mut self, data: &[u8]) -> Result<()> {
         self.ts_bytes += data.len() as u64;
+        MEDIA_TS_TOTAL.store(self.ts_bytes, Ordering::Relaxed);
         let adts = self.demux.push(data);
         if adts.is_empty() {
             return Ok(());
@@ -713,6 +729,7 @@ pub fn run_media_channel(
                         // RTP 载荷才是 MPEG-TS（不是裸 TS 流）。
                         RtspItem::Interleaved { payload, .. } => {
                             rtp_packets += 1;
+                            MEDIA_RTP_TOTAL.store(rtp_packets, Ordering::Relaxed);
                             let cc = payload.first().map(|b| (b & 0x0f) as usize).unwrap_or(0);
                             let off = 12 + 4 * cc;
                             if payload.len() > off {
@@ -849,6 +866,7 @@ pub fn run_session(
     let mut rtp_packets: u64 = 0;
     let mut last_latency = Instant::now();
     let mut latency_cseq = 1000u32;
+    let mut last_ts_bytes = 0u64;
     let mut buf = vec![0u8; 32 * 1024];
 
     while !stop.load(Ordering::Relaxed) {
@@ -972,17 +990,26 @@ pub fn run_session(
                 }
             }
         }
-        if playing && last_latency.elapsed() >= Duration::from_millis(500) {
-            emit(
-                "wfd_interleaved",
-                serde_json::json!({"rtp_packets": rtp_packets}),
-            );
-        }
-        if playing && last_latency.elapsed() >= Duration::from_millis(300) {
+        if playing && last_latency.elapsed() >= Duration::from_millis(250) {
+            let interval_ms = last_latency.elapsed().as_millis().max(1) as u64;
             last_latency = Instant::now();
             latency_cseq = latency_cseq.wrapping_add(1);
-            let body = build_video_latency(latency_cseq, 0, rtp_packets);
+            let rtp = MEDIA_RTP_TOTAL.load(Ordering::Relaxed);
+            let ts = MEDIA_TS_TOTAL.load(Ordering::Relaxed);
+            let bitrate = ts.saturating_sub(last_ts_bytes) * 8 * 1000 / interval_ms;
+            last_ts_bytes = ts;
+            // latency 报实测端到端延迟；这里用「已解码但尚未播完」的保守值。
+            let body = build_video_latency(latency_cseq, MIPLAY_REPORT_LATENCY_MS, bitrate, rtp);
             let _ = stream.write_all(body.as_bytes());
+            emit(
+                "wfd_video_latency",
+                serde_json::json!({
+                    "cseq": latency_cseq,
+                    "latency_ms": MIPLAY_REPORT_LATENCY_MS,
+                    "bitrate": bitrate,
+                    "rtp": rtp,
+                }),
+            );
         }
     }
     emit(
