@@ -69,9 +69,14 @@ pub fn decode(buf: &[u8]) -> Option<OuterHeader> {
     if buf.len() < OUTER_LEN || buf[0] != OUTER_TAG {
         return None;
     }
+    // 手机发来的帧 offset[3] 常带一个 0x01 标志位（in 方向），不是 cid 高位。
+    // 之前按 u16 LE 读，把 cmd 6 读成 262、cmd 26 读成 282、cmd 86 读成 342，
+    // FIXED_REPLY_OF 表（6→7 / 26→27 / 86→87）全部匹配不上，手机心跳和查询
+    // 一律无应答，40 秒后发 wfd_trigger_method: TEARDOWN。原版 mixplay 正确
+    // 按单字节 cid 解析。cid 取低字节，屏蔽该标志位。
     Some(OuterHeader {
         outer_type: buf[1],
-        cid: u16::from_le_bytes([buf[2], buf[3]]),
+        cid: buf[2] as u16,
         count: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
         body_len: buf[8] as usize,
     })
