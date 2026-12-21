@@ -95,7 +95,7 @@ p = sys.argv[1]
 with open(p, 'rb') as f:
     d = bytearray(f.read())
 old = b'.guicang-devices'
-new = b'guicang-devices' + b'\x00'
+new = b'guicang-devices/'   # 16B 等长；尾随斜杠被 filepath.Join 规整，避免 \0 破坏路径
 assert len(old) == len(new) == 16
 i = d.find(old)
 if i < 0:

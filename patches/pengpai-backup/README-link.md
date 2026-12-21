@@ -20,7 +20,7 @@
 | 层 | 改动 |
 |---|---|
 | **磁盘** | `.guicang-devices` → `guicang-devices`（mv，唯一目录） |
-| **Go 二进制** | `guicang-console-amd64` 里 `.guicang-devices`(16B) → `guicang-devices\0`(16B) 等长替换 |
+| **Go 二进制** | `guicang-console-amd64` 里 `.guicang-devices`(16B) → `guicang-devices/`(16B) 等长替换（尾随斜杠被 `filepath.Join` 规整；**不能用 `\0`**，否则路径被截断导致界面读不到备份记录） |
 | **Python** | `managed_storage.py` 的 `DEVICE_ROOTS = 'guicang-devices'` |
 
 ## 为什么不用 bind mount / 软链接
@@ -109,7 +109,7 @@ printf '%s\n' "$P" | HOME=/tmp smbclient '//127.0.0.1/XiaomiStorage' -p 1445 -U 
 ## 关键约束
 
 - **Go 二进制改名必须停应用**（`Text file busy`）。用临时文件 + `os.replace` 原子替换。
-- **等长替换**：`.guicang-devices`(16B) → `guicang-devices\0`(16B)，文件大小不变，不影响其他字符串偏移。
+- **等长替换**：`.guicang-devices`(16B) → `guicang-devices/`(16B)，文件大小不变，不影响其他字符串偏移。尾随斜杠会被 `filepath.Join` 规整掉；**绝不能用 `\0` 填充**——Go 字符串按长度截取，NUL 会进入路径，导致 Go 后端读不到 `.AllBackup` 备份记录（界面空白）。这个坑实测踩过。
 - **应用升级会覆盖**：Go 二进制、managed_storage.py、smb.conf、cmd/main 都会被新版本冲掉，升级后重跑 `apply-link.sh`。
 - **授权目录仍需系统设置页手动授权**（补丁不提供授权 UI；fnOS 开放 API `pickSharedFile` 可后续加）。
 - 文件权限：授权目录里 owner 非 pengpai 且无 pengpai TrimACL ACE 的老文件，SMB 读会失败；系统授权时 ACE 带继承，新文件自动继承。
