@@ -30,6 +30,25 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import backup_info
+import trim_api
+
+
+def _smbd_running():
+    """澎湃备份的 smbd（文件广播）是否在跑。"""
+    try:
+        out = subprocess.run(["pgrep", "-f", "smbd --foreground.*pengpai"],
+                             capture_output=True, text=True, timeout=3)
+        return bool((out.stdout or "").strip())
+    except Exception:
+        return False
+
+
+def _smb_display_name():
+    cfg = backup_info._read_json(backup_info.APP_JSON) or {}
+    return str((cfg.get("settings") or {}).get("displayName") or "")
+
 APP_DIR = os.environ.get("APP_DIR", "/usr/local/apps/@appcenter/mike-hyper")
 PORT = int(os.environ.get("PORT", "18081") or 18081)
 HC_SOCKET = os.environ.get("HC_SOCKET", "/var/apps/mike-hyper/var/hc.sock")
@@ -1876,6 +1895,23 @@ class Handler(BaseHTTPRequestHandler):
                                "error": res.get("_error", "")})
         if p == "/api/remote/status":
             return self._json(remote_status())
+        if p == "/api/fileshare/info":
+            out = {"available": False, "folders": [], "reason": "", "broadcast": {}}
+            try:
+                out["folders"] = trim_api.shared_folders()
+                out["available"] = True
+            except Exception as e:
+                out["reason"] = str(e)
+            try:
+                out["broadcast"] = {"running": _smbd_running(), "name": _smb_display_name()}
+            except Exception:
+                pass
+            return self._json(out)
+        if p == "/api/backup/info":
+            return self._json(backup_info.overview())
+        if p == "/api/backup/device":
+            nm = (urllib.parse.parse_qs(parsed.query).get("name") or [""])[0]
+            return self._json(backup_info.device_detail(nm))
         if p.startswith("/api/"):
             return self._json({"error": "unknown api"}, 404)
         return self._static(p)
@@ -2014,6 +2050,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "account_scope": ACCOUNT_SCOPE,
                                "message": "账号范围已保存：" + ACCOUNT_SCOPE_LABELS.get(ACCOUNT_SCOPE, ACCOUNT_SCOPE)})
+        if p == "/api/fileshare/revoke":
+            data = self._body_json()
+            path = str(data.get("path") or "").strip()
+            if not path.startswith("/"):
+                return self._json({"ok": False, "error": "路径必须是绝对路径"}, 400)
+            try:
+                trim_api.del_shared_folder(path)
+                return self._json({"ok": True, "path": path})
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
         return self._json({"error": "unknown api"}, 404)
 
 

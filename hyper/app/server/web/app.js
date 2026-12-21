@@ -811,12 +811,145 @@ $('#accountLogout').addEventListener('click', async () => {
   await loadAccount(); await loadDevices();
 });
 
+// ===== 文件管理（真实数据）=====
+async function loadFileShare() {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const r = await api('/api/fileshare/info');
+  const bc = r.broadcast || {};
+  set('fsBroadcastState', bc.running ? '运行中' : '未运行');
+  set('fsBroadcastName', bc.name || '—');
+  set('fsSvcHint', bc.running ? 'SMB 广播中' : '未广播');
+  // 设置页开关/名称回填
+  const cb = document.getElementById('fsBroadcast');
+  if (cb) { cb.checked = !!bc.running; const lb = document.getElementById('fsBroadcastLabel'); if (lb) lb.textContent = bc.running ? '启用' : '停用'; }
+  const nm = document.getElementById('fsName'); if (nm && bc.name) nm.value = bc.name;
+
+  const list = document.getElementById('fsDirList');
+  if (!list) return;
+  if (!r.available) {
+    set('fsDirCount', '不可用');
+    list.innerHTML = '<div class="empty">' + esc(r.reason || '读取授权目录失败') + '</div>';
+    return;
+  }
+  const dirs = r.folders || [];
+  set('fsDirCount', dirs.length + ' 个授权目录');
+  if (!dirs.length) {
+    list.innerHTML = '<div class="empty">还没有授权目录，点上方「选择并授权目录」添加</div>';
+    return;
+  }
+  list.innerHTML = dirs.map((d, i) =>
+    '<div class="dir-row"><span class="dir-path">▤ ' + esc(d) + '</span>' +
+    '<button class="ghost dir-del" data-path="' + esc(d) + '" style="padding:4px 10px;font-size:12px">取消授权</button></div>').join('');
+  list.querySelectorAll('.dir-del').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('取消对该目录的授权？手机将无法再浏览它。\n' + b.dataset.path)) return;
+    const rr = await api('/api/fileshare/revoke', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({path: b.dataset.path}),
+    });
+    toast(rr.ok ? '已取消授权' : ('取消失败：' + (rr.error || '未知')), !rr.ok);
+    if (rr.ok) loadFileShare();
+  }));
+}
+
+$('#fsAddDir') && $('#fsAddDir').addEventListener('click', async () => {
+  try {
+    const path = await pickAndAuthorizeSharedDir();
+    if (!path) { toast('已取消或未选中目录'); return; }
+    toast('已授权：' + path);
+    await loadFileShare();
+    await loadBackupInfo();
+  } catch (e) {
+    toast('授权失败：' + String((e && e.message) || e), true);
+  }
+});
+$('#fsRefreshDirs') && $('#fsRefreshDirs').addEventListener('click', () => loadFileShare());
+
+// ===== 备份信息（真实数据，按设备切换）=====
+let bkDevices = [];
+let bkCurrent = '';
+
+async function loadBackupInfo() {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const r = await api('/api/backup/info');
+  bkDevices = r.devices || [];
+  set('bkStatus', r.receiver_enabled === null ? '未知' : (r.receiver_enabled ? (r.receiver_paused ? '已暂停' : '运行中') : '已停用'));
+  set('bkDevices', (r.device_count || 0) + ' 台');
+  set('bkSize', r.total_size_human || '0 B');
+  set('bkRetention', (r.retention == null ? '—' : r.retention + ' 份'));
+  set('bkOverviewHint', r.available ? (r.path || '') : (r.reason || ''));
+  const root = document.getElementById('bkRootDir');
+  if (root && r.path && !root.value) root.value = r.path;
+
+  const box = document.getElementById('bkDeviceList');
+  if (!box) return;
+  if (!r.available) {
+    box.innerHTML = '<div class="empty">' + esc(r.reason || '读不到备份数据') +
+      '<br><span style="font-size:12px">可在「文件管理」页点「选择并授权目录」把备份根目录授权给本应用</span></div>';
+    set('bkDevHint', '无数据');
+    return;
+  }
+  if (!bkDevices.length) {
+    box.innerHTML = '<div class="empty">还没有设备备份过</div>';
+    set('bkDevHint', '0 台');
+    return;
+  }
+  set('bkDevHint', bkDevices.length + ' 台 · 点击切换');
+  box.innerHTML = bkDevices.map((d) => {
+    const parts = String(d.name).split('--');
+    const model = parts[0] || d.name;
+    const did = parts[1] || '';
+    return '<div class="dev' + (d.name === bkCurrent ? ' active' : '') + '" data-name="' + esc(d.name) + '">' +
+      '<div class="ico">📱</div><h4>' + esc(model) + '</h4>' +
+      '<p>' + esc(d.size_human) + ' · ' + d.files + ' 个文件</p>' +
+      (did ? '<span class="tag">' + esc(did.slice(0, 10)) + '</span>' : '') + '</div>';
+  }).join('');
+  box.querySelectorAll('.dev').forEach((el) => el.addEventListener('click', () => {
+    bkCurrent = el.dataset.name;
+    box.querySelectorAll('.dev').forEach((x) => x.classList.toggle('active', x === el));
+    loadBackupDevice(bkCurrent);
+  }));
+  if (!bkCurrent && bkDevices.length) {
+    bkCurrent = bkDevices[0].name;
+    box.querySelector('.dev') && box.querySelector('.dev').classList.add('active');
+    loadBackupDevice(bkCurrent);
+  }
+}
+
+async function loadBackupDevice(name) {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const box = document.getElementById('bkDeviceDetail');
+  if (!box) return;
+  const parts = String(name).split('--');
+  set('bkDetailTitle', parts[0] || name);
+  set('bkDetailHint', '读取中…');
+  box.innerHTML = '<div class="empty">读取中…</div>';
+  const r = await api('/api/backup/device?name=' + encodeURIComponent(name));
+  if (!r.ok) { box.innerHTML = '<div class="empty">' + esc(r.error || '读取失败') + '</div>'; set('bkDetailHint', '读取失败'); return; }
+  const batches = r.batches || [];
+  set('bkDetailHint', r.size_human + ' · ' + batches.length + ' 个备份批次');
+  let html = '<div class="dir-row"><span class="dir-path">总计 ' + esc(r.size_human) + ' · ' + r.files + ' 个文件</span>' +
+    '<span class="dir-tag">' + batches.length + ' 个批次</span></div>';
+  if (!batches.length) {
+    html += '<div class="empty">该设备还没有备份批次</div>';
+  } else {
+    html += batches.map((b) =>
+      '<div class="dir-row"><span class="dir-path">🗂 ' + esc(b.id) +
+      '<br><span style="font-size:12px;color:var(--muted)">' + esc(b.mtime_human) + '</span></span>' +
+      '<span class="dir-tag">' + esc(b.size_human) + ' · ' + b.files + ' 个文件</span></div>').join('');
+  }
+  if ((r.linked_dirs || []).length) {
+    html += '<p class="note" style="margin-top:12px">已投影的授权目录：' +
+      r.linked_dirs.map((l) => esc(l.name) + ' → ' + esc(l.target)).join('、') + '</p>';
+  }
+  box.innerHTML = html;
+}
+
 (async function init() {
   applySidebarState();
   showPage((location.hash || '#transfer').slice(1));
   await handleAuthCallback();
   await loadStatus();
-  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs()]);
+  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadFileShare(), loadBackupInfo()]);
   setInterval(loadStatus, 15000);
   setInterval(pollTransfer, 3000);
 })();

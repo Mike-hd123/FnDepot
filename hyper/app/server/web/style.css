@@ -113,3 +113,12 @@ button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8
   .devices{grid-template-columns:minmax(0,1fr)}
   .actions button{flex-basis:100%}
 }
+
+/* 备份信息统计卡片 */
+.stat-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.stat{background:var(--bg,#f8fafc);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.stat-k{display:block;color:var(--muted);font-size:12px;margin-bottom:6px}
+.stat-v{font-size:17px;color:var(--ink,#0f172a)}
+.dir-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:var(--bg,#f8fafc);margin-bottom:8px}
+.dir-row .dir-path{font-size:13px;word-break:break-all}
+.dir-row .dir-tag{font-size:11px;color:var(--muted);white-space:nowrap}
