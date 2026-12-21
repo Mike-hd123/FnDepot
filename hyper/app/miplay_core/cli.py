@@ -268,6 +268,8 @@ async def _serve_async(args: argparse.Namespace) -> int:
             # 1 秒太紧：RTP 是突发的，正常播放里也会出现 >1s 的空档，
             # 那样会反复 stop → 再 push，表现就是"一会儿有一会儿没"。
             live = age is not None and age < 5000
+            # 同步给 stream：停止投送后让活跃流 EOF、重连给空流，音箱静默退出播放。
+            stream.set_live(live)
             if not pushed_dids:
                 first_frame.clear()
                 # 停播后音箱会自己反复重连我们的 WAV 流（实测每 2~4.5 秒一次，

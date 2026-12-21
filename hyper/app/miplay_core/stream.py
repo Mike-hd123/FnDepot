@@ -48,6 +48,26 @@ class StreamServer:
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.clients = 0
+        # 停止投送后必须让音箱读到 EOF，否则它一直读到补的静音流，永远停在
+        # "播放中"并每 12 秒重连一次。player_stop 对部分固件（OH2 等）返回成功
+        # 却不真停，让流 EOF 是唯一能让它退出的办法。
+        self._accepting = threading.Event()
+        self._accepting.set()
+
+    def set_live(self, live: bool) -> None:
+        """投送中=True；停止后=False。
+
+        停止时主动关闭所有活跃订阅：sub.read() 立即返回 None → 各 HTTP 流
+        走 EOF 正常结束，音箱读到 EOF 就静默退出"播放中"，不会弹"播放失败"。
+        """
+        if live:
+            self._accepting.set()
+            return
+        self._accepting.clear()
+        with self._lock:
+            subs = list(self._subs)
+        for sub in subs:
+            sub.close()
 
     def start(self) -> None:
         outer = self
@@ -63,6 +83,26 @@ class StreamServer:
                 if path != "/stream/live.wav" and not re.fullmatch(
                         r"/stream/[^/]+/live.wav", path):
                     self.send_error(404)
+                    return
+                # 停止投送后，音箱仍会重连。给 404 会让它弹"播放失败"；
+                # 正确做法是回 200 + WAV 头后立刻 EOF，音箱当成流播完了静默退出。
+                if not outer._accepting.is_set():
+                    # 音箱停止投送后会每秒重连几十次，日志限流避免刷爆。
+                    with outer._lock:
+                        outer._eof_logs = getattr(outer, "_eof_logs", 0) + 1
+                        n_eof = outer._eof_logs
+                    if n_eof <= 3 or n_eof % 50 == 0:
+                        log.info("stream GET %s graceful EOF: not live (#%d)", path, n_eof)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Cache-Control", "no-cache, no-store")
+                    self.send_header("Connection", "close")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(wav_header(
+                        outer.cfg.sample_rate, outer.cfg.channels, outer.cfg.sample_width
+                    ))
+                    self.wfile.flush()
                     return
                 outer._serve(self)
 
@@ -131,6 +171,9 @@ class StreamServer:
             handler.wfile.write(first)
             handler.wfile.flush()
             last_data = time.monotonic()
+            # 上次向该音箱喂字节（数据或静音）的时刻：空档补静音按实际
+            # 流逝时间喂等量，保证给音箱的字节流长期严格 1x 实时。
+            last_feed = last_data
             while True:
                 chunk = sub.read(0.5)
                 if chunk is None:
@@ -142,13 +185,22 @@ class StreamServer:
                         break
                     # 空档里补静音，而不是干等：音箱拿到的是连续数据流，
                     # 不会因为几百毫秒没数据就重开连接（重开会导致音量/进度重置）。
+                    # 按「距上次喂食的实际流逝时间」补等量静音（封顶 0.55s），
+                    # 长期速率正好 1x 实时。之前每 0.5s 只写 //20（约 50ms
+                    # 的量，速率仅实时的 1/10）：手机推流是突发的，空档期间
+                    # 音箱缓冲必被抽干，各台断流恢复行为不同，多台之间越播
+                    # 越不齐，单台也会周期性「跳一下」。
+                    now = time.monotonic()
+                    elapsed = min(now - last_feed, 0.55)
+                    last_feed = now
                     frame = self.cfg.channels * self.cfg.sample_width
                     handler.wfile.write(
-                        b"\x00" * (self.cfg.sample_rate * frame // 20)
+                        b"\x00" * int(self.cfg.sample_rate * frame * elapsed)
                     )
                     handler.wfile.flush()
                     continue
                 last_data = time.monotonic()
+                last_feed = last_data
                 handler.wfile.write(chunk)
                 handler.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
