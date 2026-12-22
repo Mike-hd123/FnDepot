@@ -10,6 +10,7 @@
 #   2. Go 二进制 .guicang-devices(16B) -> guicang-devices\0(16B) 等长替换
 #   3. Python DEVICE_ROOTS 改名 + mSubPaths + mType=20
 #   4. cmd/main 注入 start 钩子 + 安装 link-share.sh + 立即投影
+#   5. 修正 config/privilege（见 apply-privilege.sh，SMB 建删权限）
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -55,7 +56,7 @@ if pgrep -f 'guicang-console-amd64' >/dev/null 2>&1; then
 fi
 
 # ---------- 1. 磁盘目录改名 ----------
-echo '== 1/5 磁盘目录改名 =='
+echo '== 1/6 磁盘目录改名 =='
 SHARE_ROOT=""
 lr=""
 if [ -f "$VAR/state/storage-runtime.json" ]; then
@@ -84,7 +85,7 @@ if findmnt -M "$NEW" >/dev/null 2>&1; then
 fi
 
 # ---------- 2. Go 二进制改名 ----------
-echo '== 2/5 Go 二进制改名 =='
+echo '== 2/6 Go 二进制改名 =='
 if grep -q '\.guicang-devices' "$BIN" 2>/dev/null; then
     cp -a "$BIN" "$BIN.bak_$STAMP"
     echo "BIN_BACKUP=$BIN.bak_$STAMP" >> "$STATE"
@@ -111,7 +112,7 @@ print('   已替换 offset=%d' % i)
 PYEOF
 
 # ---------- 3. Python 改名 ----------
-echo '== 3/5 Python 改名 + mSubPaths + mType=20 =='
+echo '== 3/6 Python 改名 + mSubPaths + mType=20 =='
 if ! grep -q "DEVICE_ROOTS = 'guicang-devices'" "$MS" 2>/dev/null; then
     cp -a "$MS" "$MS.bak_$STAMP"
     echo "MS_BACKUP=$MS.bak_$STAMP" >> "$STATE"
@@ -120,7 +121,7 @@ python3 "$HERE/lib/rename.patch.py" "$MS"
 python3 -m py_compile "$MS" || die 'managed_storage.py 语法校验失败'
 
 # ---------- 4. cmd/main 注入 ----------
-echo '== 4/5 cmd/main 注入 start 钩子 =='
+echo '== 4/6 cmd/main 注入 start 钩子 =='
 if ! grep -q 'pengpai-link-patch' "$MAIN"; then
     cp -a "$MAIN" "$MAIN.bak_$STAMP"
     echo "MAIN_BACKUP=$MAIN.bak_$STAMP" >> "$STATE"
@@ -129,13 +130,22 @@ python3 "$HERE/lib/main-link.patch.py" "$MAIN"
 bash -n "$MAIN" || die 'cmd/main 语法校验失败'
 
 # ---------- 5. 安装投影脚本 ----------
-echo '== 5/5 安装投影脚本 =='
+echo '== 5/6 安装投影脚本 =='
 RUNTIME="$DEST/pengpai-patch"
 mkdir -p "$RUNTIME"
 install -m 0755 "$HERE/lib/link-share.sh" "$RUNTIME/link-share.sh"
 chown -R pengpai.yueqihe:pengpai.yueqihe "$RUNTIME" 2>/dev/null || :
 bash -n "$RUNTIME/link-share.sh" || die 'link-share.sh 语法校验失败'
 echo "INSTALLED_AT=$STAMP" >> "$STATE"
+
+# ---------- 6. 应用运行组（SMB 建删权限） ----------
+echo '== 6/6 应用运行组修正 =='
+PRIV_DIR="$(cd "$(dirname "$MAIN")/.." && pwd)"
+if [ -x "$HERE/apply-privilege.sh" ]; then
+    bash "$HERE/apply-privilege.sh"
+else
+    echo "   WARN: 缺少 apply-privilege.sh，SMB 建删权限可能不生效" >&2
+fi
 
 echo
 echo '安装完成。启动应用：'

@@ -1,0 +1,9 @@
+[Unit]
+Description=监测澎湃备份设备目录变化，新设备自动补挂 shared/
+
+[Path]
+PathModified=/vol2/1000/backup/PengpaiBackup/小米账号-3853-bc378280/backups/guicang-devices
+Unit=pengpai-share-mount.service
+
+[Install]
+WantedBy=paths.target

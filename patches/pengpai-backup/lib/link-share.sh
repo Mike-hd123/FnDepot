@@ -18,6 +18,7 @@ VAR="${TRIM_PKGVAR:-/vol1/@appdata/pengpai.yueqihe}"
 LOG="$VAR/pengpai-link.log"
 log() { printf '%s %s\n' "$(date '+%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || :; }
 
+
 find_share_root() {
     local lr=""
     if [ -f "$VAR/state/storage-runtime.json" ]; then
@@ -86,6 +87,37 @@ if [ -f "$SMB" ]; then
         smbd_pid="$(pgrep -f 'smbd --foreground' | head -1 || :)"
         [ -n "$smbd_pid" ] && kill -HUP "$smbd_pid" 2>/dev/null || :
     fi
+fi
+
+# --- 延迟二次校正（2026-12-22）---
+# guicang 每次启动会在服务就绪后重写 smb.conf，把 wide links/follow symlinks
+# 改回 no；本钩子跑在它之前，会被覆盖。这里起一个后台任务，稍后重新校正。
+# 同一时间只允许一个后台任务（用锁文件防重复）。
+LOCK="$VAR/.link-share-late.lock"
+if [ -f "$SMB" ] && [ ! -f "$LOCK" ]; then
+    : > "$LOCK" 2>/dev/null || :
+    ( sleep 20
+      for i in 1 2 3; do
+          ch=0
+          grep -q '^[[:space:]]*wide links = yes' "$SMB" || {
+              sed -i 's/^[[:space:]]*wide links = .*/wide links = yes/' "$SMB"
+              grep -q 'wide links' "$SMB" || sed -i '/^\[global\]/a wide links = yes' "$SMB"
+              ch=1
+          }
+          grep -q '^[[:space:]]*follow symlinks = yes' "$SMB" || {
+              sed -i 's/^[[:space:]]*follow symlinks = .*/follow symlinks = yes/' "$SMB"
+              grep -q 'follow symlinks' "$SMB" || sed -i '/^\[global\]/a follow symlinks = yes' "$SMB"
+              ch=1
+          }
+          if [ "$ch" = 1 ]; then
+              log "延迟校正：smb.conf 已被重写，已改回 wide links/follow symlinks = yes"
+              sp="$(pgrep -f 'smbd --foreground' | head -1 || :)"
+              [ -n "$sp" ] && kill -HUP "$sp" 2>/dev/null || :
+          fi
+          sleep 15
+      done
+      rm -f "$LOCK" 2>/dev/null || :
+    ) >/dev/null 2>&1 &
 fi
 
 log "投影收敛完成"
