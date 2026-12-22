@@ -16,6 +16,21 @@ const UA: &str = "MiHome/6.0 (Linux; Android 10)";
 pub const DEFAULT_AUDIO_ID: &str = "1674538785546746632";
 const DEFAULT_CP_ID: &str = "355454500";
 
+/// 给每台音箱一个**独立**的 audio_id（对齐 MixPlay `audio_id_for`）。
+///
+/// 小米妙播按 audio_id 归组：多台共用同一个 audio_id 时，云端会把它们
+/// 合成一个播放组，只有先开播的那台真正出声，其余设备 `player_get_status`
+/// 显示"播放中"、position 也在走，但不出声。这里按 deviceID 派生一个
+/// 稳定的 19 位数字，保证同一台设备每次一致、不同设备互不相同。
+pub fn audio_id_for(device_id: &str) -> String {
+    let digits: String = device_id.chars().filter(|c| c.is_ascii_digit()).collect();
+    let did = if digits.is_empty() { "0".to_owned() } else { digits };
+    let padded = format!("{:0>17}", did);
+    let mut aid = format!("15{padded}");
+    aid.truncate(19);
+    aid
+}
+
 /// 云端是否接受（ubus 回包 code=0）
 fn code_ok(value: &Value) -> bool {
     value.get("code").and_then(Value::as_i64).unwrap_or(-1) == 0
@@ -140,7 +155,7 @@ impl Mina {
     pub fn play_by_music_url(&self, device_id: &str, url: &str, audio_id: &str) -> anyhow::Result<Value> {
         let music = json!({
             "payload": {
-                "audio_type": "MUSIC",
+                "audio_type": "",
                 "audio_items": [{
                     "item_id": {
                         "audio_id": audio_id,

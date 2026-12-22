@@ -203,7 +203,7 @@ pub fn build_play(phone_ip: Ipv4Addr, cseq: u32, session: &str) -> String {
 /// 带 `Session` 头的 RTSP 报文，它就认为接收端掉了，主动发
 /// `SET_PARAMETER wfd_trigger_method: TEARDOWN` 收摊（实测 34~39 秒）。
 /// 按 RFC 2326，保活报文必须带 `Session` 头才算续命，所以这里单独发一条
-/// `OPTIONS *`，而不是给 VIDEO_LATENCY 加头（那条报文手机可能不认）。
+/// `GET_PARAMETER` 并带上 `Session` 头，而不是给 VIDEO_LATENCY 加头（那条报文手机可能不认）。
 /// 手机用 `wfd_trigger_method: TEARDOWN` 通知接收端主动收摊，
 /// 接收端要真的发一条 TEARDOWN 请求（RFC 2326），只回 200 是不完整的。
 pub fn build_teardown(cseq: u32, session: &str) -> String {
@@ -213,10 +213,11 @@ pub fn build_teardown(cseq: u32, session: &str) -> String {
 }
 
 pub fn build_keepalive(cseq: u32, session: &str) -> String {
-    // 手机自己的保活就是这条（每 10 秒一次、无 body、无 Content-Type），
-    // 我们照抄。之前发 OPTIONS * 手机会认，但会顺带把整套协商重放一遍。
-    let _ = session;
-    format!("GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nUser-Agent: {RTSP_UA}\r\nCSeq: {cseq}\r\n\r\n")
+    // 手机 SETUP 应答给 `Session: <id>;timeout=20`，要求 20 秒内收到
+    // **带 Session 头**的 RTSP 报文才续命（RFC 2326）。之前照抄手机自己的
+    // 保活格式（GET_PARAMETER 不带 Session）→ 手机判定接收端掉线，
+    // 34~39 秒后主动 TEARDOWN。这里必须带上 Session 头。
+    format!("GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nUser-Agent: {RTSP_UA}\r\nCSeq: {cseq}\r\nSession: {session}\r\n\r\n")
 }
 
 pub fn build_ok(cseq: u32, extra: &[(&str, &str)], content_type: Option<&str>, body: &str) -> String {
@@ -1075,30 +1076,28 @@ pub fn run_session(
                         // 手机每轮协商的 CSeq 固定：SETUP 用 2、PLAY 用 3。
                         // 所以按 CSeq 判定，手机反复 trigger SETUP 时能自动重放
                         // 一轮 SETUP+PLAY（参考实现 FusionPlay 就是这么做的）。
+                        // SETUP ACK 之后即就绪，**接收端不主动发 PLAY**。
+                        // 参考实现（miair-play rtsp.rs setup_ack）与 FusionPlay 一致：
+                        // HyperOS 收到接收端发的 PLAY 会整会话 TEARDOWN。
+                        // PLAY 只在手机自己发来时回 200（走通用请求分支）。
                         if msg.is_ok() && cseq == 2 {
                             if let Some(id) = msg.session_id() {
                                 session = id.to_owned();
                             }
-                            if !session.is_empty() {
-                                let body = build_play(phone.ip().to_owned(), 3, &session);
-                                stream.write_all(body.as_bytes())?;
-                                sent_play = true;
-                                // 真机在 PLAY 发出后约 0.4 秒就把媒体通道连上了，
-                                // 这里紧跟 PLAY 拉起，避免手机等不到接收端。
-                                if let Some(sock) = media_sock.take() {
-                                    start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
-                                }
-                                emit("wfd_play", serde_json::json!({"session": session}));
-                            }
-                        } else if msg.is_ok() && cseq == 3 {
+                            sent_play = true;
                             if !playing {
                                 playing = true;
                                 PLAY_STATE.store(2, Ordering::Relaxed);
-                                if let Some(sock) = media_sock.take() {
-                                    start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
-                                }
                             }
-                            emit("wfd_playing", serde_json::json!({"session": session}));
+                            if let Some(sock) = media_sock.take() {
+                                start_media_thread(sock, phone, pcm_addr, alsa.clone(), stop.clone(), local_ip);
+                            }
+                            emit(
+                                "wfd_ready",
+                                serde_json::json!({"session": session}),
+                            );
+                        } else if msg.is_ok() && cseq == 3 {
+                            emit("wfd_play_ack", serde_json::json!({"session": session}));
                         }
                         continue;
                     }
@@ -1229,10 +1228,11 @@ pub fn run_session(
                 }
             }
         }
-        // 会话保活（默认关闭）：手机自己每 10 秒发一次不带 body 的 GET_PARAMETER
-        // 做保活，本来就够。我们主动发 OPTIONS * 反而会让手机把整套协商
-        // （GET_PARAMETER → wfd_type_encryp → trigger SETUP）重放一遍，
-        // 5 秒一轮死循环，所以只在排障时用 MIPLAY_RTSP_KEEPALIVE=1 打开。
+        // 会话保活（默认开，unwrap_or(true)）：手机 SETUP 应答给 timeout=20，
+        // 要求我们 20 秒内发**带 Session 头**的 RTSP 请求续命。手机自己发的
+        // GET_PARAMETER 是服务器主动保活，不能替我们（客户端）续命；所以
+        // 必须每 10 秒发一条带 Session 的 GET_PARAMETER，否则 34~39 秒 TEARDOWN。
+        // 注：不带 Session 的保活手机不认，改了 build_keepalive 才有用。
         if keepalive_on && last_keepalive.elapsed() >= Duration::from_secs(10) {
             last_keepalive = Instant::now();
             keepalive_cseq = keepalive_cseq.wrapping_add(1);
@@ -1243,7 +1243,10 @@ pub fn run_session(
                 serde_json::json!({"cseq": keepalive_cseq, "session": session}),
             );
         }
-        if playing && last_latency.elapsed() >= Duration::from_millis(250) {
+        let latency_feedback = std::env::var("MIPLAY_VIDEO_LATENCY")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false);
+        if latency_feedback && playing && last_latency.elapsed() >= Duration::from_millis(250) {
             let interval_ms = last_latency.elapsed().as_millis().max(1) as u64;
             last_latency = Instant::now();
             latency_cseq = latency_cseq.wrapping_add(1);

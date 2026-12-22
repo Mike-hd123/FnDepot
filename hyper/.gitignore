@@ -1,0 +1,4 @@
+
+# HyperClix 构建产物（34MB，见 app/remote/README.md，打包前手动放入）
+app/remote/hyperclixd
+app/remote/hyperclix-web

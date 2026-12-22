@@ -151,13 +151,13 @@ fn bind_mdns_socket() -> anyhow::Result<UdpSocket> {
             (&one as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEPORT,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        // 不要设 SO_REUSEPORT：本机 5353 上已经有 avahi / Home Assistant /
+        // 澎湃备份广播器 / 飞牛影视音乐等多个进程。内核会把 SO_REUSEPORT
+        // 组内的多播包按哈希只投给其中一个 socket，本进程常常一个都收不到，
+        // 于是 _lyra-mdns 自发现 8 秒超时、bridge 直接退出（手机搜不到妙播）。
+        // 只用 SO_REUSEADDR 时 Linux 会把多播包投递给所有绑定者，自己发的
+        // 查询和应答都能收回来。单播 QU 应答有被别的 socket 抢走的风险，
+        // 但妙播发现走的是多播 QM，够用。
         let addr = libc::sockaddr_in {
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: MDNS_PORT.to_be(),

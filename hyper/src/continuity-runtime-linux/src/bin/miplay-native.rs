@@ -978,6 +978,8 @@ fn serve_one_connection(
     // 连接中，约 30 秒后主动发 wfd_trigger_method: TEARDOWN 收摊。
     let mut notify_seq: u32 = 100;
     let mut notify_sent = false;
+    // 每个投屏会话要单独判「首帧媒体到了没有」，否则上一轮的计数会提前触发。
+    let mut media_baseline: u64 = 0;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
@@ -999,7 +1001,8 @@ fn serve_one_connection(
             Err(e) => return Err(e.into()),
         }
         if !notify_sent
-            && mi_continuity_linux::miplay::media::rtsp::MEDIA_RTP_TOTAL.load(Ordering::Relaxed) > 0
+            && mi_continuity_linux::miplay::media::rtsp::MEDIA_RTP_TOTAL.load(Ordering::Relaxed)
+                > media_baseline
         {
             notify_sent = true;
             for (label, value) in [("first-audiopcm", 1u8), ("state", 2u8)] {
@@ -1233,6 +1236,9 @@ fn serve_one_connection(
                     match hostport.parse::<std::net::SocketAddrV4>() {
                         Ok(addr) => {
                             emit("wfd_open", json!({"url": text, "addr": addr.to_string()}));
+                            notify_sent = false;
+                            media_baseline = mi_continuity_linux::miplay::media::rtsp::MEDIA_RTP_TOTAL
+                                .load(Ordering::Relaxed);
                             // HyperOS 只有消费过一条加密的空 mediaInfoEx 才会安装
                             // reverse-control / 元数据回调；不发就一直停在「连接中」，
                             // 约 30 秒后自己发 wfd_trigger_method: TEARDOWN 收摊。

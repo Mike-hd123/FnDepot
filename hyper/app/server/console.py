@@ -67,6 +67,8 @@ WEB_BIND = os.environ.get("WEB_BIND", "0.0.0.0")
 VERSION = os.environ.get("VERSION", "1.2.0-3")
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 ENV_FILE = os.path.join(VAR_DIR, "env")
+# 统一广播名：妙播与文件共享共用同一个值，默认取 NAS 设备名
+DEVICE_NAME_FILE = os.path.join(VAR_DIR, "device-name")
 MIXPLAY_CONF_DIR = os.environ.get("MIXPLAY_CONF_DIR") or \
     "/var/apps/mike-hyper/shares/mike-hyper/mixplay/config"
 MIXPLAY_CONFIG = os.path.join(MIXPLAY_CONF_DIR, "config.json")
@@ -314,6 +316,60 @@ def default_mixplay_name():
     except Exception:
         name = ""
     return name or "mike-hyper"
+
+
+def default_device_name():
+    """统一广播名的默认值：NAS 设备名（主机名）。"""
+    return default_mixplay_name()
+
+
+def read_device_name():
+    """统一广播名：mike-hyper 侧 device-name 为准，未设置时回退设备名。"""
+    try:
+        with open(DEVICE_NAME_FILE, "r", encoding="utf-8") as f:
+            n = f.read().strip()
+        if n:
+            return n
+    except Exception:
+        pass
+    return default_device_name()
+
+
+def save_device_name(name):
+    """保存统一广播名：先落 device-name，再同步到妙播 local_speaker.airplay_name。
+
+    文件共享侧的广播名取自澎湃备份应用的 settings.displayName，那份数据属主是
+    pengpai.yueqihe，本进程无写权限，因此只读展示（见 _smb_display_name）。
+    """
+    n = str(name or "").strip()
+    if not n or len(n) > 48 or any(c in n for c in "\r\n\t"):
+        return False, "名称需为 1–48 字符且不能含换行/制表符"
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        tmp = "%s.tmp.%d" % (DEVICE_NAME_FILE, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(n + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, DEVICE_NAME_FILE)
+    except Exception as e:
+        err = "写入 %s 失败：%s" % (DEVICE_NAME_FILE, e)
+        write_user_error(err)
+        return False, err
+    return save_miplay_name(n)
+
+
+def ensure_device_name():
+    """首次运行时把设备名写进 device-name，保证两处读同一个值。"""
+    try:
+        if os.path.isfile(DEVICE_NAME_FILE):
+            return
+        save_device_name(default_device_name())
+    except Exception:
+        pass
+
+
 WEB_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 MAX_FRAME = 16 * 1024 * 1024
 RECEIVE_DIR_SETTING = "/api/settings/receive-dir"
@@ -1679,6 +1735,7 @@ def service_status():
         "web": {"running": 1 if web_port else 0, "port": PORT, "listen": WEB_BIND},
         "hyperconnect": {"running": hc_running, "socket": HC_SOCKET,
                          "receive_dir": RECEIVE_DIR,
+                         "scope": ACCOUNT_SCOPE,
                          "error": HC.last_error},
         "mixplay": {"running": 1 if (mix_pid or mp_port) else 0,
                     "engine": engine,
@@ -1875,7 +1932,12 @@ class Handler(BaseHTTPRequestHandler):
                                "default_receive_dir": DEFAULT_RECEIVE_DIR,
                                "mixplay_port": int(MIXPLAY_PORT),
                                "mixplay_bind": "127.0.0.1", "web_bind": WEB_BIND,
-                               "mixplay_name": _current_audio_config().get("airplay_name") or default_mixplay_name()})
+                               "device_name": read_device_name(),
+                               "device_name_default": default_device_name(),
+                               "mixplay_name": read_device_name()})
+        if p == "/api/device-name":
+            return self._json({"ok": True, "name": read_device_name(),
+                               "default": default_device_name()})
         if p == "/api/account/status":
             return self._json(account_status())
         if p == "/api/account/qr-image":
@@ -1903,7 +1965,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 out["reason"] = str(e)
             try:
-                out["broadcast"] = {"running": _smbd_running(), "name": _smb_display_name()}
+                out["broadcast"] = {"running": _smbd_running(),
+                                    "name": read_device_name(),
+                                    "backup_display_name": _smb_display_name()}
             except Exception:
                 pass
             return self._json(out)
@@ -2019,13 +2083,25 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/miplay/name":
             data = self._body_json()
             name = str(data.get("name") or "").strip()
-            ok, err = save_miplay_name(name)
+            # 走统一广播名，避免妙播与文件共享出现两个不同的名字
+            ok, err = save_device_name(name)
             if not ok:
                 return self._json({"ok": False, "error": err}, 400)
             ok, err = restart_mixplay()
             if not ok:
                 return self._json({"ok": False, "error": err}, 500)
             return self._json({"ok": True, "name": name, "message": "妙播 名称已保存并重启生效"})
+        if p == "/api/device-name":
+            data = self._body_json()
+            name = str(data.get("name") or "").strip()
+            ok, err = save_device_name(name)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            ok, err = restart_mixplay()
+            if not ok:
+                return self._json({"ok": False, "error": err, "name": name}, 500)
+            return self._json({"ok": True, "name": name,
+                               "message": "广播名称已保存，妙播已重启生效"})
         if p == "/api/account/qr":
             try:
                 sid, s = account_start()
@@ -2164,6 +2240,7 @@ def main():
     if not os.path.isdir(WEB_ROOT):
         print("FATAL: web root missing: %s" % WEB_ROOT, flush=True)
         return 1
+    ensure_device_name()
     ensure_default_mixplay_name()
     start_speaker_stream()
     start_gateway_proxy()

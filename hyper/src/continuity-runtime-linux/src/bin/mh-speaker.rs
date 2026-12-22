@@ -18,9 +18,9 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn data_dir() -> PathBuf {
@@ -139,11 +139,12 @@ fn main() -> anyhow::Result<()> {
                     .iter()
                     .map(|device| {
                         let did = text(device, "deviceID").to_owned();
+                        let mid = text(device, "miotDID").to_owned();
                         let name = text(device, "name").to_owned();
                         let url = payload.clone();
                         let level = payload.clone();
                         let client = &client;
-                        let delay = offsets.get(&text(device, "miotDID").to_owned()).copied();
+                        let delay = offsets.get(&mid).copied();
                         scope.spawn(move || {
                             let result = match command {
                                 "push" => {
@@ -152,8 +153,10 @@ fn main() -> anyhow::Result<()> {
                                         Some(ms) if ms > 0 => with_delay(&base, ms),
                                         _ => base,
                                     };
+                                    // audio_id 按 miotDID 派生（对齐 MixPlay audio_id_for 用 target.did=miotDID）
+                                    let aid = mina::audio_id_for(&mid);
                                     client
-                                        .play(&did, &target_url, mina::DEFAULT_AUDIO_ID)
+                                        .play(&did, &target_url, &aid)
                                         .map(|value| trim_result(&value))
                                 }
                                 "stop" | "play" | "pause" => client
@@ -225,8 +228,8 @@ fn main() -> anyhow::Result<()> {
             let stream = LiveStream::new(48_000);
             let addr: SocketAddr = ([0, 0, 0, 0], port).into();
             stream.serve(addr)?;
-            let base = format!("http://{}:{port}/live.wav", local_ip());
-            println!("SERVE_OK {base}");
+            let base = format!("http://{}:{port}", local_ip());
+            println!("SERVE_OK {base}/live.wav");
 
             let auto = auto_push_callback(base.clone());
             if let Some(source) = pcm_addr {
@@ -348,18 +351,17 @@ fn with_delay(url: &str, ms: u32) -> String {
     }
 }
 
-/// 开播自动下发：收到 PCM 就（节流地）让界面勾选的音箱去拉这条流。
+/// 开播自动下发：收到 PCM 就（节流地）为界面勾选的音箱下发流 URL。
 fn auto_push_callback(base: String) -> Arc<dyn Fn() + Send + Sync> {
-    let last = Arc::new(std::sync::Mutex::new(
-        std::time::Instant::now() - Duration::from_secs(600),
-    ));
+    let last = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(600)));
     Arc::new(move || {
+        // 节流：8 秒内不重复下发
         {
             let mut guard = last.lock().unwrap();
             if guard.elapsed() < Duration::from_secs(8) {
                 return;
             }
-            *guard = std::time::Instant::now();
+            *guard = Instant::now();
         }
         let base = base.clone();
         thread::spawn(move || match auto_push(&base) {
@@ -370,6 +372,8 @@ fn auto_push_callback(base: String) -> Arc<dyn Fn() + Send + Sync> {
     })
 }
 
+/// 为勾选音箱下发纯流 URL（**不带 query**，与 MixPlay 一致）：
+/// 音箱自己带 session_id/_ts 回连，服务器只管保持流存活。
 fn auto_push(base: &str) -> anyhow::Result<Vec<String>> {
     let client = Mina::from_session(&session_for("micoapi")?)?;
     let devices = client.device_list()?;
@@ -378,23 +382,32 @@ fn auto_push(base: &str) -> anyhow::Result<Vec<String>> {
     let mut names = Vec::new();
     thread::scope(|scope| {
         for device in &targets {
+            // play 寻址用 deviceID（米家 API 认这个），URL did 段用 miotDID。
             let did = text(device, "deviceID").to_owned();
+            let mid = text(device, "miotDID").to_owned();
             let name = text(device, "name").to_owned();
-            let delay = offsets.get(text(device, "miotDID")).copied();
-            let url = match delay {
-                Some(ms) if ms > 0 => with_delay(base, ms),
-                _ => base.to_owned(),
-            };
+            let mut url = stream_url(base, &mid);
+            let delay = offsets.get(&mid).copied().unwrap_or(0);
+            if delay > 0 {
+                url = with_delay(&url, delay);
+            }
             names.push(name.clone());
             let client = &client;
             scope.spawn(move || {
-                if let Err(err) = client.play(&did, &url, mina::DEFAULT_AUDIO_ID) {
+                // audio_id 按 miotDID 派生（对齐 MixPlay audio_id_for 用 target.did=miotDID）
+                let aid = mina::audio_id_for(&mid);
+                if let Err(err) = client.play(&did, &url, &aid) {
                     eprintln!("AUTO_PUSH -> {name} 失败：{err}");
                 }
             });
         }
     });
     Ok(names)
+}
+
+/// 音箱拉流的 URL：`/stream/<miotDID>/live.wav`，**不带 query**（与 MixPlay 一致）。
+fn stream_url(base: &str, did: &str) -> String {
+    format!("{base}/stream/{did}/live.wav")
 }
 
 /// 音箱要访问的地址：优先 MH_PUBLIC_IP，否则探测本机出口 IP。

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联 · 精简版</title>
-<link rel="stylesheet" href="style.css?v=20261221d">
+<link rel="stylesheet" href="style.css?v=20261222f">
 </head>
 <body>
 <div class="app">
@@ -37,7 +37,7 @@
     </header>
 
     <section id="transfer" class="page active">
-      <div class="block-head"><span class="badge">01</span><h2>设备互传</h2><span class="hint">HyperConnect headless · 文件收发</span></div>
+      <div class="block-head"><span class="badge">01</span><h2>设备互传</h2><span class="hint">互传服务 · 文件收发</span></div>
       <div class="grid">
         <div class="panel">
           <div class="panel-head"><h3>发现的设备</h3><button id="refreshBtn" class="ghost">重新发现</button></div>
@@ -73,7 +73,8 @@
         <div class="panel">
           <div class="panel-head"><h3>接收服务</h3></div>
           <div id="mixStatus" class="kv">状态加载中…</div>
-          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。广播开关与广播名称已移到「设置」页。</p>
+          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。广播开关与广播名称已移到「设置」页的「广播名称」卡片。</p>
+          <p class="note" id="audioHint"></p>
         </div>
       </div>
       <div class="panel" id="mixOutputsPanel">
@@ -182,7 +183,7 @@
       <div class="block-head"><span class="badge">07</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
       <div class="panel">
         <div id="authStatus" class="banner hidden" role="status"></div>
-        <label>文件共享存放目录（HyperConnect 接收目录）
+        <label>文件共享存放目录（互传接收目录）
           <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
         </label>
         <div class="actions">
@@ -207,20 +208,27 @@
         <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」只放宽账号比对，设备类型、DID 与签名校验照常执行；「关闭互传」会停止广播互传服务并拒绝所有传入连接，妙播投屏接收不受影响。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>妙播广播</h3><label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label></div>
-        <label>设备名称（手机投音时显示）
-          <input id="mixplayName" type="text" maxlength="48" placeholder="NAS 设备名">
+        <div class="panel-head"><h3>广播名称</h3><span class="hint">妙播与文件共享共用同一个名字</span></div>
+        <label>设备名称（手机投音与文件管理器看到的是同一个）
+          <input id="deviceName" type="text" maxlength="48" placeholder="NAS 设备名">
         </label>
-        <div class="actions"><button id="saveAudio" class="primary">保存并重启接收端</button></div>
-        <p class="note" id="audioHint">关闭开关即停止妙播服务；文件互传不受影响。</p>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>文件服务广播</h3><label class="switch"><input type="checkbox" id="fsBroadcast" checked><span></span><b id="fsBroadcastLabel">启用</b></label></div>
-        <label>广播名称（手机文件管理器显示的设备名）
-          <input id="fsName" type="text" value="MePro" maxlength="48" placeholder="手机端显示的设备名">
-        </label>
-        <div class="actions"><button id="saveFileShare" class="primary">保存并重启服务</button></div>
-        <p class="note">开启后手机文件管理器可通过 SMB 浏览授权目录；<b>关闭广播将同时停止文件服务与备份服务</b>。当前广播状态可在「文件管理」页查看。</p>
+        <div class="actions">
+          <button id="resetDeviceName" class="ghost">恢复为设备名</button>
+          <button id="saveDeviceName" class="primary">保存并重启妙播</button>
+        </div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label>
+          <span class="switch-tip">妙播广播 · 手机投音时显示的名字</span>
+        </div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="transferEnabled"><span></span><b id="transferEnabledLabel">启用</b></label>
+          <span class="switch-tip">文件投送 · 互传设备发现与收发（关闭即停止互传广播）</span>
+        </div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="fsBroadcast" checked disabled><span></span><b id="fsBroadcastLabel">启用</b></label>
+          <span class="switch-tip">文件共享广播 · 由澎湃备份应用控制，此处只读</span>
+        </div>
+        <p class="note" id="broadcastHint">名称改一次两边同步；关闭妙播开关只停妙播服务，文件互传与文件共享不受影响。文件共享的 SMB 服务名实际由澎湃备份应用决定（当前固定为 MI-STORAGE），这里显示的是统一广播名。</p>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>备份根目录</h3><span class="hint">澎湃备份存储位置</span></div>
@@ -242,6 +250,6 @@
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="app.js?v=20261221d"></script>
+<script type="module" src="app.js?v=20261222f"></script>
 </body>
 </html>

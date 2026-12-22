@@ -192,6 +192,7 @@ class MiPlayReceiver:
         self._frames = 0
         self._last_error = ""
         self._last_frame_at = 0.0
+        self._in_push = False
         self.last_event: dict[str, Any] = {}
         self.playback_state = "idle"
         self._restarts = 0
@@ -303,7 +304,18 @@ class MiPlayReceiver:
             log.info("录制收到的 PCM → %s", rec[0])
         try:
             while self._running:
-                chunk = await reader.read(self.cfg.pcm_chunk_bytes)
+                try:
+                    chunk = await asyncio.wait_for(
+                        reader.read(self.cfg.pcm_chunk_bytes), timeout=0.5)
+                except asyncio.TimeoutError:
+                    # PCM 断档：手机妙播推流是突发的（几百毫秒到几秒空档）。
+                    # 最近 5 秒内有 PCM 说明投送还在，补静音保持流连续，
+                    # 避免 mh-speaker idle 超时提前 EOF，导致家庭屏读到 EOF
+                    # 退出播放、反复重连（断联）。投送真正结束后 5 秒不再补，
+                    # mh-speaker 自然 EOF，家庭屏退出播放态。
+                    if self._connected and (time.monotonic() - self._last_frame_at) < 5.0:
+                        self._broadcast(self._silence_chunk())
+                    continue
                 if not chunk:
                     break
                 self._bytes += len(chunk)
@@ -331,12 +343,21 @@ class MiPlayReceiver:
                 pass
             log.info("miplay-bridge PCM disconnected from %s", peer)
 
+    def _silence_chunk(self) -> bytes:
+        """投送中 PCM 断档时补静音：让下游 mh-speaker 持续收到数据，
+        避免其 idle 超时提前 EOF，导致家庭屏读到 EOF 退出播放、反复重连。"""
+        n = int(self.cfg.sample_rate * self.cfg.bytes_per_frame * 0.5)
+        return b"\x00" * max(1024, n)
+
     def _broadcast(self, chunk: bytes) -> None:
         """把 PCM 广播给所有订阅者；写失败的直接踢掉，不影响主流。"""
         for writer in list(self._fanout_writers):
             try:
                 writer.write(chunk)
             except Exception:
+                peer = writer.get_extra_info("peername")
+                log.warning("fanout discard %s (writers left %d, bytes=%d)",
+                            peer, len(self._fanout_writers) - 1, len(chunk))
                 self._fanout_writers.discard(writer)
 
     async def _handle_fanout_client(self, reader: asyncio.StreamReader,
@@ -383,6 +404,11 @@ class MiPlayReceiver:
                 elif name == "bridge_ready":
                     log.info("miplay-bridge ready: %s", event.get("name", self.cfg.device_name))
                 elif name in _DIAG_EVENTS:
+                    if name in ("media_connected", "media_rtsp", "media_raw_rtp",
+                                "media_sink", "media_first_bytes"):
+                        self._in_push = True
+                    elif name in ("media_done", "media_eof", "media_error"):
+                        self._in_push = False
                     log.info("bridge %s %s", name, _diag_brief(event))
                 if self.on_event:
                     self.on_event(event)

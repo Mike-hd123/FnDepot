@@ -120,8 +120,12 @@ async function getTrimApp() {
 async function loadStatus() {
   const s = await api('/api/status');
   const chip = (label, on) => `<span class="chip"><span class="dot ${on?'on':''}"></span>${label} ${on?'运行中':'未运行'}</span>`;
+  // 互传开关关掉时 HC 进程仍在跑（只是拒绝连接），状态要按 scope 显示，
+  // 否则用户点了开关看不到任何变化。
+  const hc = s.hyperconnect || {};
+  const hcOn = !!hc.running && hc.scope !== 'off';
   $('#serviceChips').innerHTML = chip('控制台', s.web && s.web.running) +
-    chip('HyperConnect', s.hyperconnect && s.hyperconnect.running) +
+    chip('互传', hcOn) +
     chip('妙播', s.mixplay && s.mixplay.running) +
     chip('设备控制', s.remote && s.remote.running);
   $('#footVersion').textContent = 'v' + (s.version || '1.2.0-2');
@@ -227,7 +231,7 @@ $('#refreshBtn').addEventListener('click', async () => {
   const r = await api('/api/refresh', {method: 'POST'});
   await loadDevices();
   if (!r.ok) toast('发现失败：' + (r.error || '未知错误'), true);
-  else toast(r.warning ? '已触发发现，正在重连 HyperConnect' : '已重新发现设备');
+  else toast(r.warning ? '已触发发现，正在重连互传服务' : '已重新发现设备');
 });
 async function pollTransfer() {
   const r = await api('/api/transfers');
@@ -276,9 +280,12 @@ async function loadAudio() {
     : (r.current ? [String(r.current)] : []);
   renderLocalAudio();
   const w = (r.warnings || []).join('；');
-  $('#audioHint').textContent = w
-    ? '枚举提示：' + w + '。若列表里没有声卡，请确认应用用户已加入 audio 组。'
-    : '只列系统默认声卡和每张物理卡的推荐 plughw 设备；勾选本机后可多选声卡。';
+  const ah = $('#audioHint');
+  if (ah) {
+    ah.textContent = w
+      ? '枚举提示：' + w + '。若列表里没有声卡，请确认应用用户已加入 audio 组。'
+      : '只列系统默认声卡和每张物理卡的推荐 plughw 设备；勾选本机后可多选声卡。';
+  }
 }
 
 function renderLocalAudio() {
@@ -312,7 +319,6 @@ async function postAudio(enabled) {
     payload.devices = Array.from(boxes).filter((el) => el.checked).map((el) => el.value);
     payload.localEnabled = localSelected();
   }
-  const name = ($('#mixplayName') && $('#mixplayName').value.trim()) || '';
   const r = await api('/api/audio/device', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(payload)});
   if (!r.ok) {
@@ -320,18 +326,40 @@ async function postAudio(enabled) {
     await loadAudio();
     return;
   }
-  if (name && name !== ($('#mixplayName').dataset.saved || '')) {
-    const nr = await api('/api/miplay/name', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({name})});
-    if (nr.ok) $('#mixplayName').dataset.saved = name;
-    toast(nr.ok ? (nr.message || '已保存') : ('名称保存失败：' + (nr.error || '未知错误')), !nr.ok);
-  } else {
-    toast(r.message || '已保存');
-  }
+  toast(r.message || '已保存');
   await Promise.all([loadStatus(), loadAudio()]);
 }
-$('#saveAudio').addEventListener('click', () => postAudio($('#mixEnabled').checked));
 $('#mixEnabled').addEventListener('change', (e) => postAudio(e.target.checked));
+
+// ---- 统一广播名：妙播与文件共享共用一个值，默认取设备名 ----
+async function saveDeviceName() {
+  const box = $('#deviceName');
+  const name = box ? box.value.trim() : '';
+  if (!name) { toast('名称不能为空', true); return; }
+  const r = await api('/api/device-name', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name})});
+  if (!r.ok) { toast('保存失败：' + (r.error || '未知错误'), true); return; }
+  if (box) { box.value = r.name || name; box.dataset.saved = box.value; }
+  toast(r.message || '已保存');
+  await Promise.all([loadStatus(), loadAudio(), loadFileShare()]);
+}
+if ($('#saveDeviceName')) $('#saveDeviceName').addEventListener('click', saveDeviceName);
+if ($('#resetDeviceName')) $('#resetDeviceName').addEventListener('click', async () => {
+  const r = await api('/api/device-name');
+  if (!r || !r.default) { toast('读取设备名失败', true); return; }
+  if ($('#deviceName')) $('#deviceName').value = r.default;
+  await saveDeviceName();
+});
+// 文件投送开关：开 = 沿用原下拉里选过的范围（默认仅同账号），关 = off
+if ($('#transferEnabled')) $('#transferEnabled').addEventListener('change', async (e) => {
+  const on = e.target.checked;
+  const lb = $('#transferEnabledLabel');
+  if (lb) lb.textContent = on ? '启用' : '停用';
+  const sel = $('#accountScope');
+  const scope = on ? ((sel && sel.value && sel.value !== 'off') ? sel.value : 'same') : 'off';
+  await saveAccountScope(scope);
+  if (sel) sel.value = scope;
+});
 
 // ---- 妙播多输出设备 ----
 let miplayOutputsData = null;
@@ -481,9 +509,16 @@ async function loadConfig() {
     if (!authAppliedPath && !dirBox.value.trim()) dirBox.value = c.receive_dir || c.default_receive_dir || '';
   }
   if ($('#accountScope')) $('#accountScope').value = c.account_scope || 'same';
-  if ($('#mixplayName')) {
-    $('#mixplayName').value = c.mixplay_name || '';
-    $('#mixplayName').dataset.saved = $('#mixplayName').value;
+  if ($('#deviceName')) {
+    $('#deviceName').value = c.device_name || '';
+    $('#deviceName').placeholder = c.device_name_default || '';
+    $('#deviceName').dataset.saved = $('#deviceName').value;
+  }
+  if ($('#transferEnabled')) {
+    const on = (c.account_scope || 'same') !== 'off';
+    $('#transferEnabled').checked = on;
+    const lb = $('#transferEnabledLabel');
+    if (lb) lb.textContent = on ? '启用' : '停用';
   }
   $('#configPanel').innerHTML =
     `<div><span>版本</span><b>${esc(c.version || '-')}</b></div>` +
@@ -506,6 +541,8 @@ async function saveAccountScope(scope) {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({account_scope: scope})});
   toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
+  // 开关/下拉改完必须刷新状态栏与设备列表，否则顶部 chip 和互传状态还是旧值
+  if (r.ok) { await loadStatus(); await loadDevices(); }
   return !!r.ok;
 }
 $('#saveAccountScope').addEventListener('click', async () => {
@@ -822,7 +859,7 @@ async function loadFileShare() {
   // 设置页开关/名称回填
   const cb = document.getElementById('fsBroadcast');
   if (cb) { cb.checked = !!bc.running; const lb = document.getElementById('fsBroadcastLabel'); if (lb) lb.textContent = bc.running ? '启用' : '停用'; }
-  const nm = document.getElementById('fsName'); if (nm && bc.name) nm.value = bc.name;
+  // 文件共享不再有独立名称输入框：与妙播共用「设置」页的统一广播名（bc.name）
 
   const list = document.getElementById('fsDirList');
   if (!list) return;

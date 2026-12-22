@@ -13,12 +13,24 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const OUT_RATE: u32 = 44_100;
+/// 输出采样率 = 48k，对齐 MixPlay 默认（`DEFAULT_SAMPLE_RATE=48000`）。
+/// 小米音箱只认 48k/2ch/16bit 的 WAV；44.1k 会导致解码不匹配、反复重连。
+const OUT_RATE: u32 = 48_000;
 const OUT_CHANNELS: u16 = 2;
 const FAKE_DATA_SIZE: u32 = 0x7FFF_FF00;
+/// 等第一块 PCM 的最长时间（对齐 MixPlay stream.py：超时回 404，让音箱退出播放）。
+const FIRST_WAIT: Duration = Duration::from_secs(3);
+/// 空档超过这个时长就主动断开（用户已停止投送），对齐 MixPlay idle_timeout。
+/// PCM 断流超过这个时间就主动关流：音箱读到 EOF 才会退出"播放中"。
+/// 对齐 MixPlay `idle_timeout=2.0`（`StreamServer.__init__` 默认）。
+/// 30s 版本的问题：断流后还补 30s 静音，音箱以为还在播（用户主诉
+/// "停了音箱还是时不时播放出声音"），且停止投送后 30 秒内不退出。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 空档补静音的粒度：每 20ms 补一帧，防止音箱因几百 ms 无数据重开连接。
+const IDLE_FRAME_MS: u64 = 20;
 
 struct Ring {
     data: VecDeque<u8>,
@@ -80,13 +92,10 @@ impl LiveStream {
         self.ready.notify_all();
     }
 
-    fn wait_read(&self, position: u64, want: usize) -> (Vec<u8>, u64) {
+    fn wait_read(&self, position: u64, want: usize, timeout: Duration) -> (Vec<u8>, u64) {
         let mut ring = self.ring.lock().unwrap();
         if ring.written() <= position {
-            let (next, _) = self
-                .ready
-                .wait_timeout(ring, Duration::from_millis(200))
-                .unwrap();
+            let (next, _) = self.ready.wait_timeout(ring, timeout).unwrap();
             ring = next;
         }
         ring.read(position, want)
@@ -131,33 +140,57 @@ impl LiveStream {
         let read = conn.read(&mut head)?;
         let request = String::from_utf8_lossy(&head[..read]).to_owned();
         let delay_ms = parse_delay_ms(&request);
+        let _ = delay_ms; // 保留解析（日志用），不做回退
+        let stream_req = parse_stream_req(&request);
+        let ip = conn.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".to_owned());
+        eprintln!(
+            "STREAM_REQ ip={ip} path={} did={} session_id={} ts={} delay_ms={delay_ms}",
+            stream_req.path, stream_req.did, stream_req.session_id, stream_req.ts
+        );
         conn.set_nodelay(true).ok();
+        // 先等第一块 PCM（对齐 MixPlay）：超时回 404，音箱拿到失败会退出播放，
+        // 而不是停在"播放中"每 2~4.5 秒重连一次。
+        let (first, first_pos) = self.wait_read(0, usize::MAX / 2, FIRST_WAIT);
+        if first.is_empty() {
+            let _ = conn.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return Ok(());
+        }
+        // 响应头：不设 Content-Length（close-delimited），加 CORS，对齐 MixPlay。
+        // 小米音箱对 chunked + 裸头发混合格式解析失败，这里用普通 200 + 流式。
         conn.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\
-                 Accept-Ranges: none\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
-                36 + FAKE_DATA_SIZE as u64
-            )
-            .as_bytes(),
+            b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\
+              Accept-Ranges: none\r\nConnection: close\r\n\
+              Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
         )?;
         conn.write_all(&self.header())?;
+        conn.write_all(&first)?;
 
-        // 新客户端默认从“当前最新”开始；带 ?d=毫秒 时往回退这么多，
-        // 用来给不同音箱做时间轴补偿（音箱侧 seek 无效，只能靠喂不同起点）。
-        let mut position = {
-            let ring = self.ring.lock().unwrap();
-            let bytes_per_ms = (self.input_rate as u64 * OUT_CHANNELS as u64 * 2) / 1000;
-            let back = (delay_ms as u64) * bytes_per_ms;
-            ring.written().saturating_sub(back).max(ring.start)
-        };
+        // 新客户端从 first 之后继续读（first 已写完）。delay_ms 参数保留解析但不做
+        // 回退：MixPlay 的多机对齐靠订阅预填充，回退会造成重复发送。
+        let mut position = first_pos;
         let chunk = (self.input_rate as usize / 10) * OUT_CHANNELS as usize * 2; // 约 100ms
         let ratio = OUT_RATE as f64 / self.input_rate as f64;
+        // 空档补静音：每 20ms 一帧，音箱拿到的是连续数据流，不会因几百 ms 无数据重开连接。
+        let idle_frame = (OUT_RATE as usize / (1000 / IDLE_FRAME_MS as usize))
+            * OUT_CHANNELS as usize
+            * 2;
+        let idle_wait = Duration::from_millis(IDLE_FRAME_MS);
+        let mut last_data = Instant::now();
         loop {
-            let (raw, next) = self.wait_read(position, chunk);
+            let (raw, next) = self.wait_read(position, chunk, idle_wait);
             position = next;
             if raw.is_empty() {
+                if last_data.elapsed() > IDLE_TIMEOUT {
+                    break; // 用户已停止投送，主动关
+                }
+                if conn.write_all(&vec![0u8; idle_frame]).is_err() {
+                    break; // 音箱断开
+                }
                 continue;
             }
+            last_data = Instant::now();
             let out = if self.input_rate == OUT_RATE {
                 raw
             } else {
@@ -213,6 +246,45 @@ fn parse_delay_ms(request: &str) -> u32 {
         .and_then(|value| value.parse::<u32>().ok())
         .map(|ms| ms.min(3_500))
         .unwrap_or(0)
+}
+
+/// 一次音箱拉流请求里解析出来的元数据（`/stream/<did>/live.wav?session_id=S&_ts=T`）。
+#[derive(Debug, Default)]
+pub struct StreamReq {
+    /// 请求行里的原始路径（不含 query）。
+    pub path: String,
+    /// `/stream/<did>/live.wav` 里的 did；裸 `/live.wav` 时为空。
+    pub did: String,
+    /// `session_id` 参数（续播会话标识）；缺失时为空。
+    pub session_id: String,
+    /// `_ts` 参数（续播时间戳）；缺失时为 0。
+    pub ts: u64,
+}
+
+/// 解析音箱拉流请求的路径参数。任何路径都返回流，这里只取元数据做日志/调试。
+pub fn parse_stream_req(request: &str) -> StreamReq {
+    let Some((path, query)) = request
+        .split_whitespace()
+        .nth(1)
+        .map(|p| p.split_once('?').unwrap_or((p, "")))
+    else {
+        return StreamReq::default();
+    };
+    let did = path
+        .strip_prefix("/stream/")
+        .and_then(|rest| rest.strip_suffix("/live.wav"))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let mut session_id = String::new();
+    let mut ts = 0u64;
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("session_id=") {
+            session_id = value.to_owned();
+        } else if let Some(value) = pair.strip_prefix("_ts=") {
+            ts = value.parse().unwrap_or(0);
+        }
+    }
+    StreamReq { path: path.to_owned(), did, session_id, ts }
 }
 
 /// 16bit 立体声线性重采样。
@@ -283,8 +355,8 @@ mod tests {
         let stream = LiveStream::new(48_000);
         let pcm: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
         stream.push(&pcm);
-        let (a, pos_a) = stream.wait_read(0, 40_000);
-        let (b, pos_b) = stream.wait_read(0, 40_000);
+        let (a, pos_a) = stream.wait_read(0, 40_000, Duration::from_secs(1));
+        let (b, pos_b) = stream.wait_read(0, 40_000, Duration::from_secs(1));
         assert_eq!(a, pcm, "第一个客户端拿到全部数据");
         assert_eq!(b, pcm, "第二个客户端也拿到同一份，不被抢走");
         assert_eq!(pos_a, 40_000);
@@ -305,7 +377,7 @@ mod tests {
         for _ in 0..10 {
             stream.push(&vec![1u8; 48_000 * 4]);
         }
-        let (bytes, position) = stream.wait_read(0, 16);
+        let (bytes, position) = stream.wait_read(0, 16, Duration::from_secs(1));
         assert_eq!(bytes.len(), 16, "落后太多时直接从最新位置接上");
         assert!(position > 0);
     }

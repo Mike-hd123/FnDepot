@@ -60,19 +60,24 @@ class FileSink(Sink):
 
 
 class AlsaSink(Sink):
-    """One local ALSA output via ``aplay -t raw -f cd``.
+    """One local ALSA output via ``aplay -t raw -f S16_LE -c 2 -r 48000``.
 
-    ``-f cd`` is 44.1 kHz / signed 16-bit / stereo, matching the 妙播 PCM.
+    妙播 AAC-LC 固定 48 kHz（见 config.py），必须显式声明采样率：
+    ``-f cd`` 是 44.1 kHz，拿它播 48k 数据音调会偏低，且 aplay 消耗
+    速率低于生产速率，管道积压持续增长——每播放 1 分钟本机输出落后
+    约 5.3 秒，越播越偏。
     The blocking pipe lives in its own fanout pump thread, so a stalled sound
     card cannot block other sinks.
     """
 
     def __init__(self, device: str = "default", command: str = "aplay",
-                 name: str = "local", probe: bool = True):
+                 name: str = "local", probe: bool = True,
+                 sample_rate: int = 48000):
         self.device = device or "default"
         self.command = command or "aplay"
         self.name = name
         self.probe = probe
+        self.sample_rate = max(8000, int(sample_rate))
         self._proc: subprocess.Popen | None = None
         self._disabled = False
 
@@ -80,7 +85,8 @@ class AlsaSink(Sink):
         if self.probe:
             # Zero-byte probe: opens the device and exits without playing.
             probe = subprocess.run(
-                [self.command, "-D", self.device, "-t", "raw", "-f", "cd", "/dev/null"],
+                [self.command, "-D", self.device, "-t", "raw", "-f", "S16_LE",
+                 "-c", "2", "-r", str(self.sample_rate), "/dev/null"],
                 capture_output=True, timeout=5, check=False,
             )
             if probe.returncode != 0:
@@ -94,7 +100,8 @@ class AlsaSink(Sink):
                 self._disabled = True
                 return
         self._proc = subprocess.Popen(
-            [self.command, "-D", self.device, "-q", "-t", "raw", "-f", "cd", "-"],
+            [self.command, "-D", self.device, "-q", "-t", "raw", "-f", "S16_LE",
+             "-c", "2", "-r", str(self.sample_rate), "-"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
