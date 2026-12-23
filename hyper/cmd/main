@@ -48,6 +48,11 @@ resolve_share_root() {
 
 SHARE_ROOT="$(resolve_share_root "mike-hyper" "mike-hyper" "${TRIM_DATA_SHARE_PATHS:-}")" \
   || die "找不到 data-share 目录，请检查 config/resource 的 data-share 声明"
+# 日志统一放应用 share 目录下的 log/
+LOG_DIR="${SHARE_ROOT}/log"
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+LOG_FILE="${LOG_DIR}/app.log"
+export LOG_DIR LYRA_LOG_DIR="${LYRA_LOG_DIR:-$LOG_DIR}"
 DATA_DIR="${SHARE_ROOT}/data"
 # 允许用 MIXPLAY_DATA_DIR 指向等价的 mixplay 数据根（便于隔离验证）；默认仍是 share/mixplay。
 # 注意与 MIXPLAY_CONF_DIR 区分：后者是 console.py 用的 config 子目录。
@@ -96,6 +101,10 @@ PID_WEB="${VAR_DIR}/web.pid"
 PID_HC="${VAR_DIR}/hc.pid"
 PID_MPY="${VAR_DIR}/mixplay.pid"
 PID_MPY_CORE="${VAR_DIR}/mixplay-core.pid"
+# 自研 Lyra 子服务：KCP 握手 + SMB 文件服务（广播沿用现有 rust-bridge，不单独起）
+LYRA_ENABLE="${LYRA_ENABLE:-1}"
+LYRA_KCP_SH="${APP_DIR}/tools/lyra-kcp.sh"
+LYRA_SMB_SH="${APP_DIR}/tools/lyra-smb.sh"
 LOG_MPY_CORE="${VAR_DIR}/mixplay-core.log"
 
 pid_alive() {
@@ -239,6 +248,28 @@ miplay_running() {
   pid_alive "$PID_MPY_CORE" "miplay_core.cli" || pid_alive "$PID_MPY" "mixplay.cli"
 }
 
+# ---- 自研 Lyra 子服务 ----
+start_lyra() {
+  [ "$LYRA_ENABLE" = "1" ] || { log "LYRA_ENABLE!=1，跳过自研 Lyra 子服务"; return 0; }
+  if [ -x "$LYRA_KCP_SH" ]; then
+    log "start lyra-kcp subservice"
+    "$LYRA_KCP_SH" start >> "$LOG_FILE" 2>&1 || log "WARN: lyra-kcp 启动失败（看 lyra-kcp.log）"
+  else
+    log "WARN: 缺少 lyra-kcp.sh（${LYRA_KCP_SH}），跳过"
+  fi
+  if [ -x "$LYRA_SMB_SH" ]; then
+    log "start lyra-smb subservice"
+    "$LYRA_SMB_SH" start >> "$LOG_FILE" 2>&1 || log "WARN: lyra-smb 启动失败（看 lyra-smb.log）"
+  else
+    log "WARN: 缺少 lyra-smb.sh（${LYRA_SMB_SH}），跳过"
+  fi
+}
+
+stop_lyra() {
+  [ -x "$LYRA_KCP_SH" ] && "$LYRA_KCP_SH" stop >> "$LOG_FILE" 2>&1 || true
+  [ -x "$LYRA_SMB_SH" ] && "$LYRA_SMB_SH" stop >> "$LOG_FILE" 2>&1 || true
+}
+
 start_mixplay() {
   if [ ! -x "$MPY_PY" ]; then
     log "WARN: MiPlay 运行时缺失，跳过 MiPlay 子服务（文件互传不受影响）"
@@ -284,6 +315,7 @@ stop_all() {
   stop_pid "$PID_MPY" "mixplay.cli"
   stop_pid "$PID_WEB" "server/console.py"
   stop_pid "$PID_HC" "mike-hyper-core"
+  stop_lyra
   rm -f "${APP_DIR}/app.sock" "$HC_SOCK" 2>/dev/null || true
   log "stopped"
 }
@@ -294,6 +326,7 @@ case "${1:-}" in
     start_web
     start_hc
     start_mixplay
+    start_lyra
     if wait_port; then
       log "started on port ${PORT}, receive_dir=${RECEIVE_DIR}"
       exit 0
@@ -333,6 +366,21 @@ case "${1:-}" in
     stop_pid "$PID_MPY_CORE" "miplay_core.cli"
     stop_pid "$PID_MPY" "mixplay.cli"
     log "MiPlay stopped (receiver disabled)"
+    exit 0
+    ;;
+  # 内部命令：单独重启自研 Lyra 子服务（KCP / SMB），便于按子服务维护。
+  lyra-restart)
+    stop_lyra
+    start_lyra
+    log "Lyra subservices restarted"
+    exit 0
+    ;;
+  lyra-kcp)
+    [ -x "$LYRA_KCP_SH" ] && "$LYRA_KCP_SH" "${2:-status}" || exit 1
+    exit 0
+    ;;
+  lyra-smb)
+    [ -x "$LYRA_SMB_SH" ] && "$LYRA_SMB_SH" "${2:-status}" || exit 1
     exit 0
     ;;
   *)

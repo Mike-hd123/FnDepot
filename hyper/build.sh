@@ -19,7 +19,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
 APP_NAME="mike-hyper"
-VERSION="1.2.0-3"
+VERSION="1.2.0-5"
 ARCH="${ARCH:-x86}"
 SIGN="${SIGN:-1}"
 MAIN_BIN="${MAIN_BIN:-mike-hyper-core}"
@@ -141,11 +141,15 @@ if [ "${COPY_SIDECAR:-0}" = "1" ] && [ -f sidecar/gateway_proxy.py ]; then
   cp sidecar/gateway_proxy.py "$STAGING/app/gateway/"
 fi
 
-# ---- 3. 在 staging 内替换 manifest 版本/ changelog 占位符 ----
-sed -e "s|1.2.0-2|${VERSION}|g" \
-    -e "s|<版本>|${VERSION}|g" \
-    "$STAGING/manifest" > "$STAGING/manifest.tmp"
-mv "$STAGING/manifest.tmp" "$STAGING/manifest"
+# ---- 3. 在 staging 内替换版本/ changelog 占位符（manifest + 启动脚本 + 控制台） ----
+for _f in manifest cmd/main app/server/console.py; do
+  if [ -f "$STAGING/$_f" ]; then
+    sed -e "s|1.2.0-3|${VERSION}|g" \
+        -e "s|<版本>|${VERSION}|g" \
+        "$STAGING/$_f" > "$STAGING/$_f.tmp"
+    mv "$STAGING/$_f.tmp" "$STAGING/$_f"
+  fi
+done
 
 # ---- 4. fnpack 打包 ----
 command -v fnpack >/dev/null || die "fnpack 不在 PATH"

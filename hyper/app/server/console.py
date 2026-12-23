@@ -36,9 +36,9 @@ import trim_api
 
 
 def _smbd_running():
-    """澎湃备份的 smbd（文件广播）是否在跑。"""
+    """文件广播（系统 smbd）是否在跑。"""
     try:
-        out = subprocess.run(["pgrep", "-f", "smbd --foreground.*pengpai"],
+        out = subprocess.run(["pgrep", "-x", "smbd"],
                              capture_output=True, text=True, timeout=3)
         return bool((out.stdout or "").strip())
     except Exception:
@@ -63,7 +63,7 @@ if ACCOUNT_SCOPE not in ACCOUNT_SCOPE_CHOICES:
     ACCOUNT_SCOPE = "all" if os.environ.get("ALLOW_DIFFERENT_ACCOUNT", "0").strip().lower() in (
         "1", "true", "yes", "on") else "same"
 MIXPLAY_PORT = os.environ.get("MIXPLAY_PORT", "18820")
-WEB_BIND = os.environ.get("WEB_BIND", "0.0.0.0")
+WEB_BIND = os.environ.get("WEB_BIND", "127.0.0.1")
 VERSION = os.environ.get("VERSION", "1.2.0-3")
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 ENV_FILE = os.path.join(VAR_DIR, "env")
@@ -323,6 +323,109 @@ def default_device_name():
     return default_mixplay_name()
 
 
+def load_logging_config():
+    """读取日志配置（等级 + 保留天数），缺省 info / 3 天。"""
+    try:
+        with open(LOG_CONFIG_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        level = str(data.get("level") or "info").lower()
+        days = int(data.get("keep_days") or 3)
+        if level not in LOG_LEVELS:
+            level = "info"
+        if days not in LOG_KEEP_DAYS:
+            days = 3
+        return level, days
+    except Exception:
+        return "info", 3
+
+
+def save_logging_config(level, days):
+    level = str(level or "").lower()
+    try:
+        days = int(days)
+    except Exception:
+        return False, "保留天数必须是数字"
+    if level not in LOG_LEVELS:
+        return False, "日志等级只支持 debug / info / error"
+    if days not in LOG_KEEP_DAYS:
+        return False, "保留天数只支持 1 / 3 / 5 / 7"
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        tmp = LOG_CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"level": level, "keep_days": days}, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, LOG_CONFIG_FILE)
+    except Exception as e:
+        return False, "写入日志配置失败：%s" % e
+    LOG_STATE["level"], LOG_STATE["keep_days"] = level, days
+    app_log(level, "日志配置已更新：level=%s keep_days=%d" % (level, days))
+    prune_logs(force=True)
+    return True, "日志配置已保存"
+
+
+def app_log(level, message):
+    """按配置等级写 app.log（低于当前等级的不写）。"""
+    if _LOG_RANK.get(level, 20) < _LOG_RANK.get(LOG_STATE.get("level", "info"), 20):
+        return
+    try:
+        line = "[%s] [%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), level.upper(), message)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        target = os.path.join(LOG_DIR, "app.log")
+        try:
+            if os.path.getsize(target) > 20 * 1024 * 1024:
+                os.replace(target, target + ".1")
+        except OSError:
+            pass
+        with open(target, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def prune_logs(force=False):
+    """按日期轮转 app.log 并按保留天数清理历史日志。"""
+    now = time.time()
+    if not force and now - LOG_STATE.get("checked", 0) < 6 * 3600:
+        return
+    LOG_STATE["checked"] = now
+    level, days = LOG_STATE.get("level", "info"), int(LOG_STATE.get("keep_days", 3))
+    today = time.strftime("%Y-%m-%d")
+    try:
+        src = os.path.join(LOG_DIR, "app.log")
+        if os.path.isfile(src) and time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(src))) != today:
+            os.replace(src, os.path.join(LOG_DIR, "app-%s.log" % time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(src)))))
+    except Exception:
+        pass
+    cutoff = now - days * 86400
+    try:
+        for name in os.listdir(LOG_DIR):
+            if not (name.startswith("app-") or name.startswith("lyra-")):
+                continue
+            if not (name.endswith(".log") or ".log." in name):
+                continue
+            path = os.path.join(LOG_DIR, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.unlink(path)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _relink_projection():
+    """授权变更后重新投影软链到设备目录（非阻塞，失败静默）。"""
+    script = os.path.join(APP_DIR, "tools", "lyra-link.sh")
+    if not os.path.isfile(script):
+        return
+    try:
+        subprocess.Popen(["bash", script], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+    except OSError:
+        pass
+
+
 def read_device_name():
     """统一广播名：mike-hyper 侧 device-name 为准，未设置时回退设备名。"""
     try:
@@ -335,11 +438,71 @@ def read_device_name():
     return default_device_name()
 
 
+def cloud_registration(action):
+    """云端注册管理：status 只读查询 / publish 重新登记 / retire 注销（子进程，凭证不进日志）。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    session = os.path.join(VAR_DIR, "hc-data/hyperconnect-continuity/session.json")
+    identity = os.path.join(VAR_DIR, "lyra-identity")
+    if action == "list":
+        cmd = ["/usr/bin/python3", os.path.join(here, "miconnect_retire.py"),
+               "--session", session, "--identity", identity, "--list"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:160]}
+        try:
+            payload = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except Exception:
+            return {"ok": False, "error": "解析云端目录失败"}
+        payload["ok"] = r.returncode == 0
+        return payload
+    if action == "publish":
+        cmd = ["/usr/bin/python3", os.path.join(here, "miconnect_publish.py"),
+               "--kcp-port", os.environ.get("LYRA_KCP_PORT", "49520")]
+    else:
+        tool = os.path.join(here, "miconnect_retire.py")
+        if not os.path.isfile(tool):
+            return {"ok": False, "error": "缺少 miconnect_retire.py"}
+        cmd = ["/usr/bin/python3", tool, "--session", session, "--identity", identity]
+        if action == "status":
+            cmd.append("--status")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
+    out = (r.stdout or "").strip().splitlines()
+    payload = {}
+    for line in reversed(out):
+        try:
+            payload = json.loads(line)
+            break
+        except Exception:
+            continue
+    if r.returncode != 0:
+        err = (r.stderr or "").strip().splitlines()
+        return {"ok": False, "error": (err[-1][:160] if err else "调用失败")}
+    payload["ok"] = True
+    return payload
+
+
+def _sync_lyra_settings_name(name):
+    """把广播名同步到 DFS 运行时读取的 settings 文件（文件共享侧与妙播同名）。"""
+    try:
+        path = os.path.join(VAR_DIR, "lyra-settings.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"settings": {"displayName": name}}, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def save_device_name(name):
     """保存统一广播名：先落 device-name，再同步到妙播 local_speaker.airplay_name。
 
-    文件共享侧的广播名取自澎湃备份应用的 settings.displayName，那份数据属主是
-    pengpai.yueqihe，本进程无写权限，因此只读展示（见 _smb_display_name）。
+    文件共享侧的广播名与本机同一份：同步写 lyra-settings.json（DFS 运行时的
+    --settings-file），使妙播与文件共享在手机上显示同一个名字。
     """
     n = str(name or "").strip()
     if not n or len(n) > 48 or any(c in n for c in "\r\n\t"):
@@ -357,6 +520,7 @@ def save_device_name(name):
         err = "写入 %s 失败：%s" % (DEVICE_NAME_FILE, e)
         write_user_error(err)
         return False, err
+    _sync_lyra_settings_name(n)
     return save_miplay_name(n)
 
 
@@ -374,6 +538,17 @@ WEB_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 MAX_FRAME = 16 * 1024 * 1024
 RECEIVE_DIR_SETTING = "/api/settings/receive-dir"
 ACCOUNT_SCOPE_SETTING = "/api/settings/account-scope"
+BACKUP_ROOT_SETTING = "/api/settings/backup-root"
+FS_BROADCAST_SETTING = "/api/settings/fs-broadcast"
+CLOUD_REG_SETTING = "/api/cloud-registration"
+LOGGING_SETTING = "/api/settings/logging"
+LOG_DIR = os.environ.get("LOG_DIR") or os.path.join(
+    os.environ.get("SHARE_ROOT", "/var/apps/mike-hyper/shares/mike-hyper"), "log")
+LOG_CONFIG_FILE = os.path.join(VAR_DIR, "logging.json")
+LOG_LEVELS = ("debug", "info", "error")
+LOG_KEEP_DAYS = (1, 3, 5, 7)
+_LOG_RANK = {"debug": 10, "info": 20, "error": 40}
+LOG_STATE = {"level": "info", "keep_days": 3, "checked": 0.0}
 AUDIO_DEVICE_RE = re.compile(r"^(?:default|null|(?:hw|plughw|plug|dmix|dsnoop):[A-Za-z0-9_.,=/\-]+)$")
 
 
@@ -650,6 +825,24 @@ ACCOUNT_LOCK = threading.RLock()
 ACCOUNT_SESSIONS = {}
 
 
+def publish_miconnect_storage():
+    """把本设备以 deviceType=20 注册进小米账号云端目录，使手机「智能存储」可见。
+
+    复用本应用已有的 miconnect 会话和 lyra-identity；凭证不进日志。
+    """
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "miconnect_publish.py")
+    if not os.path.isfile(tool):
+        return False, "publisher_not_found"
+    try:
+        r = subprocess.run(["/usr/bin/python3", tool], capture_output=True, text=True, timeout=25)
+        if r.returncode == 0:
+            return True, ""
+        detail = (r.stderr or r.stdout or "").strip()
+        return False, (detail.splitlines()[-1][:160] if detail else "publish_failed")
+    except Exception as e:
+        return False, str(e)[:160]
+
+
 def _account_cleanup():
     now = time.time()
     for sid, s in list(ACCOUNT_SESSIONS.items()):
@@ -688,6 +881,7 @@ def account_poll(sid):
         sp_ok, sp_warning = sync_account_to_speaker(cred)
         if sp_ok:
             start_speaker_stream()
+        mc_ok, mc_warning = publish_miconnect_storage()
         with ACCOUNT_LOCK:
             ACCOUNT_SESSIONS.pop(sid, None)
         return {
@@ -700,6 +894,8 @@ def account_poll(sid):
             "miplayWarning": mp_warning or "",
             "speakerReady": bool(sp_ok),
             "speakerWarning": sp_warning or "",
+            "miConnectSynced": bool(mc_ok),
+            "miConnectWarning": mc_warning or "",
         }
     if state in ("expired", "failed"):
         with ACCOUNT_LOCK:
@@ -941,6 +1137,82 @@ def stop_mixplay():
         write_user_error(err)
         return False, err
     return True, ""
+
+
+def _notify_runtime(payload):
+    """向 DFS 运行时控制套接字发一条命令；失败静默（不影响设置保存）。"""
+    sock_path = os.path.join(VAR_DIR, "runtime-control.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(3)
+            c.connect(sock_path)
+            c.sendall((json.dumps(payload) + "\n").encode())
+    except OSError:
+        pass
+
+
+def fs_share_enabled():
+    """本应用的文件共享广播是否开启（lyra-storage.json 的 enabled，缺省 True）。"""
+    cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            return json.load(f).get("enabled", True) is True
+    except Exception:
+        return False
+
+
+def save_fs_broadcast(enabled):
+    """开关本应用的文件共享广播：关掉后 DFS 不 ready，手机文件管理器不再列出本机。"""
+    cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
+    if not os.path.isfile(cfg_path):
+        return False, "缺少 lyra-storage.json，请先完成小米账号登录"
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["enabled"] = bool(enabled)
+        tmp = cfg_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cfg_path)
+    except Exception as e:
+        return False, "写入存储配置失败：%s" % e
+    _notify_runtime({"action": "reload-storage"})
+    return True, ("文件共享广播已开启" if enabled else "文件共享广播已关闭（手机不再列出本机）")
+
+
+def save_backup_root(new_path):
+    """把备份根目录写进 lyra-storage.json（localRoot/directory），影子目录随之迁移。"""
+    new_path = (new_path or "").strip().rstrip("/")
+    if not new_path.startswith("/") or not re.match(r"^/\S+$", new_path):
+        return False, "备份根目录必须是绝对路径"
+    if not os.path.isdir(new_path):
+        return False, "备份根目录不存在或不是目录"
+    try:
+        probe = os.path.join(new_path, ".write-test.%d" % os.getpid())
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.unlink(probe)
+    except Exception as e:
+        return False, "备份根目录不可写：%s" % e
+    cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
+    if not os.path.isfile(cfg_path):
+        return False, "缺少 lyra-storage.json，请先完成小米账号登录"
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["localRoot"] = new_path
+        cfg["directory"] = os.path.basename(new_path)
+        tmp = cfg_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cfg_path)
+    except Exception as e:
+        return False, "写入存储配置失败：%s" % e
+    _relink_projection()
+    _notify_runtime({"action": "reload-storage"})
+    return True, "已保存；影子目录切到 %s/guicang-devices（重启应用后 SMB 共享生效）" % new_path
 
 
 def save_receive_dir(new_dir):
@@ -1753,8 +2025,6 @@ def service_status():
 def list_received():
     out = []
     roots = [RECEIVE_DIR]
-    if RECEIVE_DIR:
-        roots.append(os.path.join(RECEIVE_DIR, "HyperConnect"))
     seen = set()
     for root in roots:
         if not root or root in seen or not os.path.isdir(root):
@@ -1786,7 +2056,44 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # 不写凭证类信息；运行日志归 cmd/main
 
+    _QUIET_API = ("/api/status", "/api/devices", "/api/audio", "/api/received", "/api/config")
+
+    def _log_api(self, obj, code):
+        """每个 API 调用都记一条：状态轮询记 debug，其余记 info，出错记 error。"""
+        try:
+            path = (self.path or "").split("?")[0]
+            if not path.startswith("/api/"):
+                return
+            level = "debug" if path in self._QUIET_API else "info"
+            peer = (self.client_address or ("",))[0]
+            src = "gw" if peer in ("127.0.0.1", "::1") else peer
+            cost = ""
+            started = getattr(self, "_t0", None)
+            if started:
+                cost = " %.0fms" % ((time.monotonic() - started) * 1000)
+            note = ""
+            if isinstance(obj, dict):
+                if obj.get("error"):
+                    note, level = " 失败: " + str(obj["error"])[:140], "error"
+                elif obj.get("ok") is False:
+                    note, level = " 返回 ok=false", "error"
+                elif obj.get("message"):
+                    note = " " + str(obj["message"])[:140]
+            if level == "error":
+                try:
+                    import traceback as _tb
+                    tail = [l.strip() for l in _tb.format_exc().strip().splitlines() if l.strip()][-3:]
+                    if tail and tail[0] != "NoneType: None":
+                        note += " | " + " <- ".join(tail)[:300]
+                except Exception:
+                    pass
+            app_log(level, "api[%s] %s %s%s%s%s" % (src, self.command, path, note, cost,
+                                                   "" if code == 200 else " -> %d" % code))
+        except Exception:
+            pass
+
     def _json(self, obj, code=200):
+        self._log_api(obj, code)
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1886,6 +2193,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        self._t0 = time.monotonic()
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
         if self._dispatch_remote():
@@ -1957,6 +2265,40 @@ class Handler(BaseHTTPRequestHandler):
                                "error": res.get("_error", "")})
         if p == "/api/remote/status":
             return self._json(remote_status())
+        if p == "/api/logs":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                lines = max(10, min(2000, int((qs.get("lines") or ["200"])[0])))
+            except Exception:
+                lines = 200
+            try:
+                with open(os.path.join(LOG_DIR, "app.log"), "r", encoding="utf-8", errors="replace") as f:
+                    tail = f.readlines()[-lines:]
+                files = sorted(n for n in os.listdir(LOG_DIR) if n.endswith(".log"))
+                return self._json({"ok": True, "dir": LOG_DIR, "files": files, "text": "".join(tail)})
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e), "dir": LOG_DIR}, 400)
+        if p == "/api/logs/download":
+            try:
+                with open(os.path.join(LOG_DIR, "app.log"), "rb") as f:
+                    data = f.read()
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", "attachment; filename=\"mike-hyper-app.log\"")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return self.wfile.write(data)
+        if p == "/api/settings/logging":
+            level, days = load_logging_config()
+            return self._json({"ok": True, "level": level, "keep_days": days,
+                               "levels": list(LOG_LEVELS), "keep_options": list(LOG_KEEP_DAYS)})
+        if p == "/api/cloud-registration/status":
+            return self._json(cloud_registration("status"))
+        if p == "/api/cloud-registration/devices":
+            return self._json(cloud_registration("list"))
         if p == "/api/fileshare/info":
             out = {"available": False, "folders": [], "reason": "", "broadcast": {}}
             try:
@@ -1965,7 +2307,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 out["reason"] = str(e)
             try:
-                out["broadcast"] = {"running": _smbd_running(),
+                out["broadcast"] = {"running": _smbd_running(), "ours": fs_share_enabled(),
                                     "name": read_device_name(),
                                     "backup_display_name": _smb_display_name()}
             except Exception:
@@ -1981,6 +2323,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._static(p)
 
     def do_POST(self):
+        self._t0 = time.monotonic()
         p = urllib.parse.urlparse(self.path).path
         if self._dispatch_remote():
             return
@@ -2119,6 +2462,33 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "receive_dir": str(data.get("receive_dir")).strip(),
                                "message": "接收目录已保存并热更新（旧文件不搬迁）"})
+        if p == LOGGING_SETTING:
+            data = self._body_json()
+            ok, msg = save_logging_config(data.get("level"), data.get("keep_days"))
+            if not ok:
+                return self._json({"ok": False, "error": msg}, 400)
+            return self._json({"ok": True, "message": msg,
+                               "level": LOG_STATE["level"], "keep_days": LOG_STATE["keep_days"]})
+        if p == CLOUD_REG_SETTING:
+            data = self._body_json()
+            action = str(data.get("action") or "")
+            if action not in ("publish", "retire"):
+                return self._json({"ok": False, "error": "未知动作"}, 400)
+            res = cloud_registration(action)
+            return self._json(res, 200 if res.get("ok") else 400)
+        if p == FS_BROADCAST_SETTING:
+            data = self._body_json()
+            ok, msg = save_fs_broadcast(bool(data.get("enabled")))
+            if not ok:
+                return self._json({"ok": False, "error": msg}, 400)
+            return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg})
+        if p == BACKUP_ROOT_SETTING:
+            data = self._body_json()
+            ok, err = save_backup_root(str(data.get("path") or ""))
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            return self._json({"ok": True, "path": str(data.get("path") or "").strip(),
+                               "message": err})
         if p == ACCOUNT_SCOPE_SETTING:
             data = self._body_json()
             ok, err = save_account_scope(str(data.get("account_scope") or ""))
@@ -2133,6 +2503,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "路径必须是绝对路径"}, 400)
             try:
                 trim_api.del_shared_folder(path)
+                _relink_projection()
                 return self._json({"ok": True, "path": path})
             except Exception as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
@@ -2146,7 +2517,7 @@ class GatewayProxyHandler(BaseHTTPRequestHandler):
     server_version = "mike-hyper-gateway"
 
     def log_message(self, fmt, *args):
-        print("gateway: " + fmt % args, flush=True)
+        app_log("debug", "gateway: " + fmt % args)
 
     def _proxy(self):
         raw_path = self.path or "/"
@@ -2236,11 +2607,21 @@ def start_gateway_proxy():
               flush=True)
 
 
+def _log_maintenance():
+    while True:
+        time.sleep(600)
+        prune_logs()
+
+
 def main():
     if not os.path.isdir(WEB_ROOT):
         print("FATAL: web root missing: %s" % WEB_ROOT, flush=True)
         return 1
     ensure_device_name()
+    LOG_STATE["level"], LOG_STATE["keep_days"] = load_logging_config()
+    prune_logs(force=True)
+    threading.Thread(target=_log_maintenance, name="log-prune", daemon=True).start()
+    app_log("info", "启动：日志等级=%s 保留=%d 天" % (LOG_STATE["level"], LOG_STATE["keep_days"]))
     ensure_default_mixplay_name()
     start_speaker_stream()
     start_gateway_proxy()

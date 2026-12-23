@@ -33,9 +33,12 @@ function esc(s) {
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function showPage(name) {
+  if (!document.getElementById(name)) name = 'transfer';
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
   if (name === 'remote') ensureRemote();
+  if (name === 'fileshare') { loadFileShare(); loadCloudReg(); }
+  if (name === 'settings') loadLogging();
 }
 document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e) => {
   e.preventDefault();
@@ -341,7 +344,7 @@ async function saveDeviceName() {
   if (!r.ok) { toast('保存失败：' + (r.error || '未知错误'), true); return; }
   if (box) { box.value = r.name || name; box.dataset.saved = box.value; }
   toast(r.message || '已保存');
-  await Promise.all([loadStatus(), loadAudio(), loadFileShare()]);
+  await Promise.all([loadStatus(), loadAudio()]);
 }
 if ($('#saveDeviceName')) $('#saveDeviceName').addEventListener('click', saveDeviceName);
 if ($('#resetDeviceName')) $('#resetDeviceName').addEventListener('click', async () => {
@@ -536,6 +539,147 @@ async function saveReceiveDir(v) {
 }
 $('#saveReceiveDir').addEventListener('click', async () => { await saveReceiveDir($('#receiveDir').value.trim()); });
 
+// ---- 应用日志设置 ----
+async function loadLogging() {
+  const lv = document.getElementById('logLevel');
+  const kp = document.getElementById('logKeep');
+  if (!lv || !kp) return;
+  try {
+    const r = await api('/api/settings/logging');
+    if (r && r.ok) { lv.value = r.level || 'info'; kp.value = String(r.keep_days || 3); }
+  } catch (e) { /* 保持默认 */ }
+}
+async function saveLogging() {
+  const lv = document.getElementById('logLevel');
+  const kp = document.getElementById('logKeep');
+  const r = await api('/api/settings/logging', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({level: lv.value, keep_days: Number(kp.value)})});
+  toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
+}
+async function viewLogs() {
+  const box = document.getElementById('logView');
+  if (!box) return;
+  box.classList.remove('hidden');
+  box.textContent = '读取中…';
+  try {
+    const r = await api('/api/logs?lines=300');
+    if (r && r.ok) {
+      box.textContent = r.text || '(空)';
+      box.scrollTop = box.scrollHeight;
+    } else {
+      box.textContent = '读取失败：' + ((r && r.error) || '未知错误');
+    }
+  } catch (e) { box.textContent = '读取失败：' + String((e && e.message) || e); }
+}
+{
+  const btn = document.getElementById('saveLogging');
+  if (btn) btn.addEventListener('click', saveLogging);
+  const v = document.getElementById('viewLogs');
+  if (v) v.addEventListener('click', viewLogs);
+}
+
+// ---- 云端注册管理（等价澎湃备份的「管理注册 NAS」）----
+async function loadCloudReg() {
+  const el = document.getElementById('regStatus');
+  if (!el) return;
+  el.textContent = '读取中…';
+  try {
+    const r = await api('/api/cloud-registration/status');
+    if (r.ok) {
+      el.textContent = (r.registered ? '已登记在小米账号云端目录' : '尚未登记（手机不会列出本机）') +
+        ' · DID ' + String(r.did || '').slice(0, 12) + '… · 目录内 type20 共 ' + (r.type20_total || 0) + ' 台';
+    } else {
+      el.textContent = '查询失败：' + (r.error || '未知错误');
+    }
+  } catch (e) { el.textContent = '查询失败：' + String((e && e.message) || e); }
+  await loadCloudRegList();
+}
+
+async function loadCloudRegList() {
+  const box = document.getElementById('regList');
+  if (!box) return;
+  box.innerHTML = '<div class="empty">读取云端目录…</div>';
+  let r = null;
+  try { r = await api('/api/cloud-registration/devices'); } catch (e) { r = null; }
+  const list = (r && r.ok && Array.isArray(r.devices)) ? r.devices : null;
+  if (!list) {
+    box.innerHTML = '<div class="empty">云端目录读取失败' + (r && r.error ? '：' + esc(r.error) : '') + '</div>';
+    return;
+  }
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">云端目录里还没有登记任何存储设备</div>';
+    return;
+  }
+  const fmt = (t) => {
+    if (!t) return '—';
+    const ms = Number(t) > 1e12 ? Number(t) : Number(t) * 1000;
+    const d = new Date(ms);
+    return isNaN(d.getTime()) ? '—' : d.toLocaleString('zh-CN', {hour12: false});
+  };
+  box.innerHTML = list.map((d) => {
+    const name = d.label ? esc(d.label) : ('未命名 · ' + esc(String(d.did || '').slice(0, 8)) + '…');
+    return '<div class="dir-row' + (d.current ? ' active' : '') + '" style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)">' +
+      '<span class="dir-path" style="flex:1;min-width:0">▤ ' + name +
+      (d.current ? ' <span class="tag" style="margin-left:6px">当前</span>' : '') + '</span>' +
+      '<span style="font-size:12px;color:var(--muted)">' + (d.state === 'active' ? '在线' : esc(d.state || '—')) + '</span>' +
+      '<span style="font-size:12px;color:var(--muted)">' + fmt(d.updateTime) + '</span></div>';
+  }).join('');
+}
+async function cloudRegAction(action) {
+  const el = document.getElementById('regStatus');
+  if (action === 'retire' && !confirm('注销后手机文件管理器将不再列出本机，确定？')) return;
+  if (el) el.textContent = action === 'retire' ? '正在注销…' : '正在登记…';
+  const r = await api('/api/cloud-registration', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: action})});
+  toast(r.ok ? (action === 'retire' ? '已注销云端登记' : '已重新登记') : ('失败：' + (r.error || '未知错误')), !r.ok);
+  await loadCloudReg();
+}
+{
+  const pub = document.getElementById('regPublish');
+  if (pub) pub.addEventListener('click', () => cloudRegAction('publish'));
+  const ret = document.getElementById('regRetire');
+  if (ret) ret.addEventListener('click', () => cloudRegAction('retire'));
+}
+
+// ---- 文件共享广播开关（本应用自管，不再由澎湃备份控制）----
+async function saveFsBroadcast(enabled) {
+  const r = await api('/api/settings/fs-broadcast', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: enabled})});
+  toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
+  if (r.ok) { await loadStatus(); await loadFileShare(); }
+  return !!r.ok;
+}
+{
+  const cb = document.getElementById('fsBroadcast');
+  if (cb) cb.addEventListener('change', async () => {
+    const want = cb.checked;
+    const ok = await saveFsBroadcast(want);
+    if (!ok) cb.checked = !want;
+  });
+}
+
+// ---- 备份根目录：保存后影子目录（guicang-devices）跟着走 ----
+async function saveBackupRoot(v) {
+  if (!v.startsWith('/')) { toast('备份根目录必须是绝对路径', true); return false; }
+  const r = await api('/api/settings/backup-root', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({path: v})});
+  toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
+  if (r.ok) { await loadBackupInfo(); }
+  return !!r.ok;
+}
+const _saveBk = document.getElementById('saveBkRootDir');
+if (_saveBk) _saveBk.addEventListener('click', async () => { await saveBackupRoot(document.getElementById('bkRootDir').value.trim()); });
+const _pickBk = document.getElementById('pickBkRootDir');
+if (_pickBk) _pickBk.addEventListener('click', async () => {
+  try {
+    const path = await pickAndAuthorizeSharedDir('选择备份根目录并授权给澎湃互联');
+    if (!path) { toast('已取消或未选中目录，可手填路径'); return; }
+    document.getElementById('bkRootDir').value = path;
+    await saveBackupRoot(path);
+  } catch (e) { toast('选择失败：' + String((e && e.message) || e), true); }
+});
+
 async function saveAccountScope(scope) {
   const r = await api('/api/settings/account-scope', {method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -690,7 +834,7 @@ async function applyPickedDir(path) {
 
 // 与云微一致：pickFile 只选目录，再 authorizeSharedFile 把目录原子授权给本应用。
 // 不用 pickUserFile：它走的是用户级授权，目录不会进入共享授权列表，后端读不到。
-async function pickAndAuthorizeSharedDir() {
+async function pickAndAuthorizeSharedDir(title) {
   const app = await getTrimApp();
   if (app.isStandaloneWeb) {
     throw new Error('请从飞牛桌面打开澎湃互联后再选择接收目录');
@@ -698,7 +842,7 @@ async function pickAndAuthorizeSharedDir() {
   const picked = await app.pickFile({
     directory: true,
     creatable: true,
-    title: '选择接收目录并授权给澎湃互联',
+    title: title || '选择接收目录并授权给澎湃互联',
   });
   const paths = normalizeAuthPaths(picked);
   if (!paths.length) return null;
@@ -858,7 +1002,12 @@ async function loadFileShare() {
   set('fsSvcHint', bc.running ? 'SMB 广播中' : '未广播');
   // 设置页开关/名称回填
   const cb = document.getElementById('fsBroadcast');
-  if (cb) { cb.checked = !!bc.running; const lb = document.getElementById('fsBroadcastLabel'); if (lb) lb.textContent = bc.running ? '启用' : '停用'; }
+  if (cb) {
+    const on = (bc.ours !== undefined) ? !!bc.ours : !!bc.running;
+    cb.checked = on;
+    const lb = document.getElementById('fsBroadcastLabel');
+    if (lb) lb.textContent = on ? '启用' : '停用';
+  }
   // 文件共享不再有独立名称输入框：与妙播共用「设置」页的统一广播名（bc.name）
 
   const list = document.getElementById('fsDirList');
@@ -986,7 +1135,7 @@ async function loadBackupDevice(name) {
   showPage((location.hash || '#transfer').slice(1));
   await handleAuthCallback();
   await loadStatus();
-  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadFileShare(), loadBackupInfo()]);
+  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadFileShare()]);
   setInterval(loadStatus, 15000);
   setInterval(pollTransfer, 3000);
 })();

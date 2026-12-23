@@ -1,0 +1,8 @@
+{
+  "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEvvWLAtrj//hUGqBEj7rETbfGmi+o8LG2/3rZUdtmKPrX8CDqOaLuhn/deD/cL7CGCVzChQQTooAsYn29xxX0+Q==",
+  "subject": "MCIxEzARBgNVBAoTCk1pamlhIFJvb3QxCzAJBgNVBAYTAkNO",
+  "notBefore": 1479865185,
+  "notAfter": 3056665185,
+  "maxPathLen": -1,
+  "_comment": "MiJia Root 自签名根证书(2016-11-23~2066-11-11), BasicConstraints ca=true 无pathLength=无限制, 故maxPathLen=-1. subject=O=Mijia Root,C=CN"
+}
