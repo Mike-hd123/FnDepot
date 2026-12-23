@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联 · 精简版</title>
-<link rel="stylesheet" href="style.css?v=20261224a">
+<link rel="stylesheet" href="style.css?v=20261224b">
 </head>
 <body>
 <div class="app">
@@ -270,7 +270,7 @@
         </div>
         <div class="switch-line">
           <label class="switch"><input type="checkbox" id="fsBroadcast" checked><span></span><b id="fsBroadcastLabel">启用</b></label>
-          <span class="switch-tip">文件共享广播 · 由本应用控制（关闭后手机文件管理器不再列出本机）</span>
+          <span class="switch-tip">文件共享 · 文件管理与备份服务（关闭即停止广播，手机文件管理器与备份都不再列出本机）</span>
         </div>
         <p class="note" id="broadcastHint">名称改一次两边同步；关闭妙播开关只停妙播服务，文件互传与文件共享不受影响。文件共享与妙播共用同一广播名，SMB 共享由飞牛系统 smbd 承载。</p>
       </div>
@@ -358,6 +358,6 @@
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="app.js?v=20261224a"></script>
+<script type="module" src="app.js?v=20261224b"></script>
 </body>
 </html>

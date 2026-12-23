@@ -1343,7 +1343,8 @@ def save_fs_broadcast(enabled):
     except Exception as e:
         return False, "写入存储配置失败：%s" % e
     _notify_runtime({"action": "reload-storage"})
-    return True, ("文件共享广播已开启" if enabled else "文件共享广播已关闭（手机不再列出本机）")
+    return True, ("文件共享已开启：文件管理器与备份可发现本机" if enabled
+                  else "文件共享已关闭：手机文件管理器与备份都不再列出本机")
 
 
 def save_backup_root(new_path):
