@@ -390,6 +390,17 @@ class DfsRpcService:
                 return reject(-32602, 'Invalid params', error)
             try:
                 paths = self.path_info_provider(peer)
+                try:
+                    import os as _os, time as _time
+                    _p = _os.environ.get('MH_DFS_RPC_LOG') or '/tmp/mh-dfs-rpc.log'
+                    _desc = '; '.join('%s(type=%s,subs=%d)' % (getattr(x, 'path', '?'),
+                                                              getattr(x, 'type', '?'),
+                                                              len(getattr(x, 'sub_paths', ()) or ()))
+                                      for x in paths)[:300]
+                    with open(_p, 'a', encoding='utf-8') as f:
+                        f.write('%s OUT getPathInfo -> %s\n' % (_time.strftime('%F %T'), _desc))
+                except OSError:
+                    pass
             except (OSError, ValueError) as error:
                 return reject(-32603, 'Storage path unavailable', error)
             if not isinstance(paths, list) or not all(isinstance(path, PathInfo) for path in paths):
