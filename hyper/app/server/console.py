@@ -1326,6 +1326,25 @@ def fs_share_enabled():
         return False
 
 
+def _is_backup_authorized_path(path):
+    """授权目录里排除备份根及其祖先/子孙（防止投影循环、列表误导）。"""
+    try:
+        real = os.path.realpath(path)
+        cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
+        cfg = json.load(open(cfg_path, encoding="utf-8"))
+        root = os.path.realpath(cfg.get("localRoot") or "")
+        parents = [root, os.path.dirname(root)]
+    except Exception:
+        return False
+    if not root:
+        return False
+    for base in parents:
+        if base and (real == base or real.startswith(base.rstrip("/") + "/")
+                     or base.startswith(real.rstrip("/") + "/")):
+            return True
+    return False
+
+
 def save_fs_broadcast(enabled):
     """开关本应用的文件共享广播：关掉后 DFS 不 ready，手机文件管理器不再列出本机。"""
     cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
@@ -1378,7 +1397,7 @@ def save_backup_root(new_path):
         return False, "写入存储配置失败：%s" % e
     _relink_projection()
     _notify_runtime({"action": "reload-storage"})
-    return True, "已保存；影子目录切到 %s/guicang-devices（重启应用后 SMB 共享生效）" % new_path
+    return True, "已保存；备份根切到 %s（重启应用后 SMB 共享生效）" % new_path
 
 
 def save_receive_dir(new_dir):
@@ -2476,7 +2495,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/fileshare/info":
             out = {"available": False, "folders": [], "reason": "", "broadcast": {}}
             try:
-                out["folders"] = trim_api.shared_folders()
+                out["folders"] = [f for f in trim_api.shared_folders()
+                                  if not _is_backup_authorized_path(f)]
                 out["available"] = True
             except Exception as e:
                 out["reason"] = str(e)

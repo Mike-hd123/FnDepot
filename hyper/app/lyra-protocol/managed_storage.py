@@ -12,7 +12,7 @@ import time
 
 from dfs_rpc_service import SambaUserInfo, PathInfo
 
-DEVICE_ROOTS = 'guicang-devices'  # pengpai-dir-rename
+DEVICE_ROOTS = 'device'  # 设备上级目录短名（原 guicang-devices）
 RESTORE_ROOTS = '.guicang-restore'
 BACKUP_FOLDERS = ('.AllBackup', '.AppBackup')
 DEVICE_ID = re.compile(r'[0-9a-f]{12}')
@@ -158,14 +158,20 @@ class ManagedStorage:
             return cached
         roots = []
         raw = os.environ.get('TRIM_DATA_ACCESSIBLE_PATHS') or ''
+        # 备份根（账号目录 / localRoot 及其祖先）不算授权投影目录，防止循环
+        excluded = [self.root.resolve(), self.root.parent.resolve()]  # localRoot 与账号目录
         for item in raw.split(os.pathsep):
             item = item.strip()
             if not item:
                 continue
             try:
                 path = Path(item)
-                if path.is_dir():
-                    roots.append(path.resolve())
+                if not path.is_dir():
+                    continue
+                real = path.resolve()
+                if any(real == e or real.is_relative_to(e) or e.is_relative_to(real) for e in excluded):
+                    continue
+                roots.append(real)
             except OSError:
                 continue
         self._authorized_roots = roots

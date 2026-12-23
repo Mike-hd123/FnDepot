@@ -442,19 +442,23 @@ def _backup_root_candidates():
     return uniq
 
 
+DEVICE_DIR_NAMES = ("device", "guicang-devices", ".guicang-devices")
+
+
 def _devdir_under(base):
-    """在给定 base 下按四种层级找 guicang-devices，找不到返回 None。"""
+    """在给定 base 下按四种层级找设备目录（device 优先，兼容旧名 guicang-devices）。"""
     try:
         for acc in os.scandir(base):
             if not acc.is_dir(follow_symlinks=False):
                 continue
-            for name in ("guicang-devices", ".guicang-devices"):
+            for name in DEVICE_DIR_NAMES:
                 devdir = os.path.join(acc.path, "backups", name)
                 if os.path.isdir(devdir):
                     return devdir
     except OSError:
         pass
-    for rel in ("backups/guicang-devices", "guicang-devices",
+    for rel in ("backups/device", "device",
+                "backups/guicang-devices", "guicang-devices",
                 "backups/.guicang-devices", ".guicang-devices"):
         devdir = os.path.join(base, rel)
         if os.path.isdir(devdir):
@@ -485,38 +489,21 @@ def _legacy_root(configured):
 
 
 def _find_backup_root():
-    """定位备份根，返回 (base, 账号目录, guicang-devices 目录)。
+    """定位备份根，返回 (base, 账号目录, 设备目录)。
 
-    不再要求 <root>/<账号>/backups 这一固定层级：同时认
-      <root>/<账号>/backups/guicang-devices   （标准）
-      <root>/backups/guicang-devices          （root 就是账号目录）
-      <root>/guicang-devices                  （root 就是 backups 目录）
-      <root>/<账号>/backups/.guicang-devices  （旧布局，只读兼容）
-    全程只读，不会创建任何目录。
+    层级：<root>/<账号>/backups/device   （标准，账号层保留多账号扩展）
+    兼容 <root>/<账号>/backups/guicang-devices 与旧布局；全程只读。
     """
-    cfg = _read_json(_state_path()) or {}
-    configured = ((cfg.get("settings") or {}).get("path") or "").strip().rstrip("/")
-    candidates = [configured] if configured and os.path.isdir(configured) else _backup_root_candidates()
+    configured = ((_read_json(_state_path()) or {}).get("settings") or {}).get("path")
+    candidates = [configured.rstrip("/")] if isinstance(configured, str) and configured.strip() and os.path.isdir(configured.strip()) else _backup_root_candidates()
     for base in candidates:
-        # 1) base 是"账号的上级"
-        try:
-            for acc in os.scandir(base):
-                if not acc.is_dir(follow_symlinks=False):
-                    continue
-                for name in ("guicang-devices", ".guicang-devices"):
-                    devdir = os.path.join(acc.path, "backups", name)
-                    if os.path.isdir(devdir):
-                        return base, acc.path, devdir
-        except OSError:
-            pass
-        # 2) base 就是账号目录 / backups 目录
-        for rel, acc in (("backups/guicang-devices", base),
-                         ("guicang-devices", os.path.dirname(base)),
-                         ("backups/.guicang-devices", base),
-                         (".guicang-devices", os.path.dirname(base))):
-            devdir = os.path.join(base, rel)
-            if os.path.isdir(devdir):
-                return base, acc, devdir
+        devdir = _devdir_under(base)
+        if devdir:
+            # 推账号目录：devdir 形如 <base>/<账号>/backups/device 或 <base>/backups/device
+            acc = os.path.dirname(os.path.dirname(devdir))
+            if acc == base:
+                acc = base
+            return base, acc, devdir
     return None, None, None
 
 

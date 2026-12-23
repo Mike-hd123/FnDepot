@@ -29,7 +29,8 @@ PY
 )
 [ -n "$ROOT" ] || { log "storage 配置里没有 localRoot"; exit 0; }
 
-DEVICES="$ROOT/guicang-devices"
+DEVICES="$ROOT/device"
+[ -d "$DEVICES" ] || DEVICES="$ROOT/guicang-devices"
 [ -d "$DEVICES" ] || DEVICES="$ROOT/.guicang-devices"
 [ -d "$DEVICES" ] || { log "设备目录不存在：$DEVICES"; exit 0; }
 
@@ -40,13 +41,14 @@ printf '%s\n' "$AUTH" | tr ':' '\n' | while IFS= read -r src; do
     [ -z "$src" ] && continue
     src="${src%/}"
     [ -d "$src" ] || continue
-    # 排除备份根本身及其祖先/子孙，避免把备份投影给自己
-    case "$src" in
-        "$ROOT"|"$ROOT"/*) continue ;;
-    esac
-    case "$ROOT/" in
-        "$src"/*) continue ;;
-    esac
+    # 排除备份根（账号目录 / localRoot / 上级）及其祖先/子孙，防止投影循环
+    skip=0
+    for base in "$ROOT" "$(dirname "$ROOT")" "$(dirname "$(dirname "$ROOT")")"; do
+        [ -n "$base" ] || continue
+        case "$src" in "$base"|"$base"/*) skip=1; break ;; esac
+        case "$base/" in "$src"/*) skip=1; break ;; esac
+    done
+    [ "$skip" = 1 ] && continue
     name="$(basename "$src")"
     for dev in "$DEVICES"/*/; do
         [ -d "$dev" ] || continue
