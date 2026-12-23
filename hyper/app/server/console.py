@@ -45,6 +45,62 @@ def _smbd_running():
         return False
 
 
+SMB_GUARD_KEYS = ("wide links", "follow symlinks")
+SMB_CONF_OURS = os.path.join(os.environ.get("VAR_DIR") or "/var/apps/mike-hyper/var",
+                             "lyra-samba", "smb.conf")
+SMB_CONF_SYSTEM = ("/etc/samba/smb.conf", "/etc/samba/users/893.share.conf")
+
+
+def _smb_conf_missing(path):
+    """检查 smb.conf 里 wide links / follow symlinks 是否为 yes（软链投影的前提）。"""
+    try:
+        text = open(path, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    low = text.lower()
+    missing = []
+    for key in SMB_GUARD_KEYS:
+        if not re.search(r"(?m)^\s*" + re.escape(key) + r"\s*=\s*yes\s*$", low):
+            missing.append(key)
+    return missing
+
+
+def smb_guard(fix=True):
+    """软链投影的守护：确保 wide links / follow symlinks 在。
+
+    自己渲染的 smb.conf 直接补；系统共享配置属主是 root，只报告不修改（返回 warnings）。
+    """
+    out = {"ours": SMB_CONF_OURS, "system": SMB_CONF_SYSTEM, "fixed": [], "warnings": []}
+    missing = _smb_conf_missing(SMB_CONF_OURS)
+    if missing is None:
+        out["warnings"].append("未找到本应用 smb.conf，软链投影可能不生效")
+    elif missing and fix:
+        try:
+            with open(SMB_CONF_OURS, "a", encoding="utf-8") as f:
+                if not f.tell() == 0:
+                    pass
+                for key in missing:
+                    f.write("\n%s = yes\n" % key)
+            out["fixed"] = list(missing)
+        except OSError as e:
+            out["warnings"].append("补 smb.conf 失败：%s" % e)
+    elif missing:
+        out["warnings"] = list(missing)
+    # 全局与共享文件任一含该键即可（fnOS 把它们写在 /etc/samba/smb.conf 的 [global]）
+    sys_missing = None
+    for path in SMB_CONF_SYSTEM:
+        missing_here = _smb_conf_missing(path)
+        if missing_here is None:
+            continue
+        sys_missing = missing_here if sys_missing is None else [k for k in sys_missing if k in missing_here]
+    if sys_missing is None:
+        out["warnings"].append("读不到系统共享配置 %s" % ", ".join(SMB_CONF_SYSTEM))
+    elif sys_missing:
+        out["warnings"].append("系统共享缺少 %s（需 root 修，属主不是本应用）" % "/".join(sys_missing))
+    out["ok"] = not out["warnings"]
+    return out
+
+
 def _smb_display_name():
     cfg = backup_info._read_json(backup_info.APP_JSON) or {}
     return str((cfg.get("settings") or {}).get("displayName") or "")
@@ -2307,6 +2363,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 out["reason"] = str(e)
             try:
+                out["smb_guard"] = smb_guard()
+            except Exception as e:
+                out["smb_guard"] = {"ok": False, "warnings": [str(e)]}
+            try:
                 out["broadcast"] = {"running": _smbd_running(), "ours": fs_share_enabled(),
                                     "name": read_device_name(),
                                     "backup_display_name": _smb_display_name()}
@@ -2672,6 +2732,13 @@ def main():
     ensure_default_mixplay_name()
     start_speaker_stream()
     start_gateway_proxy()
+    try:
+        _g = smb_guard()
+        if _g.get("warnings"):
+            print("[smb-guard] " + "; ".join(_g["warnings"]), flush=True)
+    except Exception:
+        pass
+
     def _maintenance_loop():
         while True:
             try:

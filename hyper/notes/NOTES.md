@@ -185,3 +185,24 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
 - 开关打开时：列出**其它设备**的批次；`POST /api/backup/restore-cross {target,source,batch}` 用 `shutil.copytree` 复制到目标设备 `.AllBackup/`（复制不搬移，源数据保留；目标已存在同批次则拒绝）
 - UI：备份页「跨设备恢复」面板 + 开关按钮（已开启/已关闭）；设备抽屉里出现「从其它设备恢复」列表 + 每行「恢复到本机」
 - 实测：假批次 99991231_210000 从 Pad 复制到 K60 → `{"ok":true,"size_human":"6 B","files":1}`，随后清理；两台真实批次完好（K60 20261214_183230 / Pad 20261214_193750）
+
+## 2026-12-23 21:3x 重要：授权目录投影的软链会打断 DFS（恢复/文件管理器全空）
+`console.py:_relink_projection()` 在设备目录下建 `download -> /vol2/1000/download`，
+备份与我们的 `managed_storage` 都会判定 `Storage_symlink_escape` → 手机端「恢复」列表空、文件管理器看不到本机。
+删除软链后立刻恢复（用户实测）。⚠ 该函数在启动与授权变更时都会重建，需改实现（bind mount）或停用。
+
+## 更正：投影软链本身没问题，前提是 smb.conf 的 wide links/follow symlinks
+`_relink_projection()` 建 `<设备>/download -> 授权目录` 是补丁既定做法（`patches/pengpai-backup/lib/link-share.sh`）。
+关键配套：备份自己的 smb.conf 要 `wide links = yes` + `follow symlinks = yes`（guicang 启动会重写，补丁带守护）。
+我们的 `lyra-samba/smb.conf` 已含这两项。仍存在 Python 层 `resolved != target` → `Storage symlink escape` 检查，
+手机访问软链路径时会 500；后续要么放宽该检查（仅对 root 内软链放行），要么投影改用真实目录。
+
+## 2026-12-23 21:5x 为「卸载澎湃备份」做的搬迁（第 1 批）
+1. **软链逃逸检查放宽（安全版）**：`lyra-protocol/managed_storage.py` 新增 `authorized_roots()`
+   （只认 `TRIM_DATA_ACCESSIBLE_PATHS` 注入的、真实存在的目录），`_storage_path()` 的逃逸判定改为：
+   解析后仍在 root 内 → 放行；否则仅当落在授权目录内才放行，其余仍抛 `Storage symlink escape`。
+2. **smb.conf 守护**：`console.py` 新增 `smb_guard()`，启动时与 `/api/fileshare/info` 都检查
+   `wide links` / `follow symlinks`；自己的 `lyra-samba/smb.conf` 可自动补，系统配置（root 属主）只告警。
+   实测 `smb_guard.ok=True`。
+3. 待办（搬迁第 2 批）：备份**接收**链路（备份的 `backup.reception` 在 Go 侧，我们只有读取/校验）、
+   云端 installation identity 对齐、以及「停备份 → 手机跑一次备份」的接管验证。

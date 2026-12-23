@@ -146,6 +146,29 @@ class ManagedStorage:
         target, _, _ = self._storage_path(value, device_id)
         return target
 
+    def authorized_roots(self):
+        """系统授权给本应用的目录（TRIM_DATA_ACCESSIBLE_PATHS），用于放行「授权目录投影」软链。
+
+        只认环境变量注入的授权列表，解析后必须真实存在；空列表等价于严格模式。
+        """
+        cached = getattr(self, '_authorized_roots', None)
+        if cached is not None:
+            return cached
+        roots = []
+        raw = os.environ.get('TRIM_DATA_ACCESSIBLE_PATHS') or ''
+        for item in raw.split(os.pathsep):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                path = Path(item)
+                if path.is_dir():
+                    roots.append(path.resolve())
+            except OSError:
+                continue
+        self._authorized_roots = roots
+        return roots
+
     def _storage_path(self, value, device_id):
         if not isinstance(value, str) or '\0' in value or '\\' in value:
             raise ValueError('Invalid storage path')
@@ -165,8 +188,12 @@ class ManagedStorage:
             # Samba uses the mount as its share root, with the original DFS path inside it.
             target = restore.joinpath(self.directory, restore.relative_to(self.root), *parts)
         resolved = target.resolve(strict=False)
-        if not resolved.is_relative_to(self.root) or resolved != target:
-            raise ValueError('Storage symlink escape')
+        if resolved != target:
+            # 软链：只有解析后仍在本应用根内、或落在系统授权目录内才放行
+            inside_root = resolved.is_relative_to(self.root)
+            inside_authorized = any(resolved.is_relative_to(r) for r in self.authorized_roots())
+            if not (inside_root or inside_authorized):
+                raise ValueError('Storage symlink escape')
         return target, parts, restore
 
     @staticmethod
