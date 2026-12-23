@@ -543,6 +543,19 @@ def overview():
     base, accdir, devdir = _find_backup_root()
 
     devices = _linked_device_rows(devdir, _snapshot_devices(), _live_devices())
+    # 每台设备最近一次成功接收的时间（用于"最近备份"展示）
+    last_backup = {}
+    for item in (cfg.get("receptions") or []):
+        if not isinstance(item, dict) or item.get("phase") != "completed":
+            continue
+        dev = str(item.get("device") or "")
+        ts = int(item.get("finished_at") or 0)
+        if dev and ts > last_backup.get(dev, 0):
+            last_backup[dev] = ts
+    for row in devices:
+        ts = last_backup.get(row.get("name") or "") or 0
+        row["last_backup"] = ts
+        row["last_backup_human"] = _stamp(ts) if ts else ""
     total = sum(row["size"] for row in devices if row["has_backup"])
     # 当前备份根为空（换了目录但还没新备份）时，提示历史位置里的旧数据
     legacy = None

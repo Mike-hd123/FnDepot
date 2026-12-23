@@ -225,3 +225,13 @@ button.danger:hover{background:#fdf3f2}
 .bkp-log-row span{color:var(--muted);word-break:break-all}
 .bkp-vok{display:inline-block;margin-top:4px;font-size:11px;color:#1a7f37}
 .bkp-vbad{display:inline-block;margin-top:4px;font-size:11px;color:#b3261e}
+
+/* 关于按钮 + 弹窗 */
+.side-about{margin-top:8px;padding:4px 10px;font-size:12px;border:1px solid var(--line);border-radius:999px;background:transparent;color:inherit;cursor:pointer}
+.side-about:hover{border-color:currentColor}
+.about-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:90;padding:20px}
+.about-backdrop[hidden]{display:none}
+.about-card{max-width:560px;width:100%;color:var(--text,#e9edf5);background:var(--panel,#1e2430);border:1px solid var(--line);border-radius:16px;padding:22px 24px;line-height:1.75;box-shadow:0 18px 60px rgba(0,0,0,.45)}
+.about-card h3{margin:0 0 12px}
+.about-card p{margin:0 0 10px;font-size:14px;color:var(--text,#e9edf5);opacity:.95}
+.about-card .actions{margin-top:16px;display:flex;justify-content:flex-end}

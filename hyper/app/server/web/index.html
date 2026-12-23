@@ -25,7 +25,9 @@
       <a class="nav" data-page="backup" href="#backup" title="备份信息"><i>⭳</i><span>备份信息</span></a>
       <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
     </nav>
-    <div class="side-foot"><span id="footVersion">v1.2.0-5</span><br>fnOS · 单入口精简版</div>
+    <div class="side-foot"><span id="footVersion">v1.2.0-5</span><br>fnOS · 单入口精简版<br>
+      <button id="aboutBtn" class="side-about" type="button">关于</button>
+    </div>
   </aside>
   <div id="navOverlay" class="nav-overlay" aria-hidden="true"></div>
 
@@ -360,6 +362,15 @@
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
+<div id="aboutModal" class="about-backdrop" hidden>
+  <div class="about-card" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+    <h3 id="aboutTitle">关于澎湃互联</h3>
+    <p>本应用兼容小米互联协议（HyperConnect / 澎湃互联），由个人独立开发维护，<b>并非小米官方产品</b>，与小米公司及其关联方无隶属或合作关系。</p>
+    <p>如需更完善、更稳定的功能与官方技术支持，建议购买并使用小米官方设备与官方服务。</p>
+    <p>本应用<b>仅供个人学习与研究使用，禁止任何形式的商业用途</b>；使用本应用产生的数据与风险由使用者自行承担。</p>
+    <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
+  </div>
+</div>
 <script type="module" src="app.js?v=20261224b"></script>
 </body>
 </html>

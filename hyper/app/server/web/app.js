@@ -49,6 +49,19 @@ document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e)
 }));
 window.addEventListener('hashchange', () => { showPage((location.hash || '#transfer').slice(1)); closeMobileNav(); });
 
+// ---- 关于 ----
+(function bindAbout() {
+  const btn = document.getElementById('aboutBtn');
+  const box = document.getElementById('aboutModal');
+  if (!btn || !box) return;
+  const close = () => { box.hidden = true; };
+  btn.addEventListener('click', (e) => { e.preventDefault(); box.hidden = false; });
+  box.addEventListener('click', (e) => { if (e.target === box) close(); });
+  const ok = document.getElementById('aboutClose');
+  if (ok) ok.addEventListener('click', close);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+})();
+
 const MOBILE_MQ = window.matchMedia('(max-width:860px)');
 function isMobile() { return MOBILE_MQ.matches; }
 function sidebarCollapsed() { try { return localStorage.getItem('mh-sidebar-collapsed') === '1'; } catch (_) { return false; } }
@@ -756,14 +769,9 @@ function detachRemoteFrame() {
   ph.textContent = '服务已停止，点「启动」重新连接';
 }
 async function ensureRemote() {
+  // 进入页面只读状态，不再自动拉起设备控制（要连点「启动」）
   const st = await api('/api/remote/status');
   renderRemote(st);
-  if (st.running || remoteAutoStarted || !st.available || !(st.accounts || []).length) return;
-  remoteAutoStarted = true;
-  $('#remoteState').textContent = '正在启动…';
-  const r = await api('/api/remote/start', {method: 'POST'});
-  renderRemote(r.remote || st);
-  if (!r.ok) toast('设备控制启动失败：' + (r.error || '未知错误'), true);
 }
 $('#remoteStart').addEventListener('click', async () => {
   $('#remoteStart').disabled = true;
@@ -1169,11 +1177,11 @@ async function loadBackupInfo() {
     const model = parts[0] || d.name;
     const did = parts[1] || '';
     const status = d.online
-      ? '<span class="bkp-online">● 在线</span>'
-      : '<span class="bkp-offline">● 离线' + (d.last_seen_human ? ' · ' + esc(d.last_seen_human) : '') + '</span>';
+      ? '<span class="bkp-online">● 已连接</span>'
+      : '<span class="bkp-offline">● 未连接' + (d.last_seen_human ? ' · 最后在线 ' + esc(d.last_seen_human) : '') + '</span>';
     const usage = d.has_backup
-      ? esc(d.size_human) + ' · ' + d.files + ' 个文件'
-      : '已链接，尚未备份';
+      ? ('已备份 ' + esc(d.size_human) + ' · ' + d.files + ' 个文件' + (d.last_backup_human ? ' · 最近 ' + esc(d.last_backup_human) : ''))
+      : (d.online ? '已连接，还没有备份数据' : '未连接，还没有备份数据');
     return '<button type="button" class="bkp-dev" data-name="' + esc(d.name) + '">' +
       bkpPhoneHtml(d.name) +
       '<span class="bkp-dev-meta"><h4>' + esc(model) + '</h4>' +
