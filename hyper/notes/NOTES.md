@@ -272,3 +272,14 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
    `force user = mike-hyper`（落盘属主仍是本应用），path 均指向新根 `/vol2/1000/Hyper`。
 2. **新目录缺 ACL**：旧备份目录有 `user:mike-hyper:rwx` + default ACL，新目录只有基础 mode。
    已 `setfacl -R -m u:mike-hyper:rwx -m g::rwx -m o::---` 加默认 ACL 补齐。
+
+## 2026-12-23 23:2x 与澎湃备份核对出的结构性错误（手机看不到目录的真因）
+对照备份自己的 `state/samba/smb.conf` 才看清它的层级约定：
+- 共享根（SMB path）= 账号目录，例如 `…/小米账号-3853-bc378280`
+- `localRoot` = 共享根下的 `backups`，**目录名固定为 backups**
+- DFS 广告路径 = `/XiaomiStorage/backups` → 手机在共享内解析 `backups` → 命中 `共享根/backups` ✅
+
+我们之前把共享根和 localRoot 都设成 `/vol2/1000/Hyper`，于是 DFS 广告 `/XiaomiStorage/Hyper`，
+手机在共享内解析 `Hyper` → `/vol2/1000/Hyper/Hyper`（不存在）→ 空目录 + "没有读写权限"。
+修：共享根 `/vol2/1000/Hyper`，localRoot `/vol2/1000/Hyper/backups`（名字 backups），设备目录在其下。
+实测：共享根 → `backups`；`backups/` → `guicang-devices`；DFS 广告 `/XiaomiStorage/backups`。
