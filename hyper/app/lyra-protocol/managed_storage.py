@@ -58,7 +58,11 @@ class ManagedStorage:
             raise ValueError('Invalid dedicated storage account')
         if type(self.port) is not int or not 1024 <= self.port <= 65535:
             raise ValueError('Invalid dedicated SMB port')
-        if self.share != 'XiaomiStorage' or self.directory != self.root.name or any(c in self.directory for c in '/\\\r\n\0'):
+        # directory 是 DFS 里的虚拟前缀（固定 'backups'），允许与磁盘 localRoot 名不同，
+        # 这样磁盘上可以去掉一层 backups 目录、仍保持手机侧路径 /XiaomiStorage/backups 不变。
+        if (self.share != 'XiaomiStorage' or
+                not isinstance(self.directory, str) or
+                not re.fullmatch(r'[A-Za-z0-9_.-]+', self.directory)):
             raise ValueError('Invalid dedicated storage root')
         if not self.root.is_absolute() or not self.root.is_dir() or self.root.resolve() != self.root:
             raise ValueError('Invalid local storage directory')

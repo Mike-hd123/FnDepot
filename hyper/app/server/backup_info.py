@@ -452,9 +452,10 @@ def _devdir_under(base):
             if not acc.is_dir(follow_symlinks=False):
                 continue
             for name in DEVICE_DIR_NAMES:
-                devdir = os.path.join(acc.path, "backups", name)
-                if os.path.isdir(devdir):
-                    return devdir
+                for rel in ("backups/" + name, name):
+                    devdir = os.path.join(acc.path, rel)
+                    if os.path.isdir(devdir):
+                        return devdir
     except OSError:
         pass
     for rel in ("backups/device", "device",
