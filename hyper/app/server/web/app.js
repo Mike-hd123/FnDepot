@@ -1129,7 +1129,7 @@ async function loadBackupInfo() {
   set('bkpRecvHint', r.receiver_enabled === null ? '接收服务状态未知'
     : (r.receiver_enabled ? (r.receiver_paused ? '接收服务已暂停' : '接收服务运行中') : '接收服务已停用'));
   set('bkpTotalSize', r.total_size_human || '0 B');
-  set('bkpDevCount', (r.device_count || 0) + ' 台设备有备份');
+  set('bkpDevCount', ((r.devices || []).filter((d) => d.has_backup).length) + ' 台设备有备份');
   set('bkpPath', r.path || '—');
   set('bkpRetention', r.retention == null ? '—' : r.retention + ' 份');
   set('bkpSchedule', r.schedule_enabled ? ('已开启' + (r.schedule_time ? ' · ' + r.schedule_time : '')) : '未开启');
@@ -1143,6 +1143,12 @@ async function loadBackupInfo() {
     if (!r.available) text = r.reason || '读不到备份数据';
     else if (r.state_available === false) {
       text = '澎湃备份的状态文件读不到（应用可能已停用或退役），保留份数 / 接收状态 / 定时备份显示为未知，备份数据照常可看';
+    }
+    if (r.legacy && r.legacy.path) {
+      const lg = '当前备份根还没有备份数据；旧备份在 ' + r.legacy.path +
+        '（' + (r.legacy.size_human || '') + ' · ' + (r.legacy.files || 0) + ' 个文件）。' +
+        '要看旧数据请在下方「备份根目录」把路径切回去。';
+      text = text ? (text + '；' + lg) : lg;
     }
     notice.hidden = !text;
     if (text) notice.textContent = text;

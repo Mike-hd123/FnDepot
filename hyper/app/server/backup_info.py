@@ -304,6 +304,20 @@ def remember_devices(min_interval=30):
         pass
 
 
+def _fresh_online(device, now=None):
+    """在线 = lastSeen 在窗口内 且 未标记未认证（不信任持久化的 online 旧值）。"""
+    if not isinstance(device, dict):
+        return False
+    now = now or int(time.time())
+    try:
+        last = int(device.get("lastSeen") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not last or (now - last) > ONLINE_WINDOW:
+        return False
+    return bool(device.get("authenticated", True))
+
+
 def _linked_device_rows(devdir, snap_devs, live_devs):
     """三层并集：目录设备 ∪ application.json 设备 ∪ 在线设备。
 
@@ -328,7 +342,7 @@ def _linked_device_rows(devdir, snap_devs, live_devs):
                     "market_name": "", "os_version": "",
                     "online": False, "last_seen": 0, "last_seen_human": "",
                     "size": size, "size_human": _human(size), "files": files,
-                    "has_backup": True,
+                    "has_backup": bool(files) or size > 0,
                 })
         except OSError:
             pass
@@ -388,7 +402,7 @@ def _linked_device_rows(devdir, snap_devs, live_devs):
             "model": label,
             "market_name": str(device.get("marketName") or ""),
             "os_version": str(device.get("osVersion") or ""),
-            "online": key in live_by_id or bool(device.get("online")),
+            "online": _fresh_online(device),
             "last_seen": int(device.get("lastSeen") or 0),
             "last_seen_human": _stamp(device.get("lastSeen") or 0),
             "size": 0, "size_human": "0 B", "files": 0,
@@ -426,6 +440,48 @@ def _backup_root_candidates():
             seen.add(base)
             uniq.append(base)
     return uniq
+
+
+def _devdir_under(base):
+    """在给定 base 下按四种层级找 guicang-devices，找不到返回 None。"""
+    try:
+        for acc in os.scandir(base):
+            if not acc.is_dir(follow_symlinks=False):
+                continue
+            for name in ("guicang-devices", ".guicang-devices"):
+                devdir = os.path.join(acc.path, "backups", name)
+                if os.path.isdir(devdir):
+                    return devdir
+    except OSError:
+        pass
+    for rel in ("backups/guicang-devices", "guicang-devices",
+                "backups/.guicang-devices", ".guicang-devices"):
+        devdir = os.path.join(base, rel)
+        if os.path.isdir(devdir):
+            return devdir
+    return None
+
+
+def _legacy_root(configured):
+    """当前备份根没数据时，找一个历史位置里的旧备份（只读提示用）。"""
+    for cand in _backup_root_candidates():
+        if not cand or cand == configured:
+            continue
+        devdir = _devdir_under(cand)
+        if not devdir:
+            continue
+        size = files = 0
+        try:
+            for dev in os.scandir(devdir):
+                if dev.is_dir(follow_symlinks=False):
+                    s1, f1 = _device_size(dev.path)
+                    size += s1
+                    files += f1
+        except OSError:
+            pass
+        if files:
+            return {"path": cand, "size": size, "size_human": _human(size), "files": files}
+    return None
 
 
 def _find_backup_root():
@@ -488,6 +544,10 @@ def overview():
 
     devices = _linked_device_rows(devdir, _snapshot_devices(), _live_devices())
     total = sum(row["size"] for row in devices if row["has_backup"])
+    # 当前备份根为空（换了目录但还没新备份）时，提示历史位置里的旧数据
+    legacy = None
+    if total == 0:
+        legacy = _legacy_root((settings.get("path") or "").strip().rstrip("/"))
 
     conn = _read_json(_conn_path()) or {}
     hosts = conn.get("hosts") or []
@@ -517,6 +577,7 @@ def overview():
         "receiver_paused": (bool(cfg.get("receiverPaused")) if state_ok else None),
         "path": base or settings.get("path") or "",
         "configured_path": settings.get("path") or "",
+        "legacy": legacy,
         "retention": settings.get("retention") if state_ok else None,
         "schedule_enabled": bool(settings.get("scheduleEnabled")) if state_ok else False,
         "schedule_time": (settings.get("scheduleTime") or "") if state_ok else "",
