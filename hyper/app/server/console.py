@@ -542,15 +542,52 @@ def cloud_registration(action):
     return payload
 
 
+def load_lyra_settings():
+    """读 lyra-settings.json（DFS 运行时也读这份：广播名、删除方式）。"""
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-settings.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_lyra_setting(key, value):
+    """只改一个键，其余键原样保留（displayName / deleteMode 互不覆盖）。"""
+    data = load_lyra_settings()
+    settings = data.get("settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    settings[key] = value
+    data["settings"] = settings
+    path = os.path.join(VAR_DIR, "lyra-settings.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def delete_mode():
+    value = str((load_lyra_settings().get("settings") or {}).get("deleteMode") or "").strip().lower()
+    return value if value in DELETE_MODES else "trash"
+
+
+def save_delete_mode(mode):
+    mode = str(mode or "").strip().lower()
+    if mode not in DELETE_MODES:
+        return False, "删除方式只能是 trash（回收站）或 direct（直接删除）"
+    try:
+        save_lyra_setting("deleteMode", mode)
+    except Exception as e:
+        return False, str(e)
+    return True, "删除方式已保存：" + DELETE_MODE_LABELS[mode]
+
+
 def _sync_lyra_settings_name(name):
     """把广播名同步到 DFS 运行时读取的 settings 文件（文件共享侧与妙播同名）。"""
     try:
-        path = os.path.join(VAR_DIR, "lyra-settings.json")
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"settings": {"displayName": name}}, f, ensure_ascii=False)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        save_lyra_setting("displayName", name)
     except Exception:
         pass
 
@@ -599,6 +636,9 @@ BACKUP_ROOT_SETTING = "/api/settings/backup-root"
 FS_BROADCAST_SETTING = "/api/settings/fs-broadcast"
 CLOUD_REG_SETTING = "/api/cloud-registration"
 LOGGING_SETTING = "/api/settings/logging"
+DELETE_MODE_SETTING = "/api/settings/delete-mode"
+DELETE_MODES = ("trash", "direct")
+DELETE_MODE_LABELS = {"trash": "放到回收站", "direct": "直接删除"}
 LOG_DIR = os.environ.get("LOG_DIR") or os.path.join(
     os.environ.get("SHARE_ROOT", "/var/apps/mike-hyper/shares/mike-hyper"), "log")
 LOG_CONFIG_FILE = os.path.join(VAR_DIR, "logging.json")
@@ -2348,6 +2388,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return self.wfile.write(data)
+        if p == DELETE_MODE_SETTING:
+            return self._json({"ok": True, "delete_mode": delete_mode(),
+                               "modes": list(DELETE_MODES), "labels": DELETE_MODE_LABELS})
         if p == "/api/settings/logging":
             level, days = load_logging_config()
             return self._json({"ok": True, "level": level, "keep_days": days,
@@ -2601,6 +2644,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "path": str(data.get("path") or "").strip(),
                                "message": err})
+        if p == DELETE_MODE_SETTING:
+            data = self._body_json()
+            ok, msg = save_delete_mode(data.get("delete_mode"))
+            if not ok:
+                return self._json({"ok": False, "error": msg}, 400)
+            return self._json({"ok": True, "delete_mode": delete_mode(), "message": msg})
         if p == ACCOUNT_SCOPE_SETTING:
             data = self._body_json()
             ok, err = save_account_scope(str(data.get("account_scope") or ""))

@@ -155,7 +155,8 @@ class DfsRpcService:
     supports_fragment = False
 
     def __init__(self, server_device_id, smb_info, path_info_provider, *,
-                 expected_peer_device_id=None, exists_provider=None, remove_metadata=None, fragment_negotiated=False,
+                 expected_peer_device_id=None, exists_provider=None, remove_metadata=None, remove_entry=None,
+                 fragment_negotiated=False,
                  max_message_bytes=MAX_NPACKET_PAYLOAD, on_fault=None, checksum_provider=None,
                  media_provider=None, capture=None):
         if not isinstance(server_device_id, str) or not server_device_id or '\0' in server_device_id:
@@ -169,6 +170,9 @@ class DfsRpcService:
             raise ValueError('Expected read-only exists provider or None')
         if remove_metadata is not None and not callable(remove_metadata):
             raise ValueError('Expected metadata provider or None')
+        if remove_entry is not None and not callable(remove_entry):
+            raise ValueError('Expected entry-removal provider or None')
+        self.remove_entry = remove_entry
         if type(fragment_negotiated) is not bool or fragment_negotiated:
             raise ValueError('Raw RPC adapter requires fragment negotiation disabled')
         if type(max_message_bytes) is not int or not 128 <= max_message_bytes <= MAX_NPACKET_PAYLOAD:
@@ -423,11 +427,19 @@ class DfsRpcService:
             except ValueError as error:
                 return reject(-32602, 'Invalid params', error)
             try:
-                result = provider(peer, path)
                 if removing:
+                    # 先按备份元数据清理；授权目录里的普通文件/文件夹走 remove_entry
+                    try:
+                        provider(peer, path)
+                    except ValueError:
+                        if self.remove_entry is None:
+                            raise
+                        self.remove_entry(peer, path)
                     result = 0
-                elif type(result) is not bool:
-                    raise ValueError('Exists provider must return bool')
+                else:
+                    result = provider(peer, path)
+                    if type(result) is not bool:
+                        raise ValueError('Exists provider must return bool')
             except Exception as error:
                 # Never report an unavailable filesystem as "does not exist",
                 # or reflect a provider exception that may contain credentials.

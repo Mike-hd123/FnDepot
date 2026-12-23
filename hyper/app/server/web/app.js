@@ -681,6 +681,25 @@ if (_pickBk) _pickBk.addEventListener('click', async () => {
   } catch (e) { toast('选择失败：' + String((e && e.message) || e), true); }
 });
 
+// ---- 删除文件方式（回收站 / 直接删除）----
+async function loadDeleteMode() {
+  const sel = document.getElementById('deleteMode');
+  if (!sel) return;
+  try {
+    const r = await api('/api/settings/delete-mode');
+    sel.value = (r && r.delete_mode) || 'trash';
+  } catch (e) { /* 读失败保持默认 */ }
+}
+
+async function saveDeleteMode() {
+  const sel = document.getElementById('deleteMode');
+  if (!sel) return;
+  const r = await api('/api/settings/delete-mode', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({delete_mode: sel.value})});
+  toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
+}
+
 async function saveAccountScope(scope) {
   const r = await api('/api/settings/account-scope', {method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1451,6 +1470,8 @@ $('#bkpRefresh') && $('#bkpRefresh').addEventListener('click', () => {
 $('#bkpTrashRefresh') && $('#bkpTrashRefresh').addEventListener('click', () => bkpLoadTrash());
 bkpLoadMaint();
 bkpLoadSettings();
+loadDeleteMode();
+$('#saveDeleteMode') && $('#saveDeleteMode').addEventListener('click', saveDeleteMode);
 bkpLoadReception();
 $('#bkpRecvRefresh') && $('#bkpRecvRefresh').addEventListener('click', () => bkpLoadReception());
 $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('click', async () => {

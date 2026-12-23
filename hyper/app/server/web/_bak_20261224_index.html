@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>澎湃互联 · 精简版</title>
+<link rel="stylesheet" href="style.css?v=20261223r">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <img class="logo" src="icon-256.png" alt="澎湃互联"><b class="brand-text">澎湃互联</b>
+      <button id="sidebarToggle" class="side-toggle" title="折叠侧边栏" aria-label="折叠侧边栏" aria-controls="sideNav" aria-expanded="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M9 4v16"></path>
+        </svg>
+      </button>
+    </div>
+    <nav id="sideNav">
+      <a class="nav active" data-page="transfer" href="#transfer" title="设备互传"><i>⇄</i><span>设备互传</span></a>
+      <a class="nav" data-page="mixplay" href="#mixplay" title="设备妙播"><i>♪</i><span>设备妙播</span></a>
+      <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>⧉</i><span>设备控制</span></a>
+      <a class="nav" data-page="fileshare" href="#fileshare" title="文件管理"><i>▤</i><span>文件管理</span></a>
+      <a class="nav" data-page="backup" href="#backup" title="备份信息"><i>⭳</i><span>备份信息</span></a>
+      <a class="nav" data-page="account" href="#account" title="小米账号"><i>◎</i><span>小米账号</span></a>
+      <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
+    </nav>
+    <div class="side-foot"><span id="footVersion">v1.2.0-5</span><br>fnOS · 单入口精简版</div>
+  </aside>
+  <div id="navOverlay" class="nav-overlay" aria-hidden="true"></div>
+
+  <main class="main">
+    <header class="hero">
+      <div><h1>设备工作台</h1><p>局域网文件互传 · 设备妙播 · 设备控制 · 账号登录</p></div>
+      <div class="hero-chip" id="serviceChips">状态加载中…</div>
+    </header>
+
+    <section id="transfer" class="page active">
+      <div class="block-head"><span class="badge">01</span><h2>设备互传</h2><span class="hint">互传服务 · 文件收发</span></div>
+      <div class="grid">
+        <div class="panel">
+          <div class="panel-head"><h3>发现的设备</h3><button id="refreshBtn" class="ghost">重新发现</button></div>
+          <div id="deviceCards" class="devices"><div class="empty">正在扫描设备…</div></div>
+        </div>
+        <div class="stack">
+          <div class="panel">
+            <h3>发送文件</h3>
+            <form id="sendForm">
+              <label>目标设备<select id="sendDevice"></select></label>
+              <label>文件路径（每行一个，NAS 上的绝对路径）<textarea id="sendPaths" rows="3" placeholder="/vol2/1000/照片/test.jpg"></textarea></label>
+              <div class="actions">
+                <button type="button" id="pickSendFiles" class="ghost">选择文件</button>
+                <button type="submit" class="primary">发送文件</button>
+              </div>
+            </form>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h3>传输状态</h3><span class="hint" id="recvPathLabel">接收目录加载中…</span></div>
+            <div id="transferStatus" class="transfer-card"><div class="transfer-line"><span class="transfer-dot"></span><b>空闲</b></div><div class="transfer-detail">等待发送或接收文件</div></div>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>接收目录</h3><span class="hint">收到的文件保存在这里</span></div>
+        <div id="receivedList" class="filelist">加载中…</div>
+      </div>
+    </section>
+
+    <section id="mixplay" class="page">
+      <div class="block-head"><span class="badge">02</span><h2>设备妙播</h2><span class="hint">手机投音到本机 · 后台服务 127.0.0.1 · 不对外</span></div>
+      <div class="grid">
+        <div class="panel">
+          <div class="panel-head"><h3>接收服务</h3></div>
+          <div id="mixStatus" class="kv">状态加载中…</div>
+          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。广播开关与广播名称已移到「设置」页的「广播名称」卡片。</p>
+          <p class="note" id="audioHint"></p>
+        </div>
+      </div>
+      <div class="panel" id="mixOutputsPanel">
+        <div class="panel-head"><h3>输出设备（多选）</h3><button id="refreshMiplayOutputs" class="ghost">刷新设备</button></div>
+        <div id="miplayLoginHint" class="banner warn hidden">
+          <span id="miplayLoginText">请先在小米账号页扫码登录</span>
+          <a href="#account" id="gotoAccount" class="link-btn">前往小米账号页</a>
+        </div>
+        <div id="miplayMultiHint" class="banner warn hidden">
+          <span id="miplayMultiReason"></span>
+        </div>
+        <div class="family-bar">
+          <label>家庭
+            <select id="familySelect"></select>
+          </label>
+        </div>
+        <div id="miplayOutputs" class="output-list"><div class="empty">加载中…</div></div>
+        <div id="localAudioBox" class="local-audio disabled">
+          <div class="local-audio-head"><b>本机声卡（可多选）</b><button id="refreshAudio" class="ghost">重新枚举</button></div>
+          <div id="localAudioList" class="audio-list"><div class="empty">加载中…</div></div>
+        </div>
+        <div class="actions"><button id="saveMiplayOutputs" class="primary">保存输出设备</button></div>
+        <p class="note">按小米家庭分组；同一时间只能选一个家庭的音箱，跨家庭勾选会自动取消。本机声卡可多选，只有勾选“本机”后才能改声卡。保存后立即生效。</p>
+      </div>
+    </section>
+
+    <section id="remote" class="page">
+      <div class="block-head"><span class="badge">03</span><h2>设备控制</h2><span class="hint">手机投屏与触控 · 局域网直连</span></div>
+      <div class="panel">
+        <div class="panel-head"><h3>控制服务</h3><span class="hint" id="remoteState">状态加载中…</span></div>
+        <div class="actions">
+          <button id="remoteStart" class="primary">启动</button>
+          <button id="remoteStop" class="ghost">停止</button>
+          <button id="remoteReload" class="ghost">重新加载画面</button>
+        </div>
+        <p class="note">服务按需启动，只监听本机 127.0.0.1:18082 并由控制台反代，不额外对外开端口。画面走局域网直连，手机端会显示「正在使用妙享桌面」，用完点「停止」即可释放手机侧会话。</p>
+      </div>
+      <div class="panel" id="remoteFramePanel">
+        <div id="remotePlaceholder" class="empty">点「启动」后在这里显示手机画面</div>
+        <iframe id="remoteFrame" title="设备控制" src="about:blank" hidden></iframe>
+      </div>
+    </section>
+    <section id="fileshare" class="page">
+      <div class="block-head"><span class="badge">04</span><h2>文件管理</h2><span class="hint">授权目录详情 · 广播状态</span></div>
+      <div class="panel">
+        <div class="panel-head"><h3>文件服务状态</h3><span class="hint" id="fsSvcHint">读取中…</span></div>
+        <div class="stat-grid">
+          <div class="stat"><span class="stat-k">广播服务</span><b class="stat-v" id="fsBroadcastState">读取中…</b></div>
+          <div class="stat"><span class="stat-k">广播名称</span><b class="stat-v" id="fsBroadcastName">读取中…</b></div>
+        </div>
+        <p class="note">广播名称在「设置」页修改（妙播与文件共享共用）；文件共享广播的开关由澎湃备份应用控制。</p>
+        <hr style="border:0;border-top:1px dashed var(--line);margin:18px 0 4px">
+        <div class="panel-head"><h3>云端注册管理</h3><span class="hint">小米账号设备目录</span></div>
+        <p class="note" id="regStatus">读取中…</p>
+        <div id="regList"></div>
+        <div class="actions">
+          <button id="regPublish" class="primary">重新登记本机</button>
+          <button id="regRetire" class="ghost">注销云端登记</button>
+        </div>
+        <p class="note">手机「智能存储」里能否看到本机，取决于这条云端登记（deviceType=20）。注销后手机不再列出本机，可随时重新登记恢复。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>授权目录</h3>
+          <div class="actions" style="margin:0"><button id="fsAddDir" class="ghost">＋ 选择并授权目录</button><button id="fsRefreshDirs" class="ghost">刷新</button></div>
+        </div>
+        <div id="fsDirList" class="filelist">
+          <div class="empty" id="fsDirEmpty">正在读取授权目录…</div>
+        </div>
+        <p class="note">点「选择并授权目录」会调起飞牛原生目录选择器，选完系统自动授权给本应用；授权后自动投影到每台设备目录供手机浏览。删除授权可用右侧按钮，或在 fnOS「应用设置」里操作。</p>
+      </div>
+    </section>
+    <section id="backup" class="page">
+      <div class="block-head"><span class="badge">05</span><h2>备份信息</h2><span class="hint">手机备份监控 · 迁移过渡期只读</span></div>
+      <div class="panel">
+        <div class="panel-head"><h3>存储空间</h3><span class="hint" id="bkpRecvHint">读取中…</span></div>
+        <div class="bkp-cap-heading"><h3>手机备份占用</h3><span id="bkpDiskFree">可用 —</span></div>
+        <div class="bkp-cap-figure"><b id="bkpTotalSize">—</b><span id="bkpDevCount">…</span></div>
+        <div class="bkp-bar" id="bkpBar" role="img" aria-label="存储占用比例">
+          <span class="seg-backup" id="bkpSegBackup" style="width:0%"></span>
+          <span class="seg-other" id="bkpSegOther" style="width:0%"></span>
+        </div>
+        <div class="bkp-legend">
+          <span><i class="backup"></i>手机备份 <b id="bkpLegendBackup">—</b></span>
+          <span><i class="other"></i>其他文件 <b id="bkpLegendOther">—</b></span>
+          <span><i class="free"></i>可用 <b id="bkpLegendFree">—</b></span>
+          <span class="hint" id="bkpDiskTotal">/ —</span>
+        </div>
+        <dl class="bkp-dl" style="margin-top:14px">
+          <div><dt>保留份数</dt><dd id="bkpRetention">—</dd></div>
+          <div><dt>接收服务</dt><dd id="bkpReceiver">—</dd></div>
+          <div><dt>定时备份</dt><dd id="bkpSchedule">—</dd></div>
+          <div><dt>备份目录</dt><dd id="bkpPath">—</dd></div>
+        </dl>
+        <div class="notice amber" id="bkpNotice" hidden></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>已备份的设备</h3>
+          <div class="actions" style="margin:0"><button id="bkpRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div id="bkpDeviceGrid" class="bkp-devices"><div class="empty">正在读取备份信息…</div></div>
+        <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>接收状态</h3>
+          <div class="actions" style="margin:0"><button id="bkpRecvRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div id="bkpRecvBody" class="bkp-trash"><div class="empty">读取中…</div></div>
+        <p class="note">阶段判定按磁盘证据：无 <code>end</code> 标记 = 手机还在传；有 <code>end</code> 且大小吻合 = 完成（随后自动校验）。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>跨设备恢复</h3>
+          <button id="bkpCrossToggle" class="ghost" type="button">已关闭</button>
+        </div>
+        <p class="note">开启后，可在设备抽屉里把「其它设备」的备份批次恢复到本机（复制，源数据保留）。关闭时只能恢复本设备自己的批次。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>回收站</h3>
+          <div class="actions" style="margin:0"><button id="bkpTrashRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div id="bkpTrashList" class="bkp-trash"><div class="empty">正在读取回收站…</div></div>
+        <p class="note">回收站位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>自动维护</h3>
+          <div class="actions" style="margin:0"><button id="bkpCleanup" class="ghost">立即清理</button><button id="bkpMaintRefresh" class="ghost">刷新</button></div>
+        </div>
+        <dl class="bkp-dl" id="bkpMaintMeta"></dl>
+        <h4 class="bkp-sub">操作日志 <span class="hint" id="bkpLogHint"></span></h4>
+        <div id="bkpLog" class="bkp-log"><div class="empty">读取中…</div></div>
+        <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目、校验最新批次完整性。</p>
+      </div>
+    </section>
+    <div class="bkp-backdrop" id="bkpBackdrop" hidden>
+      <div class="bkp-drawer" role="dialog" aria-modal="true" aria-labelledby="bkpDrawerTitle">
+        <header class="bkp-drawer-head">
+          <h3 id="bkpDrawerTitle">设备</h3>
+          <button class="ghost" id="bkpDrawerClose" type="button">关闭</button>
+        </header>
+        <div class="bkp-drawer-body">
+          <div class="bkp-drawer-top">
+            <div id="bkpPhoneMount"></div>
+            <dl class="bkp-dl" id="bkpDrawerMeta"></dl>
+          </div>
+          <h4 class="bkp-sub">备份批次 <span class="hint" id="bkpBatchHint"></span></h4>
+          <div id="bkpBatches" class="bkp-records"><div class="empty">读取中…</div></div>
+          <div class="actions" style="margin-top:8px"><button id="bkpTrashBatch" class="ghost" type="button">移入回收站</button><span class="hint" id="bkpTrashHint"></span></div>
+          <h4 class="bkp-sub">备份详情 <span class="hint" id="bkpDetailHint"></span></h4>
+          <div id="bkpBatchDetail" class="bkp-detail"><div class="empty">读取中…</div></div>
+          <h4 class="bkp-sub" id="bkpCrossHead" hidden>从其它设备恢复 <span class="hint" id="bkpCrossHint"></span></h4>
+          <div id="bkpCrossList" class="bkp-trash" hidden></div>
+          <p class="note" id="bkpLinks" hidden></p>
+        </div>
+      </div>
+    </div>
+    <section id="account" class="page">
+      <div class="block-head"><span class="badge">06</span><h2>小米账号</h2><span class="hint">应用内扫码登录 · 不依赖其它应用</span></div>
+      <div class="grid">
+        <div class="panel">
+          <div class="panel-head"><h3>登录状态</h3><button id="accountLogin" class="primary">扫码登录</button></div>
+          <div id="accountStatus" class="kv">状态加载中…</div>
+          <div class="actions"><button id="accountLogout" class="ghost">退出登录</button></div>
+          <p class="note">登录凭据只写入本应用数据目录；退出会清除 session 与证书。设备发现依赖同一个小米账号。</p>
+        </div>
+        <div class="panel">
+          <h3>扫码</h3>
+          <div id="qrPanel" class="qr-panel hidden">
+            <img id="accountQr" alt="小米登录二维码">
+            <p id="qrHint">用小米手机扫码并在手机上确认登录</p>
+            <button id="cancelQr" class="ghost">取消</button>
+          </div>
+          <div id="qrIdle" class="empty">点“扫码登录”生成二维码</div>
+        </div>
+      </div>
+    </section>
+    <section id="settings" class="page">
+      <div class="block-head"><span class="badge">07</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
+      <div class="panel">
+        <div class="panel-head"><h3>广播名称与开关</h3><span class="hint">妙播与文件共享共用同一个名字</span></div>
+        <label>设备名称（手机投音与文件管理器看到的是同一个）
+          <input id="deviceName" type="text" maxlength="48" placeholder="NAS 设备名">
+        </label>
+        <div class="actions">
+          <button id="resetDeviceName" class="ghost">恢复为设备名</button>
+          <button id="saveDeviceName" class="primary">保存并重启妙播</button>
+        </div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label>
+          <span class="switch-tip">妙播广播 · 手机投音时显示的名字</span>
+        </div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="transferEnabled"><span></span><b id="transferEnabledLabel">启用</b></label>
+          <span class="switch-tip">文件投送 · 互传设备发现与收发（关闭即停止互传广播）</span>
+        </div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="fsBroadcast" checked><span></span><b id="fsBroadcastLabel">启用</b></label>
+          <span class="switch-tip">文件共享广播 · 由本应用控制（关闭后手机文件管理器不再列出本机）</span>
+        </div>
+        <p class="note" id="broadcastHint">名称改一次两边同步；关闭妙播开关只停妙播服务，文件互传与文件共享不受影响。文件共享与妙播共用同一广播名，SMB 共享由飞牛系统 smbd 承载。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>互传账号范围</h3><span class="hint">默认仅同账号</span></div>
+        <label>可发现本机的设备范围
+          <select id="accountScope">
+            <option value="same">仅同小米账号设备（默认）</option>
+            <option value="all">附近所有设备</option>
+            <option value="off">关闭互传</option>
+          </select>
+        </label>
+        <div class="actions">
+          <button id="saveAccountScope" class="primary">保存</button>
+        </div>
+        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」会放宽到同网段任意设备。</p>
+        <hr style="border:0;border-top:1px dashed var(--line);margin:18px 0 4px">
+        <div class="panel-head"><h3>文件共享存放目录</h3><span class="hint">互传接收目录</span></div>
+        <div id="authStatus" class="banner hidden" role="status"></div>
+        <label>文件共享存放目录（互传接收目录）
+          <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="actions">
+          <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
+          <button id="saveReceiveDir" class="primary">保存并重启</button>
+        </div>
+        <p class="note">点「飞牛目录选择并授权」会跳转到宿主目录选择器，选完自动回填并保存；若不在飞牛授权范围内，会提示先在应用设置里授权。</p>
+        <p class="note">必须是应用用户可读写的绝对路径。保存后自动创建、校验可写并重启服务；<b>旧目录中的数据不会自动迁移</b>，请自行确认是否需要搬运。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>备份根目录</h3><span class="hint">澎湃备份存储位置</span></div>
+        <label>备份存放路径
+          <input id="bkRootDir" type="text" placeholder="/vol2/1000/backup/PengpaiBackup/backups" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="actions">
+          <button id="pickBkRootDir" class="ghost">飞牛目录选择并授权</button>
+          <button id="saveBkRootDir" class="primary">保存</button>
+        </div>
+        <p class="note">手机备份的数据存这里。须为应用用户可读写的绝对路径。备份任务、占用等详情见「备份信息」页。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>应用日志</h3><span class="hint">输出等级与保留天数</span></div>
+        <label>输出等级
+          <select id="logLevel">
+            <option value="info">info —— 常规运行信息（默认）</option>
+            <option value="error">error —— 仅错误</option>
+            <option value="debug">debug —— 含网关请求明细（排障用，量大）</option>
+          </select>
+        </label>
+        <label>日志保留天数
+          <select id="logKeep">
+            <option value="1">1 天</option>
+            <option value="3">3 天</option>
+            <option value="5">5 天</option>
+            <option value="7">7 天</option>
+          </select>
+        </label>
+        <div class="actions">
+          <button id="saveLogging" class="primary">保存</button>
+        </div>
+        <div class="actions">
+          <button id="viewLogs" class="ghost">查看最近日志</button>
+          <a class="ghost" id="dlLogs" href="/api/logs/download" download style="display:inline-flex;align-items:center;padding:8px 14px;border:1px solid var(--line);border-radius:10px;text-decoration:none;color:inherit">下载 app.log</a>
+        </div>
+        <pre id="logView" class="hidden" style="max-height:320px;overflow:auto;background:rgba(0,0,0,.25);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all"></pre>
+        <p class="note">日志写在应用共享目录下的 <code>log/</code>（app.log、lyra-kcp.log 等），按日期轮转；超过保留天数的历史文件自动清理，单文件超过 20MB 自动滚动。</p>
+      </div>
+      <div class="panel" id="configPanel"></div>
+    </section>
+
+
+
+
+  </main>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script type="module" src="app.js?v=20261223r"></script>
+</body>
+</html>

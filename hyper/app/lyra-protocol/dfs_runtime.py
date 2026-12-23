@@ -414,6 +414,7 @@ class DfsRuntime:
 
         rpc = (DfsRpcService(self.own_short_id, smb.samba_info(), path_info_provider,
             expected_peer_device_id=peer_short, exists_provider=exists_provider, remove_metadata=remove_metadata,
+            remove_entry=(smb.delete_entry if isinstance(smb, ManagedStorage) else None),
             checksum_provider=checksum_provider, on_fault=report_fault,
             media_provider=media_provider, capture=self._capture_rpc)
             if logical_service==DFS_LOGICAL_SERVICE else None)

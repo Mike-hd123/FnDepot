@@ -6,7 +6,9 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import shutil
 import subprocess
+import time
 
 from dfs_rpc_service import SambaUserInfo, PathInfo
 
@@ -344,6 +346,80 @@ class ManagedStorage:
         except OSError:
             pass
         return [PathInfo(20, self.share, dfs_path, total, avail, sub_paths=tuple(subs))]
+
+    # ── 授权目录内的删除（文件管理器删文件/文件夹）─────────────────────────
+    TRASH_DIR = ".hyper-trash"
+
+    def delete_mode(self):
+        """删除方式：trash（默认，进回收站）| direct（直接删除）。
+
+        读 <VAR>/lyra-settings.json 的 settings.deleteMode；读不到就按默认 trash。
+        """
+        for path in (os.environ.get("MH_SETTINGS_FILE"),
+                     os.path.join(os.environ.get("TRIM_PKGVAR") or "", "lyra-settings.json"),
+                     "/var/apps/mike-hyper/var/lyra-settings.json"):
+            if not path:
+                continue
+            try:
+                data = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            mode = str(((data or {}).get("settings") or {}).get("deleteMode") or "").strip().lower()
+            if mode in ("trash", "direct"):
+                return mode
+        return "trash"
+
+    def delete_entry(self, peer, path, *, device_id):
+        """删除授权目录里的文件/文件夹。
+
+        - 投影软链本身：只删链接，不动目标
+        - 目标必须真实落在系统授权目录内，且不能是授权目录根
+        - trash 模式：同盘 rename 到 <授权目录>/.hyper-trash/<时间戳>__<名字>（点开头，手机不可见）
+        - direct 模式：直接 unlink / rmtree
+        """
+        target, _parts, _restore = self._storage_path(path, device_id)
+        if target.is_symlink():
+            os.unlink(target)
+            return True
+        real = target.resolve(strict=False)
+        roots = self.authorized_roots()
+        if not roots:
+            raise ValueError("Delete outside authorized directory")
+        owner = next((r for r in roots if real == r or real.is_relative_to(r)), None)
+        if owner is None:
+            raise ValueError("Delete outside authorized directory")
+        if real == owner or real.parent == real:
+            raise ValueError("Refusing to delete authorized root")
+        if not real.exists():
+            return True          # 已经不存在，按成功处理
+        mode = self.delete_mode()
+        if mode == "direct":
+            if real.is_dir() and not real.is_symlink():
+                shutil.rmtree(real)
+            else:
+                os.unlink(real)
+            return True
+        # 回收站：同文件系统 rename，避免大目录复制
+        trash = owner / self.TRASH_DIR
+        trash.mkdir(mode=0o700, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        name = real.name or "item"
+        dest = trash / ("%s__%s" % (stamp, name))
+        n = 1
+        while dest.exists() or dest.is_symlink():
+            dest = trash / ("%s__%s_%d" % (stamp, name, n))
+            n += 1
+        try:
+            os.rename(real, dest)
+        except OSError:
+            # 跨设备等极端情况：退化成复制+删除
+            if real.is_dir():
+                shutil.copytree(real, dest, symlinks=True)
+                shutil.rmtree(real)
+            else:
+                shutil.copy2(real, dest, follow_symlinks=False)
+                os.unlink(real)
+        return True
 
     def samba_info(self):
         return SambaUserInfo(self.user, self.password, self.port, self.share, (self.share,))

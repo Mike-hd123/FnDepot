@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联 · 精简版</title>
-<link rel="stylesheet" href="style.css?v=20261223r">
+<link rel="stylesheet" href="style.css?v=20261224a">
 </head>
 <body>
 <div class="app">
@@ -275,6 +275,17 @@
         <p class="note" id="broadcastHint">名称改一次两边同步；关闭妙播开关只停妙播服务，文件互传与文件共享不受影响。文件共享与妙播共用同一广播名，SMB 共享由飞牛系统 smbd 承载。</p>
       </div>
       <div class="panel">
+        <div class="panel-head"><h3>删除文件方式</h3><span class="hint">默认放回收站</span></div>
+        <label>手机文件管理器删除文件 / 文件夹时
+          <select id="deleteMode">
+            <option value="trash">放到回收站（默认，可找回）</option>
+            <option value="direct">直接删除（不进回收站）</option>
+          </select>
+        </label>
+        <div class="actions"><button id="saveDeleteMode" class="primary">保存</button></div>
+        <p class="note">回收站放在每个授权目录下的隐藏目录 <code>.hyper-trash</code>（点开头，手机端看不到）；保存后立即生效，不用重启。</p>
+      </div>
+      <div class="panel">
         <div class="panel-head"><h3>互传账号范围</h3><span class="hint">默认仅同账号</span></div>
         <label>可发现本机的设备范围
           <select id="accountScope">
@@ -347,6 +358,6 @@
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="app.js?v=20261223r"></script>
+<script type="module" src="app.js?v=20261224a"></script>
 </body>
 </html>
