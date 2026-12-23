@@ -239,3 +239,19 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
    搬迁要做（需 root）：目录 `chown -R mike-hyper:AppUsers`；共享改 `valid users/force user = mike-hyper`；
    `lyra-storage.json` 的 user/password 用 mike-hyper 的 smbpasswd 重设。
 3. 存储被拒的排障口子：`dfs_runtime._log_storage_error()` 写 `MH_STORAGE_ERROR_LOG`（默认 /tmp/mh-storage-error.log）。
+
+## 2026-12-23 22:2x 接管后真实故障：identity 目录名不一致
+`discovery_version.advance_discovery_version(root)` 写死 `<root>/identity/discovery-version.json`，
+本应用身份目录是 `<appdata>/lyra-identity` → 存储发布阶段抛
+`FileNotFoundError: .../identity/discovery-version.lock` → 手机收到 `dfs_configuration_rejected`。
+（备份在跑时我们从未发布过存储，所以这个 bug 一直没暴露。）
+修法：`_identity_dir()` 依次探测 `<root>/identity`、`root` 自身。
+
+## 2026-12-23 22:2x SMB 共享从备份移交到本应用（为卸载备份做准备）
+- 目录属主：`chown -R mike-hyper:AppUsers`，权限 770
+- 新建 `/etc/samba/users/887.share.conf`（mike-hyper uid=887）：共享名 `XiaomiStorage`，
+  `valid users/force user = mike-hyper`，其余 vfs/recycle/veto 与原来一致
+- 备份那份同名共享改名 `[XiaomiStorage-legacy]` + `available = no`（文件 893.share.conf 保留，可回滚）
+- `smbpasswd -a mike-hyper` 建 samba 账号；`lyra-storage.json` 的 user/password 换成 mike-hyper
+- 实测：`smbclient -U mike-hyper` 能列 `guicang-devices`；应用重启后存储零报错、手机 connected
+- 回滚点：`893.share.conf.bak_20261223_handover`、`lyra-storage.json.bak_20261223_handover`

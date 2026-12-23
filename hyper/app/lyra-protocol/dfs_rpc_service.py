@@ -290,11 +290,11 @@ class DfsRpcService:
             self._pending.remove(request_id)
             return []
         method = message['method']
+        params = message.get('params')
         # 供上层记录：手机每次调用哪个 RPC（排查"设备不列出"时定位卡点）
         self.last_method = method
         self.last_params = params
         self.last_code = 0
-        params = message.get('params')
         # Android sends this opt-in after SMB enumeration, independently of
         # the upload. A NAS does not publish Android MediaStore events.
         folder_monitor = (method == 'distributedfile.sendCustomRequest' and

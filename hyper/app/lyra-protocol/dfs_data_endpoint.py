@@ -140,6 +140,15 @@ class DfsDataEndpoint:
             replies = self._packet_handler(packet)
         except Exception as error:
             self.failure = fault_detail(error)
+            # 事件通道不带 detail，排障靠这份日志
+            try:
+                import os as _os, time as _time, traceback as _tb
+                path = _os.environ.get('MH_DFS_ERROR_LOG') or '/tmp/mh-dfs-error.log'
+                with open(path, 'a', encoding='utf-8') as f:
+                    f.write('%s %s: %s\n%s\n' % (_time.strftime('%F %T'),
+                            type(error).__name__, error, _tb.format_exc(limit=6)))
+            except OSError:
+                pass
             self._stop(events, "data_packet_handler_error")
             return
         self._send_replies(replies, events)
