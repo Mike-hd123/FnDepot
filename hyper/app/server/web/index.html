@@ -23,7 +23,6 @@
       <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>⧉</i><span>设备控制</span></a>
       <a class="nav" data-page="fileshare" href="#fileshare" title="文件管理"><i>▤</i><span>文件管理</span></a>
       <a class="nav" data-page="backup" href="#backup" title="备份信息"><i>⭳</i><span>备份信息</span></a>
-      <a class="nav" data-page="account" href="#account" title="小米账号"><i>◎</i><span>小米账号</span></a>
       <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
     </nav>
     <div class="side-foot"><span id="footVersion">v1.2.0-5</span><br>fnOS · 单入口精简版</div>
@@ -32,7 +31,7 @@
 
   <main class="main">
     <header class="hero">
-      <div><h1>设备工作台</h1><p>局域网文件互传 · 设备妙播 · 设备控制 · 账号登录</p></div>
+      <div><h1>设备工作台</h1><p>局域网文件互传 · 设备妙播 · 文件共享与备份 · 设备控制</p></div>
       <div class="hero-chip" id="serviceChips">状态加载中…</div>
     </header>
 
@@ -65,6 +64,20 @@
         <div class="panel-head"><h3>接收目录</h3><span class="hint">收到的文件保存在这里</span></div>
         <div id="receivedList" class="filelist">加载中…</div>
       </div>
+                <div class="panel">
+        <div class="panel-head"><h3>互传账号范围</h3><span class="hint">默认仅同账号</span></div>
+        <label>可发现本机的设备范围
+          <select id="accountScope">
+            <option value="same">仅同小米账号设备（默认）</option>
+            <option value="all">附近所有设备</option>
+            <option value="off">关闭互传</option>
+          </select>
+        </label>
+        <div class="actions">
+          <button id="saveAccountScope" class="primary">保存</button>
+        </div>
+        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」会放宽到同网段任意设备。</p>
+              </div>
     </section>
 
     <section id="mixplay" class="page">
@@ -99,7 +112,7 @@
         <div class="actions"><button id="saveMiplayOutputs" class="primary">保存输出设备</button></div>
         <p class="note">按小米家庭分组；同一时间只能选一个家庭的音箱，跨家庭勾选会自动取消。本机声卡可多选，只有勾选“本机”后才能改声卡。保存后立即生效。</p>
       </div>
-    </section>
+              </section>
 
     <section id="remote" class="page">
       <div class="block-head"><span class="badge">03</span><h2>设备控制</h2><span class="hint">手机投屏与触控 · 局域网直连</span></div>
@@ -145,6 +158,30 @@
         </div>
         <p class="note">点「选择并授权目录」会调起飞牛原生目录选择器，选完系统自动授权给本应用；授权后自动投影到每台设备目录供手机浏览。删除授权可用右侧按钮，或在 fnOS「应用设置」里操作。</p>
       </div>
+          <div class="panel">
+        <div class="panel-head"><h3>删除文件方式</h3><span class="hint">默认放回收站</span></div>
+        <label>手机文件管理器删除文件 / 文件夹时
+          <select id="deleteMode">
+            <option value="trash">放到回收站（默认，可找回）</option>
+            <option value="direct">直接删除（不进回收站）</option>
+          </select>
+        </label>
+        <div class="actions"><button id="saveDeleteMode" class="primary">保存</button></div>
+        <p class="note">回收站放在每个授权目录下的隐藏目录 <code>.hyper-trash</code>（点开头，手机端看不到）；保存后立即生效，不用重启。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>文件共享存放目录</h3><span class="hint">互传接收目录</span></div>
+        <div id="authStatus" class="banner hidden" role="status"></div>
+        <label>文件共享存放目录（互传接收目录）
+          <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="actions">
+          <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
+          <button id="saveReceiveDir" class="primary">保存并重启</button>
+        </div>
+        <p class="note">点「飞牛目录选择并授权」会跳转到宿主目录选择器，选完自动回填并保存；若不在飞牛授权范围内，会提示先在应用设置里授权。</p>
+        <p class="note">必须是应用用户可读写的绝对路径。保存后自动创建、校验可写并重启服务；<b>旧目录中的数据不会自动迁移</b>，请自行确认是否需要搬运。</p>
+            </div>
     </section>
     <section id="backup" class="page">
       <div class="block-head"><span class="badge">05</span><h2>备份信息</h2><span class="hint">手机备份监控 · 迁移过渡期只读</span></div>
@@ -206,6 +243,17 @@
         <div id="bkpLog" class="bkp-log"><div class="empty">读取中…</div></div>
         <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目、校验最新批次完整性。</p>
       </div>
+    <div class="panel">
+        <div class="panel-head"><h3>备份根目录</h3><span class="hint">澎湃备份存储位置</span></div>
+        <label>备份存放路径
+          <input id="bkRootDir" type="text" placeholder="/vol2/1000/backup/PengpaiBackup/backups" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="actions">
+          <button id="pickBkRootDir" class="ghost">飞牛目录选择并授权</button>
+          <button id="saveBkRootDir" class="primary">保存</button>
+        </div>
+        <p class="note">手机备份的数据存这里。须为应用用户可读写的绝对路径。备份任务、占用等详情见「备份信息」页。</p>
+      </div>
     </section>
     <div class="bkp-backdrop" id="bkpBackdrop" hidden>
       <div class="bkp-drawer" role="dialog" aria-modal="true" aria-labelledby="bkpDrawerTitle">
@@ -229,26 +277,6 @@
         </div>
       </div>
     </div>
-    <section id="account" class="page">
-      <div class="block-head"><span class="badge">06</span><h2>小米账号</h2><span class="hint">应用内扫码登录 · 不依赖其它应用</span></div>
-      <div class="grid">
-        <div class="panel">
-          <div class="panel-head"><h3>登录状态</h3><button id="accountLogin" class="primary">扫码登录</button></div>
-          <div id="accountStatus" class="kv">状态加载中…</div>
-          <div class="actions"><button id="accountLogout" class="ghost">退出登录</button></div>
-          <p class="note">登录凭据只写入本应用数据目录；退出会清除 session 与证书。设备发现依赖同一个小米账号。</p>
-        </div>
-        <div class="panel">
-          <h3>扫码</h3>
-          <div id="qrPanel" class="qr-panel hidden">
-            <img id="accountQr" alt="小米登录二维码">
-            <p id="qrHint">用小米手机扫码并在手机上确认登录</p>
-            <button id="cancelQr" class="ghost">取消</button>
-          </div>
-          <div id="qrIdle" class="empty">点“扫码登录”生成二维码</div>
-        </div>
-      </div>
-    </section>
     <section id="settings" class="page">
       <div class="block-head"><span class="badge">07</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
       <div class="panel">
@@ -260,67 +288,41 @@
           <button id="resetDeviceName" class="ghost">恢复为设备名</button>
           <button id="saveDeviceName" class="primary">保存并重启妙播</button>
         </div>
+        
+        
+        
         <div class="switch-line">
           <label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label>
           <span class="switch-tip">妙播广播 · 手机投音时显示的名字</span>
         </div>
+
+        
         <div class="switch-line">
           <label class="switch"><input type="checkbox" id="transferEnabled"><span></span><b id="transferEnabledLabel">启用</b></label>
           <span class="switch-tip">文件投送 · 互传设备发现与收发（关闭即停止互传广播）</span>
         </div>
+
+        
         <div class="switch-line">
           <label class="switch"><input type="checkbox" id="fsBroadcast" checked><span></span><b id="fsBroadcastLabel">启用</b></label>
           <span class="switch-tip">文件共享 · 文件管理与备份服务（关闭即停止广播，手机文件管理器与备份都不再列出本机）</span>
         </div>
-        <p class="note" id="broadcastHint">名称改一次两边同步；关闭妙播开关只停妙播服务，文件互传与文件共享不受影响。文件共享与妙播共用同一广播名，SMB 共享由飞牛系统 smbd 承载。</p>
+        <p class="note" id="broadcastHint">名称改一次两边同步；关闭妙播开关只停妙播服务，互传与文件共享不受影响。文件共享关闭后手机文件管理器与备份都不再列出本机。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>删除文件方式</h3><span class="hint">默认放回收站</span></div>
-        <label>手机文件管理器删除文件 / 文件夹时
-          <select id="deleteMode">
-            <option value="trash">放到回收站（默认，可找回）</option>
-            <option value="direct">直接删除（不进回收站）</option>
-          </select>
-        </label>
-        <div class="actions"><button id="saveDeleteMode" class="primary">保存</button></div>
-        <p class="note">回收站放在每个授权目录下的隐藏目录 <code>.hyper-trash</code>（点开头，手机端看不到）；保存后立即生效，不用重启。</p>
+        <div class="panel-head"><h3>小米账号</h3><button id="accountLogin" class="primary">扫码登录</button></div>
+        <div id="accountStatus" class="kv">状态加载中…</div>
+        <div class="actions"><button id="accountLogout" class="ghost">退出登录</button></div>
+        <p class="note">登录凭据只写入本应用数据目录；退出会清除 session 与证书。设备发现依赖同一个小米账号。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>互传账号范围</h3><span class="hint">默认仅同账号</span></div>
-        <label>可发现本机的设备范围
-          <select id="accountScope">
-            <option value="same">仅同小米账号设备（默认）</option>
-            <option value="all">附近所有设备</option>
-            <option value="off">关闭互传</option>
-          </select>
-        </label>
-        <div class="actions">
-          <button id="saveAccountScope" class="primary">保存</button>
+        <div class="panel-head"><h3>扫码</h3><span class="hint">用小米手机扫码并在手机上确认</span></div>
+        <div id="qrPanel" class="qr-panel hidden">
+          <img id="accountQr" alt="小米登录二维码">
+          <p id="qrHint">用小米手机扫码并在手机上确认登录</p>
+          <button id="cancelQr" class="ghost">取消</button>
         </div>
-        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」会放宽到同网段任意设备。</p>
-        <hr style="border:0;border-top:1px dashed var(--line);margin:18px 0 4px">
-        <div class="panel-head"><h3>文件共享存放目录</h3><span class="hint">互传接收目录</span></div>
-        <div id="authStatus" class="banner hidden" role="status"></div>
-        <label>文件共享存放目录（互传接收目录）
-          <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
-        </label>
-        <div class="actions">
-          <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
-          <button id="saveReceiveDir" class="primary">保存并重启</button>
-        </div>
-        <p class="note">点「飞牛目录选择并授权」会跳转到宿主目录选择器，选完自动回填并保存；若不在飞牛授权范围内，会提示先在应用设置里授权。</p>
-        <p class="note">必须是应用用户可读写的绝对路径。保存后自动创建、校验可写并重启服务；<b>旧目录中的数据不会自动迁移</b>，请自行确认是否需要搬运。</p>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>备份根目录</h3><span class="hint">澎湃备份存储位置</span></div>
-        <label>备份存放路径
-          <input id="bkRootDir" type="text" placeholder="/vol2/1000/backup/PengpaiBackup/backups" autocomplete="off" spellcheck="false">
-        </label>
-        <div class="actions">
-          <button id="pickBkRootDir" class="ghost">飞牛目录选择并授权</button>
-          <button id="saveBkRootDir" class="primary">保存</button>
-        </div>
-        <p class="note">手机备份的数据存这里。须为应用用户可读写的绝对路径。备份任务、占用等详情见「备份信息」页。</p>
+        <div id="qrIdle" class="empty">点“扫码登录”生成二维码</div>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>应用日志</h3><span class="hint">输出等级与保留天数</span></div>

@@ -38,7 +38,7 @@ function showPage(name) {
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
   if (name === 'remote') ensureRemote();
   if (name === 'fileshare') { loadFileShare(); loadCloudReg(); }
-  if (name === 'settings') loadLogging();
+  if (name === 'settings') { loadLogging(); loadAccount(); }
   if (name === 'backup') { loadBackupInfo().catch(() => {}); }
 }
 document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e) => {
@@ -121,8 +121,11 @@ async function getTrimApp() {
   return trimAppPromise;
 }
 
-async function loadStatus() {
-  const s = await api('/api/status');
+let LAST_STATUS = null;      // 顶部状态条数据源
+let FS_CHIP_ON = false;      // 文件共享（文件管理 + 备份）开关状态
+
+function renderChips() {
+  const s = LAST_STATUS; if (!s) return;
   const chip = (label, on) => `<span class="chip"><span class="dot ${on?'on':''}"></span>${label} ${on?'运行中':'未运行'}</span>`;
   // 互传开关关掉时 HC 进程仍在跑（只是拒绝连接），状态要按 scope 显示，
   // 否则用户点了开关看不到任何变化。
@@ -131,7 +134,14 @@ async function loadStatus() {
   $('#serviceChips').innerHTML = chip('控制台', s.web && s.web.running) +
     chip('互传', hcOn) +
     chip('妙播', s.mixplay && s.mixplay.running) +
+    chip('文件共享', FS_CHIP_ON) +
     chip('设备控制', s.remote && s.remote.running);
+}
+
+async function loadStatus() {
+  const s = await api('/api/status');
+  LAST_STATUS = s;
+  renderChips();
   $('#footVersion').textContent = 'v' + (s.version || '1.2.0-2');
   const m = s.mixplay || {};
   const a = s.audio || {};
@@ -1017,6 +1027,8 @@ async function loadFileShare() {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   const r = await api('/api/fileshare/info');
   const bc = r.broadcast || {};
+  FS_CHIP_ON = !!r.available && (bc.ours !== undefined ? !!bc.ours : !!bc.running);
+  renderChips();
   set('fsBroadcastState', bc.running ? '运行中' : '未运行');
   set('fsBroadcastName', bc.name || '—');
   set('fsSvcHint', bc.running ? 'SMB 广播中' : '未广播');
