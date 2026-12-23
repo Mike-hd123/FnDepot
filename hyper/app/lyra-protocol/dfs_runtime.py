@@ -183,7 +183,21 @@ class DfsRuntime:
             raise ValueError('Invalid storage configuration fields')
         return value.get('enabled', True) is True
 
+    @staticmethod
+    def _log_storage_error(error):
+        """把存储配置被拒的真实原因落盘（事件通道不携带 detail，排障全靠这份）。"""
+        import os as _os
+        import time as _time
+        path = _os.environ.get('MH_STORAGE_ERROR_LOG') or '/tmp/mh-storage-error.log'
+        try:
+            with open(path, 'a', encoding='utf-8') as f:
+                f.write('%s %s: %s\n' % (_time.strftime('%F %T'),
+                                          type(error).__name__, error))
+        except OSError:
+            pass
+
     def _retry_storage(self, error):
+        self._log_storage_error(error)
         self.record('dfs_configuration_rejected', detail=fault_detail(error))
         self.retry_at = time.monotonic() + self.storage_retry_delay
         self.storage_retry_delay = min(self.storage_retry_delay * 2, 60)
@@ -240,6 +254,7 @@ class DfsRuntime:
                 try:
                     self._publish_storage()
                 except (OSError, ValueError, KeyError) as error:
+                    self._log_storage_error(error)
                     self.record('dfs_configuration_rejected', detail=fault_detail(error))
 
     def _relink_async(self):
