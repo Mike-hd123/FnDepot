@@ -234,16 +234,7 @@
         <div id="bkpTrashList" class="bkp-trash"><div class="empty">正在读取回收站…</div></div>
         <p class="note">回收站位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
       </div>
-      <div class="panel">
-        <div class="panel-head"><h3>自动维护</h3>
-          <div class="actions" style="margin:0"><button id="bkpCleanup" class="ghost">立即清理</button><button id="bkpMaintRefresh" class="ghost">刷新</button></div>
-        </div>
-        <dl class="bkp-dl" id="bkpMaintMeta"></dl>
-        <h4 class="bkp-sub">操作日志 <span class="hint" id="bkpLogHint"></span></h4>
-        <div id="bkpLog" class="bkp-log"><div class="empty">读取中…</div></div>
-        <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目、校验最新批次完整性。</p>
-      </div>
-    <div class="panel">
+              <div class="panel">
         <div class="panel-head"><h3>备份根目录</h3><span class="hint">澎湃备份存储位置</span></div>
         <label>备份存放路径
           <input id="bkRootDir" type="text" placeholder="/vol2/1000/backup/PengpaiBackup/backups" autocomplete="off" spellcheck="false">
@@ -253,6 +244,15 @@
           <button id="saveBkRootDir" class="primary">保存</button>
         </div>
         <p class="note">手机备份的数据存这里。须为应用用户可读写的绝对路径。备份任务、占用等详情见「备份信息」页。</p>
+      </div>
+<div class="panel">
+        <div class="panel-head"><h3>自动维护</h3>
+          <div class="actions" style="margin:0"><button id="bkpCleanup" class="ghost">立即清理</button><button id="bkpMaintRefresh" class="ghost">刷新</button></div>
+        </div>
+        <dl class="bkp-dl" id="bkpMaintMeta"></dl>
+        <h4 class="bkp-sub">操作日志 <span class="hint" id="bkpLogHint"></span></h4>
+        <div id="bkpLog" class="bkp-log"><div class="empty">读取中…</div></div>
+        <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目、校验最新批次完整性。</p>
       </div>
     </section>
     <div class="bkp-backdrop" id="bkpBackdrop" hidden>
