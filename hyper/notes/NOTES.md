@@ -262,3 +262,13 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
 → `dfs_data_endpoint._handle_packet` 捕获后 `_stop()` → 手机侧表现为文件管理器看不到本机、
 备份 app 无记录（同时事件里只有 `data_packet_handler_error`，看不到原因）。
 修：调整赋值顺序；并把数据通道异常落盘（`MH_DFS_ERROR_LOG`，默认 `/tmp/mh-dfs-error.log`）。
+
+## 2026-12-23 23:0x 手机「看不到目录 / 备份没读写权限」的两个真因
+1. **共享只对 mike-hyper 生效**：fnOS 的 `smbd` 按 `include = /etc/samba/users/%Y.share.conf` 加载，
+   `%Y` 是连接账号的 uid。原来只有 `887.share.conf`（mike-hyper）定义了 XiaomiStorage，
+   手机若沿用缓存凭据（`pengpai.yueqihe`, uid 893）→ 该账号下没有这个共享 → `NT_STATUS_BAD_NETWORK_NAME`
+   → 手机侧表现为"没有读写权限"。
+   修：`887.share.conf` 与 `893.share.conf` 都定义同名共享，`valid users = pengpai.yueqihe mike-hyper`，
+   `force user = mike-hyper`（落盘属主仍是本应用），path 均指向新根 `/vol2/1000/Hyper`。
+2. **新目录缺 ACL**：旧备份目录有 `user:mike-hyper:rwx` + default ACL，新目录只有基础 mode。
+   已 `setfacl -R -m u:mike-hyper:rwx -m g::rwx -m o::---` 加默认 ACL 补齐。
