@@ -16,10 +16,14 @@ https://github.com/Mike-hd123/FnDepot
 
 | 应用（appname） | 版本 | 说明 | 上游项目 |
 |---|---|---|---|
-| 云微(飞牛云微信) `mike-hd123.woc.share` | 1.7.1-4 | 飞牛原生运行微信（真双网） | [Gloridust/WechatOnCloud](https://github.com/Gloridust/WechatOnCloud) |
-| HyAtlas(混元记忆) `mike-hd123.hyatlas.share` | 5.0.0-1 | AI 长期记忆系统 | [tuancookiez-hub/HyAtlas-Memory](https://github.com/tuancookiez-hub/HyAtlas-Memory) |
-| 待办(Vikunja) `mike-hd123.vikunja.share` | 2.8.0-1 | 自托管待办面板 | [go-vikunja/vikunja](https://github.com/go-vikunja/vikunja) |
+| **澎湃互联** `mike-hyper` | **1.2.0-5** | **自研**：HyperConnect 设备互传 + 文件共享（手机文件管理器「智能存储」） + 小米妙播接收端 + 应用内扫码登录；全零 root，SMB 走飞牛系统 smbd | **自研** |
+| 云微(飞牛云微信) `mike-hd123.woc.share` | 1.7.1-5 | 飞牛原生运行微信（真双网） | [Gloridust/WechatOnCloud](https://github.com/Gloridust/WechatOnCloud) |
+| HyAtlas(混元记忆) `mike-hd123.hyatlas.share` | 5.0.0-3 | AI 长期记忆系统 | [tuancookiez-hub/HyAtlas-Memory](https://github.com/tuancookiez-hub/HyAtlas-Memory) |
+| 待办(Vikunja) `mike-hd123.vikunja.share` | 2.8.0-99 | 自托管待办面板 | [go-vikunja/vikunja](https://github.com/go-vikunja/vikunja) |
 | `app-template` | — | 打包模板（非应用） | — |
+
+> **自研应用**（不依赖上游，代码全部在本仓库 `hyper/` 下）：
+> `mike-hyper`（澎湃互联）。其余三款为上游项目的飞牛移植包，版本号中的 `-N` 为本仓库的打包修订号。
 
 **【2026.12.3 更新】① 启用开发者签名打包**：全部 fpk 改由 `fnpack build` 用开发者证书签名（包内 `META-INF/` 含 `signature.json`+`checksums.json`+`developer.crt`），可在飞牛开发者中心验签分发；`LOCAL=1` 分支保留为未签名本地调试。② 统一包名：appname 统一为 `mike-hd123.<project>.share` 格式（入口 ID = `<appname>.panel`）。③ `run_as=package`：三应用均由 root 改为 package 权限运行（更符合最小权限）。**⚠️ 包名变更 = 新应用标识，旧安装无法原地升级，需先卸载旧版再装新版；share 数据目录名保持不变（`vikunja`/`hyatlas`/`wechat-on-cloud`），重装后数据仍在原处。**
 
