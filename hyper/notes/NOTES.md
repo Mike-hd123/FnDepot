@@ -228,3 +228,14 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
 - 接口：`GET /api/backup/reception`、`POST /api/backup/reception`（强制扫描）；维护线程每 120s 跑 `scan()`
 - UI：备份页「接收状态」块（设备/批次/大小/文件数/阶段，接收中显示百分比与最近写入秒数）
 实测：两台设备的历史批次均判 `completed`（Pad 3.7GB/20 文件、K60 1.8GB/27 文件，`end` 存在、声明 20/381）。
+
+## 2026-12-23 22:1x 停备份后的两个症状与根因
+1. **文件授权点击失败**：`pickAndAuthorizeSharedDir()` 走飞牛桌面的 trim 桥（`trim-sdk.js` / `TrimApp`），
+   在浏览器或 13080 网关里打开时 `isStandaloneWeb=true` → 抛「请从飞牛桌面打开澎湃互联后再选择接收目录」。
+   兜底：页面里可手填绝对路径 + 保存（`saveBackupRoot`）。
+2. **卸载备份后文件服务/工作台状态会消失**：系统 SMB 共享 `/etc/samba/users/893.share.conf` 里
+   `valid users = force user = pengpai.yueqihe`（uid 893），备份目录也属 `pengpai.yueqihe`。
+   卸载备份 → 该用户消失 → 共享失效、工作台无文件服务状态。
+   搬迁要做（需 root）：目录 `chown -R mike-hyper:AppUsers`；共享改 `valid users/force user = mike-hyper`；
+   `lyra-storage.json` 的 user/password 用 mike-hyper 的 smbpasswd 重设。
+3. 存储被拒的排障口子：`dfs_runtime._log_storage_error()` 写 `MH_STORAGE_ERROR_LOG`（默认 /tmp/mh-storage-error.log）。

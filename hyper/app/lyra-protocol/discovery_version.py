@@ -5,8 +5,17 @@ from pathlib import Path
 import tempfile
 
 
+def _identity_dir(root):
+    """身份目录：兼容 <root>/identity 与直接把身份目录当 root 传进来两种布局。"""
+    root = Path(root)
+    for candidate in (root / 'identity', root):
+        if (candidate / 'discovery-version.json').is_file():
+            return candidate
+    return root / 'identity'
+
+
 def advance_discovery_version(root):
-    target = Path(root) / 'identity/discovery-version.json'
+    target = _identity_dir(root) / 'discovery-version.json'
     lock_path = target.with_suffix('.lock')
     flags = os.O_WRONLY | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
     with os.fdopen(os.open(lock_path, flags, 0o600), 'wb') as lock:
