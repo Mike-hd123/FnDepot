@@ -369,7 +369,7 @@ class ManagedStorage:
                 return mode
         return "trash"
 
-    def delete_entry(self, peer, path, *, device_id):
+    def delete_entry(self, peer, path, *, device_id=None):
         """删除授权目录里的文件/文件夹。
 
         - 投影软链本身：只删链接，不动目标
