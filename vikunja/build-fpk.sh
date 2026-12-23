@@ -20,7 +20,7 @@ case "$ARCH" in
   *) echo "FATAL: 不支持的 ARCH=$ARCH（可选 x86 / arm）" >&2; exit 1 ;;
 esac
 OUT="${2:-/vol2/1000/download/mike-vikunja-${VERSION}-${ARCH}.fpk}"
-UPSTREAM="v2.8.0"   # 上游 tag（与本地 VERSION 解耦，方便测试）
+UPSTREAM="${UPSTREAM:-v2.9.1}"   # 上游 tag（与本地 VERSION 解耦，方便测试）
 
 # sha256 断言（v2.7.1 起上游 zip 自带 .sha256 做强校验，此处不再硬编期望值）
 EXPECTED_ELF_SHA=""
@@ -106,7 +106,10 @@ cp "$HERE/ICON_256.PNG" "$BUILD_DIR/"
 cp "$HERE/manifest" "$BUILD_DIR/"
 # platform 随架构改写：fnOS 只接受 x86 / arm / all 单值，不支持多值，x86 与 arm 必须分两个包
 sed -i -E "s/^(platform[[:space:]]*=[[:space:]]*)[A-Za-z0-9_]+/\1${ARCH}/" "$BUILD_DIR/manifest"
-echo "  manifest: $(grep -E '^platform ' "$BUILD_DIR/manifest" | tr -s ' ')"
+# version 必须跟着 VERSION 走：开发者中心按 manifest 的 version 建版本记录，不跟文件名
+sed -i -E "s/^(version[[:space:]]*=[[:space:]]*)[^[:space:]]+/\1${VERSION}/" "$BUILD_DIR/manifest"
+grep -qxE "version[[:space:]]*=[[:space:]]*${VERSION}" "$BUILD_DIR/manifest" || { echo "❌ manifest version 改写失败"; exit 1; }
+echo "  manifest: $(grep -E '^(version|platform) ' "$BUILD_DIR/manifest" | tr -s ' ' | tr '\n' ' ')"
 
 # cmd/main
 cp "$HERE/src/cmd_main" "$BUILD_DIR/cmd/main"
