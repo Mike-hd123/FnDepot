@@ -109,7 +109,10 @@ sed -i -E "s/^(platform[[:space:]]*=[[:space:]]*)[A-Za-z0-9_]+/\1${ARCH}/" "$BUI
 # version 必须跟着 VERSION 走：开发者中心按 manifest 的 version 建版本记录，不跟文件名
 sed -i -E "s/^(version[[:space:]]*=[[:space:]]*)[^[:space:]]+/\1${VERSION}/" "$BUILD_DIR/manifest"
 grep -qxE "version[[:space:]]*=[[:space:]]*${VERSION}" "$BUILD_DIR/manifest" || { echo "❌ manifest version 改写失败"; exit 1; }
-echo "  manifest: $(grep -E '^(version|platform) ' "$BUILD_DIR/manifest" | tr -s ' ' | tr '\n' ' ')"
+# os_min_version 必须跟随统一网关要求：x86 / arm 两份 manifest 都写 1.1.3100（审核驳回 A2）
+sed -i -E "s/^(os_min_version[[:space:]]*=[[:space:]]*).*/\11.1.3100/" "$BUILD_DIR/manifest"
+grep -qxE "os_min_version[[:space:]]*=[[:space:]]*1\.1\.3100" "$BUILD_DIR/manifest" || { echo "❌ manifest os_min_version 改写失败（需 1.1.3100）"; exit 1; }
+echo "  manifest: $(grep -E '^(version|platform|os_min_version) ' "$BUILD_DIR/manifest" | tr -s ' ' | tr '\n' ' ')"
 
 # cmd/main
 cp "$HERE/src/cmd_main" "$BUILD_DIR/cmd/main"

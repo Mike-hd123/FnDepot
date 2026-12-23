@@ -106,6 +106,12 @@ chmod 755 "${BIN}"
 # ── config.yml：不存在才生成（升级/重装保用户配置）──
 # v2.7.0-2：配置真身改放 share（@appcenter 升级被替换、@appdata 用户不可见），
 # 且 DB/文件/日志路径一并指向 share；老配置已在上方幂等搬到 ${CFG_FILE}。
+# ── 监听范围（review A2）：默认只听本机，由安装向导 wizard_listen 控制 ──
+case "${wizard_listen:-local}" in
+  all) LISTEN_ADDR="" ;;                # 空 = 监听所有网卡（含公网 IPv6，谨慎）
+  *)   LISTEN_ADDR="127.0.0.1" ;;
+esac
+
 if [ ! -f "${CFG_FILE}" ]; then
   if [ -f "${APP_DIR}/config.yml.sample" ]; then
     cp "${APP_DIR}/config.yml.sample" "${CFG_FILE}"
@@ -113,7 +119,7 @@ if [ ! -f "${CFG_FILE}" ]; then
   cat > "${CFG_FILE}" <<EOS
 service:
   JWTSecret: "$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  interface: ":${PORT}"
+  interface: "${LISTEN_ADDR}:${PORT}"
   enableregistration: false
   timezone: "Asia/Shanghai"
   publicurl: ""
@@ -134,6 +140,12 @@ EOS
   echo "generated default config.yml at ${CFG_FILE}"
 else
   echo "keeping existing config.yml at ${CFG_FILE}"
+  # 已有配置：按向导把监听范围收回来（默认本机），避免 3456 直接暴露公网 IPv6
+  if [ "${wizard_listen:-local}" != "all" ] && grep -qE '^[[:space:]]*interface:[[:space:]]*"' "${CFG_FILE}" 2>/dev/null; then
+    cp -a "${CFG_FILE}" "${CFG_FILE}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+    sed -i -E "s|^([[:space:]]*interface:[[:space:]]*)\"[^\"]*\"|\1\"127.0.0.1:${PORT}\"|" "${CFG_FILE}"
+    echo "[listen] interface -> 127.0.0.1:${PORT}（原配置已备份）"
+  fi
   # 老配置里若还写着 @appdata 的 DB/files/log 路径，按 share 重写（先备份，只改这三行）
   if grep -q "${APPDATA}/" "${CFG_FILE}" 2>/dev/null; then
     cp -a "${CFG_FILE}" "${CFG_FILE}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true

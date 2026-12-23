@@ -40,5 +40,30 @@
         ]
       }
     ]
+  },
+  {
+    "stepTitle": "服务监听范围",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "待办默认只监听本机 127.0.0.1，由飞牛统一网关转发访问，不对局域网/公网暴露端口。只有确实需要别的设备直连 3456 端口时，才选择“所有网卡（含公网 IPv6）”。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_listen",
+        "label": "监听地址",
+        "initValue": "local",
+        "options": [
+          {
+            "label": "仅本机 127.0.0.1（推荐，经网关访问）",
+            "value": "local"
+          },
+          {
+            "label": "所有网卡（含公网 IPv6，存在暴露风险）",
+            "value": "all"
+          }
+        ]
+      }
+    ]
   }
 ]
