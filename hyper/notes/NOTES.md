@@ -255,3 +255,10 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
 - `smbpasswd -a mike-hyper` 建 samba 账号；`lyra-storage.json` 的 user/password 换成 mike-hyper
 - 实测：`smbclient -U mike-hyper` 能列 `guicang-devices`；应用重启后存储零报错、手机 connected
 - 回滚点：`893.share.conf.bak_20261223_handover`、`lyra-storage.json.bak_20261223_handover`
+
+## 2026-12-23 22:2x 接管后手机看不到本机的真凶（自己埋的）
+`dfs_rpc_service.handle_json` 里调试用的 `self.last_params = params` 写在了
+`params = message.get('params')` **之前** → 每个带 method 的 RPC 抛 `UnboundLocalError`
+→ `dfs_data_endpoint._handle_packet` 捕获后 `_stop()` → 手机侧表现为文件管理器看不到本机、
+备份 app 无记录（同时事件里只有 `data_packet_handler_error`，看不到原因）。
+修：调整赋值顺序；并把数据通道异常落盘（`MH_DFS_ERROR_LOG`，默认 `/tmp/mh-dfs-error.log`）。

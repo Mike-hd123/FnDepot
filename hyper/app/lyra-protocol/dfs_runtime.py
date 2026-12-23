@@ -259,7 +259,7 @@ class DfsRuntime:
 
     def _relink_async(self):
         """把授权目录投影成软链（非阻塞；授权变更后由 5 分钟周期或 relink 动作触发）。"""
-        script = Path(__file__).resolve().parents[1] / 'tools' / 'lyra-link.sh'
+        script = Path(__file__).resolve().parents[2] / 'tools' / 'lyra-link.sh'
         if not script.exists():
             return
         try:

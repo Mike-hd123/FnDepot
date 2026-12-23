@@ -295,6 +295,14 @@ class DfsRpcService:
         self.last_method = method
         self.last_params = params
         self.last_code = 0
+        # 排障：记录手机发来的每个 RPC（方法 + 参数摘要）
+        try:
+            import os as _os, time as _time
+            _p = _os.environ.get('MH_DFS_RPC_LOG') or '/tmp/mh-dfs-rpc.log'
+            with open(_p, 'a', encoding='utf-8') as f:
+                f.write('%s IN  %s params=%s\n' % (_time.strftime('%F %T'), method, repr(params)[:300]))
+        except OSError:
+            pass
         # Android sends this opt-in after SMB enumeration, independently of
         # the upload. A NAS does not publish Android MediaStore events.
         folder_monitor = (method == 'distributedfile.sendCustomRequest' and
@@ -306,6 +314,16 @@ class DfsRpcService:
                      'distributedfile.isExist': 'rpc_lookup', 'distributedfile.removeDirectory': 'rpc_metadata',
                      'distributedfile.getFileMd5': 'rpc_checksum', 'distributedfile.getFileMd5Async': 'rpc_checksum'}.get(method, 'rpc_unknown')
             self.last_code = code
+            # 排障落盘：手机每次被拒的 RPC（方法/错误码/参数/异常）
+            try:
+                import os as _os, time as _time
+                path = _os.environ.get('MH_DFS_RPC_LOG') or '/tmp/mh-dfs-rpc.log'
+                with open(path, 'a', encoding='utf-8') as f:
+                    f.write('%s %s code=%s stage=%s params=%s error=%s\n' % (
+                        _time.strftime('%F %T'), method, code, stage,
+                        repr(params)[:300], (type(error).__name__ + ': ' + str(error)) if error else '-'))
+            except OSError:
+                pass
             self._report_fault(stage, code, error, method=method, folder_monitor=folder_monitor)
             return [self._encode(codec.error(code, message, request_id=request_id))]
 
