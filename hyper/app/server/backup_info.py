@@ -397,28 +397,67 @@ def _linked_device_rows(devdir, snap_devs, live_devs):
     return rows
 
 
-def _find_backup_root():
-    """定位真正含 guicang-devices 的备份根（<root>/<账号>/backups/guicang-devices）。"""
+def _authorized_paths():
+    """系统授权给本应用的目录（TRIM_DATA_ACCESSIBLE_PATHS），作为备份根候选。"""
+    raw = os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or ""
+    out = []
+    for item in raw.split(os.pathsep):
+        item = item.strip()
+        if item and os.path.isdir(item):
+            out.append(item.rstrip("/"))
+    return out
+
+
+def _backup_root_candidates():
+    """候选备份根：设置的路径 > 系统授权目录 > 历史默认。不创建任何目录。"""
     cfg = _read_json(_state_path()) or {}
-    candidates = []
+    out = []
+    p = (cfg.get("settings") or {}).get("path")
+    if isinstance(p, str) and p.strip():
+        out.append(p.strip().rstrip("/"))
     for r in (cfg.get("roots") or []):
         if isinstance(r, str) and r.strip():
-            candidates.append(os.path.dirname(r.rstrip("/")) or r)
-    candidates.extend(FALLBACK_ROOTS)
-    seen = set()
-    for base in candidates:
-        if base in seen:
-            continue
-        seen.add(base)
+            out.append(os.path.dirname(r.rstrip("/")) or r.rstrip("/"))
+    out.extend(_authorized_paths())
+    out.extend(FALLBACK_ROOTS)
+    seen, uniq = set(), []
+    for base in out:
+        if base and base not in seen:
+            seen.add(base)
+            uniq.append(base)
+    return uniq
+
+
+def _find_backup_root():
+    """定位备份根，返回 (base, 账号目录, guicang-devices 目录)。
+
+    不再要求 <root>/<账号>/backups 这一固定层级：同时认
+      <root>/<账号>/backups/guicang-devices   （标准）
+      <root>/backups/guicang-devices          （root 就是账号目录）
+      <root>/guicang-devices                  （root 就是 backups 目录）
+      <root>/<账号>/backups/.guicang-devices  （旧布局，只读兼容）
+    全程只读，不会创建任何目录。
+    """
+    for base in _backup_root_candidates():
+        # 1) base 是"账号的上级"
         try:
             for acc in os.scandir(base):
                 if not acc.is_dir(follow_symlinks=False):
                     continue
-                devdir = os.path.join(acc.path, "backups", "guicang-devices")
-                if os.path.isdir(devdir):
-                    return base, acc.path, devdir
+                for name in ("guicang-devices", ".guicang-devices"):
+                    devdir = os.path.join(acc.path, "backups", name)
+                    if os.path.isdir(devdir):
+                        return base, acc.path, devdir
         except OSError:
-            continue
+            pass
+        # 2) base 就是账号目录 / backups 目录
+        for rel, acc in (("backups/guicang-devices", base),
+                         ("guicang-devices", os.path.dirname(base)),
+                         ("backups/.guicang-devices", base),
+                         (".guicang-devices", os.path.dirname(base))):
+            devdir = os.path.join(base, rel)
+            if os.path.isdir(devdir):
+                return base, acc, devdir
     return None, None, None
 
 

@@ -206,3 +206,16 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
    实测 `smb_guard.ok=True`。
 3. 待办（搬迁第 2 批）：备份**接收**链路（备份的 `backup.reception` 在 Go 侧，我们只有读取/校验）、
    云端 installation identity 对齐、以及「停备份 → 手机跑一次备份」的接管验证。
+
+## 2026-12-23 22:0x 搬迁第 2 批：补齐协议模块 + 备份路径解耦
+**补齐（从备份 protocol 复制并验证导入）**
+`installation_identity.py`、`retire_installation.py`、`cloud_devices.py`、`qr_directory_probe.py`、
+`diagnostic_fields.json`、`ui_bridge.py`（前两者依赖 ui_bridge 的 preflight/verify_account）。
+六个模块在本仓库 `PYTHONPATH=.` 下全部 import OK。
+
+**备份路径不再强制 PengpaiBackup**
+- `backup_info._backup_root_candidates()`：候选顺序 = `settings.path` → `TRIM_DATA_ACCESSIBLE_PATHS`（系统授权目录）→ 历史默认；
+- `_find_backup_root()` 认 4 种层级：`<root>/<账号>/backups/guicang-devices`、`<root>/backups/guicang-devices`、
+  `<root>/guicang-devices`、`<root>/<账号>/backups/.guicang-devices`（旧布局只读兼容）；**全程只读，不建目录**。
+- `tools/lyra-storage-init.py`：`--local-root` 不存在默认报错（不再 mkdir parents），新增 `--create` 与 `--from-authorized`。
+- 实测：备份页仍显示 2 台设备 5.4 GB；不存在的 root 报错且目录未被创建。

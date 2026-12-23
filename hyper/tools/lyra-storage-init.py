@@ -32,7 +32,12 @@ def storage_account_key(uid):
 def main():
     parser = argparse.ArgumentParser(description='Create the private storage configuration.')
     parser.add_argument('--storage-json', required=True)
-    parser.add_argument('--local-root', required=True)
+    parser.add_argument('--local-root', default=None,
+                        help='共享目录（必须是已存在的目录；不再自动创建父级，如 PengpaiBackup）')
+    parser.add_argument('--from-authorized', action='store_true',
+                        help='从 TRIM_DATA_ACCESSIBLE_PATHS 取第一个已存在的授权目录作为 local-root')
+    parser.add_argument('--create', action='store_true',
+                        help='允许在缺失时创建 local-root（默认不创建）')
     parser.add_argument('--uid', required=True, help='authorized Xiaomi numeric account uid')
     parser.add_argument('--user', default=None, help='SMB user (default: keep existing, else mikehyper)')
     parser.add_argument('--password', default=None, help='SMB password (default: keep existing, else random)')
@@ -43,6 +48,13 @@ def main():
 
     if not options.uid.isascii() or not options.uid.isdigit():
         parser.error('--uid must be the numeric Xiaomi account uid')
+    if options.from_authorized and not options.local_root:
+        for item in (os.environ.get('TRIM_DATA_ACCESSIBLE_PATHS') or '').split(os.pathsep):
+            if item.strip() and Path(item.strip()).is_dir():
+                options.local_root = item.strip()
+                break
+    if not options.local_root:
+        parser.error('需要 --local-root 或 --from-authorized')
     local_root = Path(options.local_root).expanduser().resolve(strict=False)
     if not local_root.is_absolute() or local_root == Path('/'):
         parser.error('--local-root must be an absolute directory path')
@@ -50,7 +62,10 @@ def main():
     if not directory or any(c in directory for c in '/\\\r\n\0') or directory.startswith('.'):
         parser.error('the final path component of --local-root becomes the storage directory name'
                      ' and must be a plain name')
-    local_root.mkdir(parents=True, exist_ok=True)
+    if not local_root.is_dir():
+        if not options.create:
+            parser.error('local-root 不存在：%s（默认不创建；确需创建请加 --create）' % local_root)
+        local_root.mkdir(parents=True, exist_ok=True)
 
     existing = {}
     target = Path(options.storage_json)
