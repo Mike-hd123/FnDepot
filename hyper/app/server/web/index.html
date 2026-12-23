@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联 · 精简版</title>
-<link rel="stylesheet" href="style.css?v=20261223c">
+<link rel="stylesheet" href="style.css?v=20261223r">
 </head>
 <body>
 <div class="app">
@@ -178,6 +178,13 @@
         <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。</p>
       </div>
       <div class="panel">
+        <div class="panel-head"><h3>接收状态</h3>
+          <div class="actions" style="margin:0"><button id="bkpRecvRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div id="bkpRecvBody" class="bkp-trash"><div class="empty">读取中…</div></div>
+        <p class="note">阶段判定按磁盘证据：无 <code>end</code> 标记 = 手机还在传；有 <code>end</code> 且大小吻合 = 完成（随后自动校验）。</p>
+      </div>
+      <div class="panel">
         <div class="panel-head"><h3>跨设备恢复</h3>
           <button id="bkpCrossToggle" class="ghost" type="button">已关闭</button>
         </div>
@@ -340,6 +347,6 @@
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="app.js?v=20261223c"></script>
+<script type="module" src="app.js?v=20261223r"></script>
 </body>
 </html>

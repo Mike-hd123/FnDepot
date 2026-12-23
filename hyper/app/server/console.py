@@ -32,6 +32,7 @@ import socketserver
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backup_info
+import backup_reception
 import trim_api
 
 
@@ -2387,6 +2388,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(backup_info.schedule_status())
         if p == "/api/backup/records":
             return self._json(backup_info.list_records())
+        if p == "/api/backup/reception":
+            return self._json(backup_reception.status())
         if p == "/api/backup/settings":
             return self._json(backup_info.settings_view())
         if p == "/api/backup/restore-sources":
@@ -2422,6 +2425,8 @@ class Handler(BaseHTTPRequestHandler):
             data = self._body_json()
             return self._json(backup_info.restore_trash(
                 str(data.get("name") or ""), str(data.get("trash_id") or "")))
+        if p == "/api/backup/reception":
+            return self._json(backup_reception.scan())
         if p == "/api/backup/settings":
             return self._json(backup_info.update_settings(self._body_json()))
         if p == "/api/backup/restore-cross":
@@ -2744,6 +2749,7 @@ def main():
             try:
                 backup_info.run_scheduled()
                 backup_info.auto_purge_trash()
+                backup_reception.scan()
             except Exception:
                 pass
             time.sleep(120)

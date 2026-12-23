@@ -1288,6 +1288,29 @@ async function bkpLoadCrossSources(name) {
   }));
 }
 
+async function bkpLoadReception() {
+  const box = document.getElementById('bkpRecvBody');
+  if (!box) return;
+  const r = await api('/api/backup/reception');
+  const items = r.items || [];
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">还没有接收记录</div>';
+    return;
+  }
+  const phaseText = { receiving: '接收中', completed: '已完成', partial: '不完整', failed: '已中断' };
+  box.innerHTML = items.slice(0, 4).map((x) => {
+    const cls = x.phase === 'completed' ? 'bkp-vok' : (x.phase === 'receiving' ? '' : 'bkp-vbad');
+    const pct = x.expected_bytes ? Math.min(100, Math.round(x.bytes * 100 / x.expected_bytes)) : null;
+    const extra = x.phase === 'receiving'
+      ? (pct !== null ? ' · ' + pct + '%' : '') + (x.idle_seconds != null ? ' · ' + x.idle_seconds + 's 前有写入' : '')
+      : (x.finished_at ? ' · ' + new Date(x.finished_at * 1000).toLocaleString() : '');
+    return '<div class="bkp-trash-row">' +
+      '<span class="bkp-trash-main"><b>' + esc(x.device) + '</b><time>' + esc(x.batch) + extra + '</time></span>' +
+      '<span class="bkp-rec-stat">' + esc(x.bytes_human) + ' · ' + x.files + ' 个文件</span>' +
+      '<span class="' + cls + '">' + esc(phaseText[x.phase] || x.phase) + '</span></div>';
+  }).join('');
+}
+
 async function bkpLoadRecords() {
   const map = {};
   const r = await api('/api/backup/records');
@@ -1428,6 +1451,8 @@ $('#bkpRefresh') && $('#bkpRefresh').addEventListener('click', () => {
 $('#bkpTrashRefresh') && $('#bkpTrashRefresh').addEventListener('click', () => bkpLoadTrash());
 bkpLoadMaint();
 bkpLoadSettings();
+bkpLoadReception();
+$('#bkpRecvRefresh') && $('#bkpRecvRefresh').addEventListener('click', () => bkpLoadReception());
 $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('click', async () => {
   const next = !bkpSettings.crossDeviceRestore;
   const r = await api('/api/backup/settings', {

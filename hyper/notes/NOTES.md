@@ -219,3 +219,12 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
   `<root>/guicang-devices`、`<root>/<账号>/backups/.guicang-devices`（旧布局只读兼容）；**全程只读，不建目录**。
 - `tools/lyra-storage-init.py`：`--local-root` 不存在默认报错（不再 mkdir parents），新增 `--create` 与 `--from-authorized`。
 - 实测：备份页仍显示 2 台设备 5.4 GB；不存在的 root 报错且目录未被创建。
+
+## 2026-12-23 21:5x 备份接收会话（复刻 backup.reception）
+新模块 `app/server/backup_reception.py`，纯读磁盘证据推状态机：
+- 批次目录无 `end` → `receiving`；有 `end` 且实际字节 ≥ descript.xml `<size>` 的 98% → `completed`；否则 `partial`；无 end 且 15 分钟无写入 → `failed`
+- 解析 `descript.xml`：`deviceName/deviceId/nasBackupTime/size`、`<bakFile>` 计数
+- 结果写 `backup-state.json` 的 `receptions[]`（保留 60 条），完成态自动补一次 `verify_batch()`（进 `records[]`）
+- 接口：`GET /api/backup/reception`、`POST /api/backup/reception`（强制扫描）；维护线程每 120s 跑 `scan()`
+- UI：备份页「接收状态」块（设备/批次/大小/文件数/阶段，接收中显示百分比与最近写入秒数）
+实测：两台设备的历史批次均判 `completed`（Pad 3.7GB/20 文件、K60 1.8GB/27 文件，`end` 存在、声明 20/381）。
