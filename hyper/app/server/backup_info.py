@@ -438,7 +438,10 @@ def _find_backup_root():
       <root>/<账号>/backups/.guicang-devices  （旧布局，只读兼容）
     全程只读，不会创建任何目录。
     """
-    for base in _backup_root_candidates():
+    cfg = _read_json(_state_path()) or {}
+    configured = ((cfg.get("settings") or {}).get("path") or "").strip().rstrip("/")
+    candidates = [configured] if configured and os.path.isdir(configured) else _backup_root_candidates()
+    for base in candidates:
         # 1) base 是"账号的上级"
         try:
             for acc in os.scandir(base):
@@ -512,7 +515,8 @@ def overview():
         # 状态文件读不到时这三项返回 None（界面显示「未知」），不要伪装成「已停用」
         "receiver_enabled": (bool(cfg.get("receiverEnabled")) if state_ok else None),
         "receiver_paused": (bool(cfg.get("receiverPaused")) if state_ok else None),
-        "path": settings.get("path") or "",
+        "path": base or settings.get("path") or "",
+        "configured_path": settings.get("path") or "",
         "retention": settings.get("retention") if state_ok else None,
         "schedule_enabled": bool(settings.get("scheduleEnabled")) if state_ok else False,
         "schedule_time": (settings.get("scheduleTime") or "") if state_ok else "",
