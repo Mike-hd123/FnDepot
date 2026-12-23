@@ -1386,8 +1386,26 @@ def save_backup_root(new_path):
     try:
         with open(cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
-        cfg["localRoot"] = new_path
-        cfg["directory"] = os.path.basename(new_path)
+        # 备份根是公共根（所有小米账号共用）；存储层 localRoot 落在该根下的账号目录
+        account_root = new_path
+        try:
+            for entry in sorted(os.scandir(new_path), key=lambda e: e.name):
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if os.path.isdir(os.path.join(entry.path, "device")) or os.path.isdir(os.path.join(entry.path, "guicang-devices")):
+                    account_root = entry.path
+                    break
+            else:
+                uid_file = os.path.join(VAR_DIR, "lyra-identity", "account-uid.json")
+                uid = ""
+                if os.path.isfile(uid_file):
+                    uid = str(json.load(open(uid_file, encoding="utf-8")).get("account_uid") or "")[-4:]
+                account_root = os.path.join(new_path, "小米账号-" + (uid or "default"))
+                os.makedirs(os.path.join(account_root, "device"), exist_ok=True)
+        except OSError:
+            pass
+        cfg["localRoot"] = account_root
+        cfg["directory"] = "backups"   # 虚拟 DFS 前缀，手机侧路径不变
         tmp = cfg_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -1397,7 +1415,7 @@ def save_backup_root(new_path):
         return False, "写入存储配置失败：%s" % e
     _relink_projection()
     _notify_runtime({"action": "reload-storage"})
-    return True, "已保存；备份根切到 %s（重启应用后 SMB 共享生效）" % new_path
+    return True, "已保存；备份根切到 %s（账号目录自动匹配，重启应用后 SMB 共享生效）" % new_path
 
 
 def save_receive_dir(new_dir):

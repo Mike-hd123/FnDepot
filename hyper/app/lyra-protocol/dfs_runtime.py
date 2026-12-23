@@ -18,6 +18,7 @@ from diagnostic_fault import fault_detail
 from backup_path_lookups import BackupPathLookups
 from connection_status import public_device_id
 from discovery_version import advance_discovery_version
+from managed_storage import DEVICE_ROOTS
 from managed_storage import ManagedStorage
 from media_service import MediaService
 
@@ -396,8 +397,22 @@ class DfsRuntime:
             exists_provider = partial(smb.exists, device_id=device_id, observe_backup=observe_backup, observe_view=observe_view,
                                       observe_blocked_backup=observe_blocked_backup)
             def path_info_provider(peer):
-                return smb.path_info(peer, device_id=device_id, market_name=(device_metadata or {}).get('marketName'),
-                                     observe_view=observe_view)
+                parent = smb.root / DEVICE_ROOTS
+                try:
+                    before = set(os.listdir(parent)) if parent.is_dir() else set()
+                except OSError:
+                    before = set()
+                out = smb.path_info(peer, device_id=device_id,
+                                    market_name=(device_metadata or {}).get('marketName'),
+                                    observe_view=observe_view)
+                try:
+                    after = set(os.listdir(parent)) if parent.is_dir() else set()
+                except OSError:
+                    after = before
+                if after - before:
+                    # 新设备目录刚生成：立刻投影授权目录，不等 5 分钟周期
+                    self._relink_async()
+                return out
 
             remove_metadata = partial(smb.remove_backup_metadata, device_id=device_id)
             checksum_provider = partial(smb.file_md5, device_id=device_id)

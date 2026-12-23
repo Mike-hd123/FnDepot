@@ -45,7 +45,7 @@ VAR_DIR = (os.environ.get("VAR_DIR") or os.environ.get("TRIM_PKGVAR")
 OWN_CONN_JSON = os.path.join(VAR_DIR, "connection-status.json")
 OWN_STATE_JSON = os.path.join(VAR_DIR, "backup-state.json")
 # lastSeen 超过这个秒数就判离线（默认 5 分钟；手机断开后 lyra 不会主动清 devices[]）
-ONLINE_WINDOW = int(os.environ.get("BACKUP_ONLINE_WINDOW") or 300)
+ONLINE_WINDOW = int(os.environ.get("BACKUP_ONLINE_WINDOW") or 900)
 
 
 def _state_path():
@@ -452,7 +452,7 @@ def _devdir_under(base):
             if not acc.is_dir(follow_symlinks=False):
                 continue
             for name in DEVICE_DIR_NAMES:
-                for rel in ("backups/" + name, name):
+                for rel in ("device", "backups/device") if name == "device" else ("backups/" + name, name):
                     devdir = os.path.join(acc.path, rel)
                     if os.path.isdir(devdir):
                         return devdir
