@@ -39,6 +39,7 @@ function showPage(name) {
   if (name === 'remote') ensureRemote();
   if (name === 'fileshare') { loadFileShare(); loadCloudReg(); }
   if (name === 'settings') loadLogging();
+  if (name === 'backup') { loadBackupInfo().catch(() => {}); }
 }
 document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e) => {
   e.preventDefault();
@@ -1050,85 +1051,429 @@ $('#fsAddDir') && $('#fsAddDir').addEventListener('click', async () => {
 });
 $('#fsRefreshDirs') && $('#fsRefreshDirs').addEventListener('click', () => loadFileShare());
 
-// ===== 备份信息（真实数据，按设备切换）=====
+// ===== 备份信息页（澎湃备份应用风格：容量卡 + 设备卡 + 居中抽屉）=====
 let bkDevices = [];
 let bkCurrent = '';
+
+// 手机线框视觉：按设备名散列挑一个澎湃系配色，避免单调
+function bkpPhoneHtml(name) {
+  const palette = ['#5b8def', '#27ae60', '#e8724c', '#8e6fe8', '#2aa7a0'];
+  let h = 0;
+  const s = String(name || '?');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  const initial = (s.split('--')[0].replace(/[^\w]/g, '')[0] || '?').toUpperCase();
+  return '<div class="bkp-phone" style="--pc:' + palette[h % palette.length] + '"><span>' + esc(initial) + '</span></div>';
+}
+
+// 首页容量占比条（参考澎湃 backup-capacity：备份 / 其他文件 / 可用 三段）
+function bkpPaintCapacity(r) {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const total = Number(r.disk_total) || 0;
+  const free = Number(r.disk_free) || 0;
+  const backup = Number(r.total_size) || 0;
+  const used = Math.max(0, total - free);
+  const other = Math.max(0, used - backup);
+  const pct = (n) => (total > 0 ? (n / total) * 100 : 0);
+  const segBackup = document.getElementById('bkpSegBackup');
+  const segOther = document.getElementById('bkpSegOther');
+  if (segBackup) segBackup.style.width = Math.min(100, pct(backup)).toFixed(2) + '%';
+  if (segOther) segOther.style.width = Math.min(100, pct(other)).toFixed(2) + '%';
+  set('bkpLegendBackup', bytesLabel(backup));
+  set('bkpLegendOther', bytesLabel(other));
+  set('bkpLegendFree', bytesLabel(free));
+  set('bkpDiskFree', total > 0 ? '可用 ' + bytesLabel(free) : '可用 —');
+  set('bkpDiskTotal', total > 0 ? '/ ' + bytesLabel(total) : '/ —');
+  const bar = document.getElementById('bkpBar');
+  if (bar) {
+    bar.setAttribute('aria-label',
+      '手机备份约 ' + bytesLabel(backup) + '，其他文件约 ' + bytesLabel(other) +
+      '，可用约 ' + bytesLabel(free) + '，总量 ' + (total > 0 ? bytesLabel(total) : '未知'));
+  }
+}
 
 async function loadBackupInfo() {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   const r = await api('/api/backup/info');
   bkDevices = r.devices || [];
-  set('bkStatus', r.receiver_enabled === null ? '未知' : (r.receiver_enabled ? (r.receiver_paused ? '已暂停' : '运行中') : '已停用'));
-  set('bkDevices', (r.device_count || 0) + ' 台');
-  set('bkSize', r.total_size_human || '0 B');
-  set('bkRetention', (r.retention == null ? '—' : r.retention + ' 份'));
-  set('bkOverviewHint', r.available ? (r.path || '') : (r.reason || ''));
+  set('bkpRecvHint', r.receiver_enabled === null ? '接收服务状态未知'
+    : (r.receiver_enabled ? (r.receiver_paused ? '接收服务已暂停' : '接收服务运行中') : '接收服务已停用'));
+  set('bkpTotalSize', r.total_size_human || '0 B');
+  set('bkpDevCount', (r.device_count || 0) + ' 台设备有备份');
+  set('bkpPath', r.path || '—');
+  set('bkpRetention', r.retention == null ? '—' : r.retention + ' 份');
+  set('bkpSchedule', r.schedule_enabled ? ('已开启' + (r.schedule_time ? ' · ' + r.schedule_time : '')) : '未开启');
+  set('bkpReceiver', r.receiver_enabled === null ? '—' : (r.receiver_enabled ? (r.receiver_paused ? '已暂停' : '运行中') : '已停用'));
+  bkpPaintCapacity(r);
+
+  const notice = document.getElementById('bkpNotice');
+  const box = document.getElementById('bkpDeviceGrid');
+  if (notice) {
+    let text = '';
+    if (!r.available) text = r.reason || '读不到备份数据';
+    else if (r.state_available === false) {
+      text = '澎湃备份的状态文件读不到（应用可能已停用或退役），保留份数 / 接收状态 / 定时备份显示为未知，备份数据照常可看';
+    }
+    notice.hidden = !text;
+    if (text) notice.textContent = text;
+  }
   const root = document.getElementById('bkRootDir');
   if (root && r.path && !root.value) root.value = r.path;
-
-  const box = document.getElementById('bkDeviceList');
   if (!box) return;
   if (!r.available) {
-    box.innerHTML = '<div class="empty">' + esc(r.reason || '读不到备份数据') +
-      '<br><span style="font-size:12px">可在「文件管理」页点「选择并授权目录」把备份根目录授权给本应用</span></div>';
-    set('bkDevHint', '无数据');
+    box.innerHTML = '<div class="empty">暂无数据<br><span style="font-size:12px">可在「文件管理」页点「选择并授权目录」把备份根目录授权给本应用</span></div>';
     return;
   }
   if (!bkDevices.length) {
     box.innerHTML = '<div class="empty">还没有设备备份过</div>';
-    set('bkDevHint', '0 台');
     return;
   }
-  set('bkDevHint', bkDevices.length + ' 台 · 点击切换');
   box.innerHTML = bkDevices.map((d) => {
     const parts = String(d.name).split('--');
     const model = parts[0] || d.name;
     const did = parts[1] || '';
-    return '<div class="dev' + (d.name === bkCurrent ? ' active' : '') + '" data-name="' + esc(d.name) + '">' +
-      '<div class="ico">📱</div><h4>' + esc(model) + '</h4>' +
-      '<p>' + esc(d.size_human) + ' · ' + d.files + ' 个文件</p>' +
-      (did ? '<span class="tag">' + esc(did.slice(0, 10)) + '</span>' : '') + '</div>';
+    const status = d.online
+      ? '<span class="bkp-online">● 在线</span>'
+      : '<span class="bkp-offline">● 离线' + (d.last_seen_human ? ' · ' + esc(d.last_seen_human) : '') + '</span>';
+    const usage = d.has_backup
+      ? esc(d.size_human) + ' · ' + d.files + ' 个文件'
+      : '已链接，尚未备份';
+    return '<button type="button" class="bkp-dev" data-name="' + esc(d.name) + '">' +
+      bkpPhoneHtml(d.name) +
+      '<span class="bkp-dev-meta"><h4>' + esc(model) + '</h4>' +
+      '<p>' + usage + '</p>' +
+      '<span class="bkp-dev-status">' + status +
+      (did ? '<span class="bkp-tag">' + esc(did.slice(0, 10)) + '</span>' : '') + '</span>' +
+      '</span><span class="bkp-dev-arrow">›</span></button>';
   }).join('');
-  box.querySelectorAll('.dev').forEach((el) => el.addEventListener('click', () => {
-    bkCurrent = el.dataset.name;
-    box.querySelectorAll('.dev').forEach((x) => x.classList.toggle('active', x === el));
-    loadBackupDevice(bkCurrent);
-  }));
-  if (!bkCurrent && bkDevices.length) {
-    bkCurrent = bkDevices[0].name;
-    box.querySelector('.dev') && box.querySelector('.dev').classList.add('active');
-    loadBackupDevice(bkCurrent);
-  }
+  box.querySelectorAll('.bkp-dev').forEach((el) => el.addEventListener('click', () => bkpOpenDrawer(el.dataset.name)));
+}
+
+function bkpOpenDrawer(name) {
+  bkCurrent = name;
+  const backdrop = document.getElementById('bkpBackdrop');
+  const mount = document.getElementById('bkpPhoneMount');
+  const meta = document.getElementById('bkpDrawerMeta');
+  const batches = document.getElementById('bkpBatches');
+  if (!backdrop || !mount || !meta || !batches) return;
+  const model = String(name).split('--')[0] || name;
+  document.getElementById('bkpDrawerTitle').textContent = model;
+  mount.innerHTML = bkpPhoneHtml(name);
+  meta.innerHTML = '';
+  batches.innerHTML = '<div class="empty">读取中…</div>';
+  const detail0 = document.getElementById('bkpBatchDetail');
+  if (detail0) detail0.innerHTML = '<div class="empty">读取中…</div>';
+  document.getElementById('bkpDetailHint').textContent = '';
+  document.getElementById('bkpBatchHint').textContent = '';
+  document.getElementById('bkpLinks').hidden = true;
+  backdrop.hidden = false;
+  loadBackupDevice(name);
+}
+
+function bkpCloseDrawer() {
+  const backdrop = document.getElementById('bkpBackdrop');
+  if (backdrop) backdrop.hidden = true;
+  bkCurrent = '';
 }
 
 async function loadBackupDevice(name) {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-  const box = document.getElementById('bkDeviceDetail');
-  if (!box) return;
-  const parts = String(name).split('--');
-  set('bkDetailTitle', parts[0] || name);
-  set('bkDetailHint', '读取中…');
-  box.innerHTML = '<div class="empty">读取中…</div>';
+  const batches = document.getElementById('bkpBatches');
+  const meta = document.getElementById('bkpDrawerMeta');
+  if (!batches || !meta) return;
   const r = await api('/api/backup/device?name=' + encodeURIComponent(name));
-  if (!r.ok) { box.innerHTML = '<div class="empty">' + esc(r.error || '读取失败') + '</div>'; set('bkDetailHint', '读取失败'); return; }
-  const batches = r.batches || [];
-  set('bkDetailHint', r.size_human + ' · ' + batches.length + ' 个备份批次');
-  let html = '<div class="dir-row"><span class="dir-path">总计 ' + esc(r.size_human) + ' · ' + r.files + ' 个文件</span>' +
-    '<span class="dir-tag">' + batches.length + ' 个批次</span></div>';
-  if (!batches.length) {
-    html += '<div class="empty">该设备还没有备份批次</div>';
+  if (!r.ok) {
+    batches.innerHTML = '<div class="empty">' + esc(r.error || '读取失败') + '</div>';
+    return;
+  }
+  const rows = r.batches || [];
+  const statusLabel = r.online ? '<span class="bkp-online">● 在线</span>'
+    : '<span class="bkp-offline">● 离线' + (r.last_seen_human ? ' · ' + esc(r.last_seen_human) : '') + '</span>';
+  const row = (dt, dd) => '<div><dt>' + dt + '</dt><dd>' + dd + '</dd></div>';
+  meta.innerHTML =
+    row('在线状态', statusLabel) +
+    row('设备目录', esc(r.name)) +
+    row('总占用', esc(r.size_human) + ' · ' + r.files + ' 个文件') +
+    row('备份批次', rows.length + ' 份');
+  set('bkpBatchHint', rows.length ? '共 ' + rows.length + ' 份，由新到旧' : '');
+  if (!rows.length) {
+    batches.innerHTML = '<div class="empty">该设备还没有备份批次</div>';
+    const detail = document.getElementById('bkpBatchDetail');
+    if (detail) detail.innerHTML = '<div class="empty">无备份详情</div>';
   } else {
-    html += batches.map((b) =>
-      '<div class="dir-row"><span class="dir-path">🗂 ' + esc(b.id) +
-      '<br><span style="font-size:12px;color:var(--muted)">' + esc(b.mtime_human) + '</span></span>' +
-      '<span class="dir-tag">' + esc(b.size_human) + ' · ' + b.files + ' 个文件</span></div>').join('');
+    const recMap = await bkpLoadRecords();
+    batches.innerHTML = rows.map((b) => {
+      const rec = recMap[name + '|' + b.id];
+      const badge = rec
+        ? (rec.ok ? '<span class="bkp-vok" title="已校验 ' + esc(rec.verified_at_human || '') + '">✓ 已校验</span>'
+                  : '<span class="bkp-vbad" title="' + esc((rec.issues || []).join('；')) + '">⚠ 校验异常</span>')
+        : '';
+      return '<button type="button" class="bkp-record" data-batch="' + esc(b.id) + '">' +
+        '<span><span class="bkp-rec-id">' + esc(b.id) + '</span>' +
+        '<time>' + esc(b.mtime_human || '') + '</time>' + badge + '</span>' +
+        '<span class="bkp-rec-stat">' + esc(b.size_human) + ' · ' + b.files + ' 个文件</span></button>';
+    }).join('');
+    // 默认选中最新一份；点击其它版本切换详情
+    const pick = (batchId) => {
+      bkpSel = { name, batch: batchId };
+      const th = document.getElementById('bkpTrashHint');
+      if (th) th.textContent = '';
+      batches.querySelectorAll('.bkp-record').forEach((el) =>
+        el.classList.toggle('selected', el.dataset.batch === batchId));
+      bkpLoadBatchDetail(name, batchId);
+    };
+    batches.querySelectorAll('.bkp-record').forEach((el) =>
+      el.addEventListener('click', () => pick(el.dataset.batch)));
+    pick(rows[0].id);
   }
-  if ((r.linked_dirs || []).length) {
-    html += '<p class="note" style="margin-top:12px">已投影的授权目录：' +
-      r.linked_dirs.map((l) => esc(l.name) + ' → ' + esc(l.target)).join('、') + '</p>';
+  bkpLoadCrossSources(name).catch(() => {});
+  const links = document.getElementById('bkpLinks');
+  if (links) {
+    const l = r.linked_dirs || [];
+    links.hidden = !l.length;
+    if (l.length) links.textContent = '已投影的授权目录：' + l.map((x) => x.name + ' → ' + x.target).join('、');
   }
-  box.innerHTML = html;
 }
+
+let bkpSel = { name: '', batch: '' };
+
+let bkpSettings = { crossDeviceRestore: false };
+
+async function bkpLoadSettings() {
+  try {
+    bkpSettings = await api('/api/backup/settings');
+  } catch (e) {
+    bkpSettings = { crossDeviceRestore: false };
+  }
+  const btn = document.getElementById('bkpCrossToggle');
+  if (btn) {
+    btn.textContent = bkpSettings.crossDeviceRestore ? '已开启' : '已关闭';
+    btn.setAttribute('aria-pressed', bkpSettings.crossDeviceRestore ? 'true' : 'false');
+  }
+  return bkpSettings;
+}
+
+async function bkpLoadCrossSources(name) {
+  const head = document.getElementById('bkpCrossHead');
+  const box = document.getElementById('bkpCrossList');
+  if (!head || !box) return;
+  if (!bkpSettings.crossDeviceRestore) {
+    head.hidden = true;
+    box.hidden = true;
+    return;
+  }
+  const r = await api('/api/backup/restore-sources?name=' + encodeURIComponent(name));
+  const items = (r.items || []);
+  head.hidden = false;
+  box.hidden = false;
+  document.getElementById('bkpCrossHint').textContent = items.length ? '共 ' + items.length + ' 份' : '';
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">其它设备没有可恢复的批次</div>';
+    return;
+  }
+  box.innerHTML = items.map((x) =>
+    '<div class="bkp-trash-row">' +
+    '<span class="bkp-trash-main"><b>' + esc(x.device) + '</b><time>' + esc(x.batch) + '</time></span>' +
+    '<span class="bkp-rec-stat">' + esc(x.size_human) + ' · ' + x.files + ' 个文件</span>' +
+    '<span class="actions" style="margin:0"><button class="ghost" type="button" data-cross="' + esc(x.batch) + '" data-src="' + esc(x.device) + '">恢复到本机</button></span>' +
+    '</div>').join('');
+  box.querySelectorAll('[data-cross]').forEach((el) => el.addEventListener('click', async () => {
+    if (!confirm('把 ' + el.dataset.src + ' 的批次 ' + el.dataset.cross + ' 复制到本设备？')) return;
+    const res = await api('/api/backup/restore-cross', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: name, source: el.dataset.src, batch: el.dataset.cross }),
+    });
+    if (!res.ok) alert(res.error || '恢复失败');
+    else alert('已恢复到本机：' + (res.size_human || '') + ' / ' + res.files + ' 个文件');
+    await Promise.all([bkpLoadDevice(name), bkpLoadTrash(), bkpLoadMaint()]);
+  }));
+}
+
+async function bkpLoadRecords() {
+  const map = {};
+  const r = await api('/api/backup/records');
+  (r.items || []).forEach((x) => { map[x.device + '|' + x.batch] = x; });
+  return map;
+}
+
+async function bkpLoadMaint() {
+  const meta = document.getElementById('bkpMaintMeta');
+  const box = document.getElementById('bkpLog');
+  if (!meta || !box) return;
+  const [sched, log] = await Promise.all([api('/api/backup/schedule'), api('/api/backup/log?limit=20')]);
+  const row = (dt, dd) => '<div><dt>' + dt + '</dt><dd>' + dd + '</dd></div>';
+  meta.innerHTML =
+    row('定时备份', sched.enabled ? esc(sched.time) + ' 每天' : '<span class="muted">未开启</span>') +
+    row('下次执行', esc(sched.next_run || '—')) +
+    row('上次执行', esc(sched.last_run_human || '—')) +
+    row('上次结果', esc(sched.last_result || '—'));
+  const items = log.items || [];
+  document.getElementById('bkpLogHint').textContent = items.length ? '最近 ' + items.length + ' 条' : '';
+  box.innerHTML = items.length ? items.map((x) =>
+    '<div class="bkp-log-row"><time>' + esc(x.at_human) + '</time><b>' + esc(x.action) + '</b><span>' + esc(x.detail || '') + '</span></div>').join('')
+    : '<div class="empty">暂无操作记录</div>';
+}
+
+async function bkpLoadTrash() {
+  const box = document.getElementById('bkpTrashList');
+  if (!box) return;
+  const r = await api('/api/backup/trash');
+  if (!r.available) {
+    box.innerHTML = '<div class="empty">备份目录不可读</div>';
+    return;
+  }
+  const items = r.items || [];
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">回收站是空的</div>';
+    return;
+  }
+  box.innerHTML = items.map((x) =>
+    '<div class="bkp-trash-row">' +
+    '<span class="bkp-trash-main"><b>' + esc(x.device) + '</b>' +
+    '<time>' + esc(x.batch_id) + ' · ' + esc(x.deleted_at_human) + '</time></span>' +
+    '<span class="bkp-rec-stat">' + esc(x.size_human) + ' · ' + x.files + ' 个文件</span>' +
+    '<span class="actions" style="margin:0">' +
+    '<button class="ghost" type="button" data-restore="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) + '">恢复</button>' +
+    '<button class="danger" type="button" data-purge="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) + '">彻底删除</button>' +
+    '</span></div>').join('');
+  box.querySelectorAll('[data-restore]').forEach((el) => el.addEventListener('click', async () => {
+    const res = await api('/api/backup/restore', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.restore }),
+    });
+    if (!res.ok) alert(res.error || '恢复失败');
+    await bkpLoadTrash();
+    if (bkpSel.name === el.dataset.dev) bkpLoadDevice(bkpSel.name).catch(() => {});
+  }));
+  box.querySelectorAll('[data-purge]').forEach((el) => el.addEventListener('click', async () => {
+    if (!confirm('彻底删除后不可恢复，确定？')) return;
+    const res = await api('/api/backup/purge', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.purge }),
+    });
+    if (!res.ok) alert(res.error || '删除失败');
+    bkpLoadTrash();
+  }));
+}
+
+// 内联 SVG：不依赖系统字体（headless / 精简字体环境下 emoji 会渲染成豆腐块）
+const BKP_CAT_ICONS = {
+  images: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 10.5l3.5-3 3 2.5 2.5-2 4 3.5"/><circle cx="5.5" cy="5.5" r="1"/></svg>',
+  communications: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="3.5" width="13" height="9" rx="1.5"/><path d="M1.5 4.5L8 9l6.5-4.5"/></svg>',
+  files: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3"/><path d="M5.5 8h5M5.5 10.5h5"/></svg>',
+  system: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3"/></svg>',
+  chats: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5h8.5v6H6L3.5 12v-2.5H2z"/><path d="M6.5 9.5h7v-5"/></svg>',
+  apps: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>',
+};
+
+async function bkpLoadBatchDetail(name, batchId) {
+  const detail = document.getElementById('bkpBatchDetail');
+  const hint = document.getElementById('bkpDetailHint');
+  if (!detail) return;
+  hint.textContent = batchId;
+  detail.innerHTML = '<div class="empty">读取中…</div>';
+  const r = await api('/api/backup/batch?name=' + encodeURIComponent(name) + '&id=' + encodeURIComponent(batchId));
+  if (!r.ok) {
+    detail.innerHTML = '<div class="empty">' + esc(r.error || '读取失败') + '</div>';
+    return;
+  }
+  const approx = r.truncated ? '<p class="note">大目录扫描超时，带 ≈ 的数值为下限。</p>' : '';
+  const verified = r.verified === true ? '<span class="bkp-badge-ok">校验通过</span>'
+    : r.verified === false ? '<span class="bkp-badge-warn">未通过校验</span>' : '';
+  const cats = r.content_categories || [];
+  const totalBytes = cats.reduce((n, c) => n + (c.bytes || 0), 0);
+  let html = '<div class="bkp-detail-summary"><span>' + r.apps_count + ' 个应用 · ' +
+    esc(r.apps_bytes_human) + '</span><span>' + (r.categories || []).length + ' 个数据目录 · ' +
+    esc(r.data_bytes_human) + '</span><span>合计 ' + esc(bytesLabel(totalBytes)) + '</span>' + verified +
+    '</div>' + approx;
+  if (!cats.length) {
+    detail.innerHTML = html + '<div class="empty">此批次没有扫到应用或数据目录</div>';
+    return;
+  }
+  // 六分类方块（对齐澎湃 .miuy-category-grid：三列方格、图标 + 名称 + 统计）
+  html += '<div class="bkp-cats">' + cats.map((c) => {
+    const stat = c.count ? c.count + ' 项 · ' + c.bytes_human : '暂无统计';
+    return '<div class="bkp-cat' + (c.count ? '' : ' empty') + '">' +
+      '<span class="bkp-cat-icon">' + (BKP_CAT_ICONS[c.key] || '▢') + '</span>' +
+      '<span class="bkp-cat-body"><strong>' + esc(c.label) + '</strong>' +
+      '<small>' + esc(stat) + '</small></span></div>';
+  }).join('') + '</div>';
+  detail.innerHTML = html;
+}
+
+function bytesLabel(n) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = Number(n) || 0;
+  for (let i = 0; i < units.length; i++) {
+    if (v < 1024 || i === units.length - 1) {
+      return (i === 0 ? Math.round(v) + ' B' : v.toFixed(1) + ' ' + units[i]);
+    }
+    v /= 1024;
+  }
+  return '0 B';
+}
+
+// 备份页交互：抽屉关闭（按钮/背景/Esc）、刷新按钮、页内 20s 轮询
+$('#bkpDrawerClose') && $('#bkpDrawerClose').addEventListener('click', bkpCloseDrawer);
+$('#bkpBackdrop') && $('#bkpBackdrop').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) bkpCloseDrawer();
+});
+document.addEventListener('keydown', (e) => {
+  const bp = document.getElementById('bkpBackdrop');
+  if (e.key === 'Escape' && bp && !bp.hidden) bkpCloseDrawer();
+});
+$('#bkpRefresh') && $('#bkpRefresh').addEventListener('click', () => {
+  loadBackupInfo().catch(() => {});
+  bkpLoadTrash();
+});
+$('#bkpTrashRefresh') && $('#bkpTrashRefresh').addEventListener('click', () => bkpLoadTrash());
+bkpLoadMaint();
+bkpLoadSettings();
+$('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('click', async () => {
+  const next = !bkpSettings.crossDeviceRestore;
+  const r = await api('/api/backup/settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ crossDeviceRestore: next }),
+  });
+  if (!r.ok) alert(r.error || '设置失败');
+  await bkpLoadSettings();
+  bkpLoadMaint();
+});
+$('#bkpMaintRefresh') && $('#bkpMaintRefresh').addEventListener('click', () => bkpLoadMaint());
+$('#bkpCleanup') && $('#bkpCleanup').addEventListener('click', async () => {
+  if (!confirm('按「保留份数」把多出的批次移入回收站？')) return;
+  const r = await api('/api/backup/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  if (!r.ok) alert(r.error || '清理失败');
+  else if (!r.removed) alert('没有需要清理的批次（当前保留 ' + (r.keep || 0) + ' 份）');
+  await Promise.all([bkpLoadMaint(), bkpLoadTrash()]);
+  loadBackupInfo().catch(() => {});
+});
+$('#bkpTrashBatch') && $('#bkpTrashBatch').addEventListener('click', async () => {
+  const hint = document.getElementById('bkpTrashHint');
+  if (!bkpSel.name || !bkpSel.batch) {
+    if (hint) hint.textContent = '先在左侧选中一个设备';
+    return;
+  }
+  if (!confirm('把批次 ' + bkpSel.batch + ' 移入回收站？')) return;
+  const r = await api('/api/backup/trash', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: bkpSel.name, batch: bkpSel.batch }),
+  });
+  if (!r.ok) {
+    if (hint) hint.textContent = r.error || '移入回收站失败';
+    return;
+  }
+  if (hint) hint.textContent = '已移入回收站：' + (r.size_human || '');
+  await bkpLoadTrash();
+  loadBackupInfo().catch(() => {});
+  bkpLoadDevice(bkpSel.name).catch(() => {});
+});
+bkpLoadTrash();
+setInterval(() => {
+  const section = document.getElementById('backup');
+  if (section && section.classList.contains('active') && !document.hidden) {
+    loadBackupInfo().catch(() => {});
+  }
+}, 20000);
 
 (async function init() {
   applySidebarState();

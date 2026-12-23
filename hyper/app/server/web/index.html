@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联 · 精简版</title>
-<link rel="stylesheet" href="style.css?v=20261222f">
+<link rel="stylesheet" href="style.css?v=20261223c">
 </head>
 <body>
 <div class="app">
@@ -22,6 +22,7 @@
       <a class="nav" data-page="mixplay" href="#mixplay" title="设备妙播"><i>♪</i><span>设备妙播</span></a>
       <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>⧉</i><span>设备控制</span></a>
       <a class="nav" data-page="fileshare" href="#fileshare" title="文件管理"><i>▤</i><span>文件管理</span></a>
+      <a class="nav" data-page="backup" href="#backup" title="备份信息"><i>⭳</i><span>备份信息</span></a>
       <a class="nav" data-page="account" href="#account" title="小米账号"><i>◎</i><span>小米账号</span></a>
       <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
     </nav>
@@ -145,8 +146,84 @@
         <p class="note">点「选择并授权目录」会调起飞牛原生目录选择器，选完系统自动授权给本应用；授权后自动投影到每台设备目录供手机浏览。删除授权可用右侧按钮，或在 fnOS「应用设置」里操作。</p>
       </div>
     </section>
+    <section id="backup" class="page">
+      <div class="block-head"><span class="badge">05</span><h2>备份信息</h2><span class="hint">手机备份监控 · 迁移过渡期只读</span></div>
+      <div class="panel">
+        <div class="panel-head"><h3>存储空间</h3><span class="hint" id="bkpRecvHint">读取中…</span></div>
+        <div class="bkp-cap-heading"><h3>手机备份占用</h3><span id="bkpDiskFree">可用 —</span></div>
+        <div class="bkp-cap-figure"><b id="bkpTotalSize">—</b><span id="bkpDevCount">…</span></div>
+        <div class="bkp-bar" id="bkpBar" role="img" aria-label="存储占用比例">
+          <span class="seg-backup" id="bkpSegBackup" style="width:0%"></span>
+          <span class="seg-other" id="bkpSegOther" style="width:0%"></span>
+        </div>
+        <div class="bkp-legend">
+          <span><i class="backup"></i>手机备份 <b id="bkpLegendBackup">—</b></span>
+          <span><i class="other"></i>其他文件 <b id="bkpLegendOther">—</b></span>
+          <span><i class="free"></i>可用 <b id="bkpLegendFree">—</b></span>
+          <span class="hint" id="bkpDiskTotal">/ —</span>
+        </div>
+        <dl class="bkp-dl" style="margin-top:14px">
+          <div><dt>保留份数</dt><dd id="bkpRetention">—</dd></div>
+          <div><dt>接收服务</dt><dd id="bkpReceiver">—</dd></div>
+          <div><dt>定时备份</dt><dd id="bkpSchedule">—</dd></div>
+          <div><dt>备份目录</dt><dd id="bkpPath">—</dd></div>
+        </dl>
+        <div class="notice amber" id="bkpNotice" hidden></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>已备份的设备</h3>
+          <div class="actions" style="margin:0"><button id="bkpRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div id="bkpDeviceGrid" class="bkp-devices"><div class="empty">正在读取备份信息…</div></div>
+        <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>跨设备恢复</h3>
+          <button id="bkpCrossToggle" class="ghost" type="button">已关闭</button>
+        </div>
+        <p class="note">开启后，可在设备抽屉里把「其它设备」的备份批次恢复到本机（复制，源数据保留）。关闭时只能恢复本设备自己的批次。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>回收站</h3>
+          <div class="actions" style="margin:0"><button id="bkpTrashRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div id="bkpTrashList" class="bkp-trash"><div class="empty">正在读取回收站…</div></div>
+        <p class="note">回收站位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>自动维护</h3>
+          <div class="actions" style="margin:0"><button id="bkpCleanup" class="ghost">立即清理</button><button id="bkpMaintRefresh" class="ghost">刷新</button></div>
+        </div>
+        <dl class="bkp-dl" id="bkpMaintMeta"></dl>
+        <h4 class="bkp-sub">操作日志 <span class="hint" id="bkpLogHint"></span></h4>
+        <div id="bkpLog" class="bkp-log"><div class="empty">读取中…</div></div>
+        <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目、校验最新批次完整性。</p>
+      </div>
+    </section>
+    <div class="bkp-backdrop" id="bkpBackdrop" hidden>
+      <div class="bkp-drawer" role="dialog" aria-modal="true" aria-labelledby="bkpDrawerTitle">
+        <header class="bkp-drawer-head">
+          <h3 id="bkpDrawerTitle">设备</h3>
+          <button class="ghost" id="bkpDrawerClose" type="button">关闭</button>
+        </header>
+        <div class="bkp-drawer-body">
+          <div class="bkp-drawer-top">
+            <div id="bkpPhoneMount"></div>
+            <dl class="bkp-dl" id="bkpDrawerMeta"></dl>
+          </div>
+          <h4 class="bkp-sub">备份批次 <span class="hint" id="bkpBatchHint"></span></h4>
+          <div id="bkpBatches" class="bkp-records"><div class="empty">读取中…</div></div>
+          <div class="actions" style="margin-top:8px"><button id="bkpTrashBatch" class="ghost" type="button">移入回收站</button><span class="hint" id="bkpTrashHint"></span></div>
+          <h4 class="bkp-sub">备份详情 <span class="hint" id="bkpDetailHint"></span></h4>
+          <div id="bkpBatchDetail" class="bkp-detail"><div class="empty">读取中…</div></div>
+          <h4 class="bkp-sub" id="bkpCrossHead" hidden>从其它设备恢复 <span class="hint" id="bkpCrossHint"></span></h4>
+          <div id="bkpCrossList" class="bkp-trash" hidden></div>
+          <p class="note" id="bkpLinks" hidden></p>
+        </div>
+      </div>
+    </div>
     <section id="account" class="page">
-      <div class="block-head"><span class="badge">05</span><h2>小米账号</h2><span class="hint">应用内扫码登录 · 不依赖其它应用</span></div>
+      <div class="block-head"><span class="badge">06</span><h2>小米账号</h2><span class="hint">应用内扫码登录 · 不依赖其它应用</span></div>
       <div class="grid">
         <div class="panel">
           <div class="panel-head"><h3>登录状态</h3><button id="accountLogin" class="primary">扫码登录</button></div>
@@ -166,7 +243,7 @@
       </div>
     </section>
     <section id="settings" class="page">
-      <div class="block-head"><span class="badge">06</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
+      <div class="block-head"><span class="badge">07</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
       <div class="panel">
         <div class="panel-head"><h3>广播名称与开关</h3><span class="hint">妙播与文件共享共用同一个名字</span></div>
         <label>设备名称（手机投音与文件管理器看到的是同一个）
@@ -263,6 +340,6 @@
   </main>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="app.js?v=20261223f"></script>
+<script type="module" src="app.js?v=20261223c"></script>
 </body>
 </html>

@@ -2318,6 +2318,25 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/backup/device":
             nm = (urllib.parse.parse_qs(parsed.query).get("name") or [""])[0]
             return self._json(backup_info.device_detail(nm))
+        if p == "/api/backup/trash":
+            return self._json(backup_info.list_trash())
+        if p == "/api/backup/log":
+            q = urllib.parse.parse_qs(parsed.query)
+            return self._json({"items": backup_info.list_op_log((q.get("limit") or ["50"])[0])})
+        if p == "/api/backup/schedule":
+            return self._json(backup_info.schedule_status())
+        if p == "/api/backup/records":
+            return self._json(backup_info.list_records())
+        if p == "/api/backup/settings":
+            return self._json(backup_info.settings_view())
+        if p == "/api/backup/restore-sources":
+            q = urllib.parse.parse_qs(parsed.query)
+            return self._json(backup_info.restore_sources((q.get("name") or [""])[0]))
+        if p == "/api/backup/batch":
+            q = urllib.parse.parse_qs(parsed.query)
+            nm = (q.get("name") or [""])[0]
+            bid = (q.get("id") or [""])[0]
+            return self._json(backup_info.batch_detail(nm, bid))
         if p.startswith("/api/"):
             return self._json({"error": "unknown api"}, 404)
         return self._static(p)
@@ -2335,6 +2354,34 @@ class Handler(BaseHTTPRequestHandler):
             ok, err = remote_stop()
             return self._json({"ok": ok, "error": err, "remote": remote_status()},
                               200 if ok else 500)
+        if p == "/api/backup/trash":
+            data = self._body_json()
+            return self._json(backup_info.trash_batch(
+                str(data.get("name") or ""), str(data.get("batch") or "")))
+        if p == "/api/backup/restore":
+            data = self._body_json()
+            return self._json(backup_info.restore_trash(
+                str(data.get("name") or ""), str(data.get("trash_id") or "")))
+        if p == "/api/backup/settings":
+            return self._json(backup_info.update_settings(self._body_json()))
+        if p == "/api/backup/restore-cross":
+            d = self._body_json()
+            return self._json(backup_info.restore_from_device(
+                str(d.get("target") or ""), str(d.get("source") or ""),
+                str(d.get("batch") or "")))
+        if p == "/api/backup/cleanup":
+            return self._json(backup_info.enforce_retention())
+        if p == "/api/backup/verify":
+            data = self._body_json()
+            return self._json(backup_info.verify_batch(
+                str(data.get("name") or ""), str(data.get("batch") or "")))
+        if p == "/api/backup/schedule":
+            data = self._body_json()
+            return self._json(backup_info.run_scheduled(force=bool(data.get("force"))))
+        if p == "/api/backup/purge":
+            data = self._body_json()
+            return self._json(backup_info.purge_trash(
+                str(data.get("name") or ""), str(data.get("trash_id") or "")))
         if p == "/api/send":
             data = self._body_json()
             device_id = str(data.get("deviceId", "") or "")
@@ -2625,6 +2672,16 @@ def main():
     ensure_default_mixplay_name()
     start_speaker_stream()
     start_gateway_proxy()
+    def _maintenance_loop():
+        while True:
+            try:
+                backup_info.run_scheduled()
+                backup_info.auto_purge_trash()
+            except Exception:
+                pass
+            time.sleep(120)
+
+    threading.Thread(target=_maintenance_loop, name="backup-maintenance", daemon=True).start()
     srv = ThreadingHTTPServer((WEB_BIND, PORT), Handler)
     srv.daemon_threads = True
     print("澎湃互联精简版 Web console listening %s:%d (receive_dir=%s)" % (WEB_BIND, PORT, RECEIVE_DIR),

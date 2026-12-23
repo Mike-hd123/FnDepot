@@ -98,6 +98,9 @@ MPY_PYLIBS="${APP_DIR}/pylibs"
 MPY_BRIDGE="${APP_DIR}/bin/miplay-rust-bridge"
 
 PID_WEB="${VAR_DIR}/web.pid"
+# 音箱推流子进程（console.py 用 start_new_session 起，脱离进程组，停止时必须单独收）
+SPEAKER_PIDFILE="${VAR_DIR}/music/stream.pid"
+SPEAKER_PORT="${MH_SPEAKER_STREAM_PORT:-8099}"
 PID_HC="${VAR_DIR}/hc.pid"
 PID_MPY="${VAR_DIR}/mixplay.pid"
 PID_MPY_CORE="${VAR_DIR}/mixplay-core.pid"
@@ -118,6 +121,15 @@ pid_alive() {
     tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline" | grep -qF "$marker" || return 1
   fi
   return 0
+}
+
+port_listening() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  if command -v ss >/dev/null 2>&1; then
+    ss -tln 2>/dev/null | awk 'NR>1{print $4}' | grep -qE "[:.]$1$"
+  else
+    timeout 1 bash -c "echo > /dev/tcp/127.0.0.1/$1" >/dev/null 2>&1
+  fi
 }
 
 port_ready() {
@@ -310,13 +322,47 @@ stop_pid() {
   kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
 }
 
+# 回收音箱推流子进程：审核要求「停止成功后不得再有监听」。
+# 三步：pidfile 整组 → 命令行兜底（旧启动方式留下的 bash 壳）→ 端口校验。
+stop_speaker() {
+  local pid i
+  if [ -f "$SPEAKER_PIDFILE" ]; then
+    pid="$(cat "$SPEAKER_PIDFILE" 2>/dev/null | tr -d '[:space:]')"
+    rm -f "$SPEAKER_PIDFILE" 2>/dev/null || true
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    fi
+  fi
+  pkill -TERM -f 'mh-speaker' 2>/dev/null || true
+  for i in $(seq 1 12); do
+    port_listening "$SPEAKER_PORT" || break
+    sleep 0.5
+  done
+  if port_listening "$SPEAKER_PORT"; then
+    log "WARN: 端口 ${SPEAKER_PORT} 仍在监听，强杀 mh-speaker"
+    pkill -KILL -f 'mh-speaker' 2>/dev/null || true
+    sleep 0.5
+  fi
+  if port_listening "$SPEAKER_PORT"; then
+    log "ERROR: 音箱推流端口 ${SPEAKER_PORT} 停止后仍在监听"
+    return 1
+  fi
+  log "speaker stopped (port ${SPEAKER_PORT} released)"
+  return 0
+}
+
 stop_all() {
+  stop_speaker || STOP_SPEAKER_RC=1
   stop_pid "$PID_MPY_CORE" "miplay_core.cli"
   stop_pid "$PID_MPY" "mixplay.cli"
   stop_pid "$PID_WEB" "server/console.py"
   stop_pid "$PID_HC" "mike-hyper-core"
   stop_lyra
   rm -f "${APP_DIR}/app.sock" "$HC_SOCK" 2>/dev/null || true
+  if [ "${STOP_SPEAKER_RC:-0}" = 1 ]; then
+    log "stopped WITH ERROR: 音箱推流进程未回收"
+    return 1
+  fi
   log "stopped"
 }
 
@@ -334,7 +380,8 @@ case "${1:-}" in
     die "Web 控制台端口 ${PORT} 在 30 秒内未就绪（看 ${LOG_FILE}）"
     ;;
   stop)
-    stop_all
+    STOP_SPEAKER_RC=0
+    stop_all || exit 1
     exit 0
     ;;
   status)

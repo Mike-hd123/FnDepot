@@ -19,7 +19,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
 APP_NAME="mike-hyper"
-VERSION="1.2.0-5"
+VERSION="1.2.0-6"
 ARCH="${ARCH:-x86}"
 SIGN="${SIGN:-1}"
 MAIN_BIN="${MAIN_BIN:-mike-hyper-core}"
@@ -142,6 +142,7 @@ if [ "${COPY_SIDECAR:-0}" = "1" ] && [ -f sidecar/gateway_proxy.py ]; then
 fi
 
 # ---- 3. 在 staging 内替换版本/ changelog 占位符（manifest + 启动脚本 + 控制台） ----
+sed -i -E "s|^version[[:space:]]*=.*|version                    = ${VERSION}|" "$STAGING/manifest"
 for _f in manifest cmd/main app/server/console.py; do
   if [ -f "$STAGING/$_f" ]; then
     sed -e "s|1.2.0-3|${VERSION}|g" \

@@ -1,0 +1,187 @@
+# 小米「文件管理器」反编译调查记录
+
+目标：搞清楚手机文件管理里「智能存储」（自动发现、无法手动添加）的设备来源与过滤条件，
+让 mike-hyper（澎湃互联）自研 DFS 服务能被文件管理器自动列出。
+
+## 环境
+- APK: /vol2/1000/software/Android/文件管理器.apk
+- 反编译: jadx 1.5.3 (本目录 jadx/)，java 17
+- 产物: raw/（原始解包）、src/（jadx 反编译源码）
+
+## 已确认事实（时间序）
+1. dex 中 `DistributedFile` / `智能存储` / `_smb._tcp` / `MI-STORAGE` / `MacSamba` 字面量均为 **0 次**。
+2. dex 中存在 `mSelfIsSupportLyra`（lyra 相关 3 处）、`com.miui` 1115 次、SAF `com.android.externalstorage.documents`。
+   → 推断云端存储走 SAF DocumentsProvider，过滤逻辑可能在系统 MiConnect 服务而非本 APK。
+3. NAS 侧当前广播：`_smb._tcp` = MEPRO → MePro.local:445（系统 samba + wsdd2 + nmbd 在跑）；
+   `_workstation._tcp` = 0 条。
+4. NAS 侧 DFS/SMB 实测可用：`dfs_data_endpoint_ready`、`dfs_rpc_processed replies=1`；
+   `smbclient localhost:1445 -U pengpai.yueqihe` 能列出 `XiaomiStorage`（含 guicang-devices）。
+5. 云端目录（pullDeviceInfo）只有 1 台 type=20 设备，即我们自己（DID tbC5wDEv…38D8，与澎湃备份同一身份）；
+   备份功能可用，但文件管理器不列出。
+
+## 待查
+- [ ] SAF DocumentsProvider 的 authority / root id 列表（哪些 provider 被列出来）
+- [ ] lyra 相关类（mSelfIsSupportLyra 的使用点）决定显示/隐藏的条件
+- [ ] 是否有 mDNS/WSD 侧的额外服务类型要求
+
+## 反编译结果（jadx 1.5.3，2026-12-23 05:30）
+- 反编译产物 8869 个 java 文件；52 处错误（混淆代码正常）。
+- 「智能存储」UI 在 `com.android.nas.*`（125 文件），设备来源是
+  `com.xiaomi.dist.file.client.kit.DistFileClientManager`（小米 DistributedFile 客户端 SDK，47 文件）。
+- **关键过滤条件（硬编码）** `com/android/nas/utils/NasDeviceUtil.java:258-262`：
+  ```java
+  deviceFilter.setDeviceTypeFilter(20, 4);
+  deviceFilter.setMediumTypeFilter(128, 65536, 262144);
+  deviceFilter.setTrustedTypeFilter(1, 8);
+  ```
+  我们云端帧：device_type=20 ✓、medium_types=128 ✓、trusted_types=1 ✓ —— 三项全中。
+- SDK 自身不做发现，它 `bindService(new Intent("com.xiaomi.dist.file.client.action.MANAGER"))`
+  → 设备列表来自手机端 **MiLink/DistributedFile 系统服务**（`com.milink.service` 侧）。
+  所以过滤在我们这边已满足，问题在"系统服务有没有把 NAS 当成文件设备"。
+- APK 内 lyra 相关类仅属于 MiShare SDK（tapshare/onehop/mirror），与存储无关。
+
+## 下一步假设（待验证）
+手机 MiLink 通过 `_mi-connect._udp` mDNS 发现设备，TXT 里的 `apps=` 位图声明能力。
+我们现在广播 `apps=[5]`（抄自抓包），若 DistributedFile 对应某个未置位的 bit，
+系统服务就不会把它当文件设备 → 文件管理器不列出。
+appsData=`gQAEBIMiww==` → hex `81 00 04 04 83 22 c3`（待解析）。
+
+## 自研栈 vs 澎湃备份（代码审计，2026-12-23 08:00）
+模块清单对比（`FnDepot/hyper/app/lyra-protocol` vs `pengpai-1.1.41/unpacked/protocol`）：
+- 共有 39 个模块，我们多 `diagnostic_fault.py`、`storage_trace.py`；
+  澎湃多 `cloud_devices.py`、`ui_bridge.py`、`qr_directory_probe.py`、`installation_identity.py`、
+  `retire_installation.py`、`media_http_server.py`、`media_thumbnail.py`（都属于云端/UI 层）。
+- `lyra_advertising.py`、`mdns_advertiser.py`、`runtime_entry.py`：**逐字节相同**。
+- `native_udp_server.py` 的 CLI 参数集合完全相同（--identity/--host/--port/--storage-config/--account-storage/
+  --network-file/--settings-file/--listen-hosts/--events/--duration）。
+- DFS RPC 方法：我们是**超集**（我们 17 个，澎湃 7 个，澎湃无我们缺的方法）。
+- 广播报文对比：两者 AppData 结构一致；差异仅 `field(0x0a)`=kcp_port（49522/49523，版本不同）
+  与 `field(0x23)`=扩展 state_version（LE16，随 discovery-version 递增），**不是语义差异**。
+
+→ 结论：协议栈代码层面等价，差异只能在运行时行为。
+   待确认：DFS 通道的 `distributedfile.init` 是否被手机调用（我们日志长期 `initialized=false`）。
+
+## 08:10 收工状态（用户上班，今晚继续）
+- 已恢复用户可用状态：**澎湃备份运行中**（其 runtime 占用 49522），我们的实验实例已停。
+- 自研栈代码改动（均未部署，只在源码树 FnDepot/hyper）：
+  - `app/lyra-protocol/logical_control.py`：允许对端 auth key index 轮换（原实现直接判协议错误）
+  - `app/lyra-protocol/native_udp_server.py`：ValueError 时记录有界 traceback
+  - `app/lyra-protocol/dfs_rpc_service.py` + `dfs_runtime.py`：记录手机调用的 RPC 方法名
+  - `app/server/miconnect_publish.py`：新增（云端登记，--full 为 17 字段帧，默认 13 字段）
+  - `app/server/console.py`：登录成功后自动发布（publish_miconnect_storage）
+  - `tools/lyra-kcp.sh`：补 `--storage-config`/`--account-storage`（不带时 DFS 直接不可用）
+
+## 今晚续做（一条命令即可复现）
+```bash
+cd /vol2/1000/workspace/FnDepot/hyper
+sudo appcenter-cli stop pengpai.yueqihe                      # 先停，避免抢云端记录
+sudo env TRIM_APPDEST=$PWD/app TRIM_PKGVAR=/vol2/@appdata/mike-hyper \
+     LYRA_KCP_PORT=49522 bash tools/lyra-kcp.sh start        # 从源码树跑，补丁才生效
+sudo /usr/bin/python3 app/server/miconnect_publish.py --full --kcp-port 49522 --verify
+# 然后手机打开文件管理器，看 lyra-kcp.log 里 dfs_rpc_processed 的 method 字段
+```
+判定口径：手机是否调用 `distributedfile.init`（调了却失败 = 我们的应答有问题；压根不调 = 被手机系统服务拦住）。
+
+---
+
+# 2026-12-23 审核驳回记录（原文见 skill `fnos-app-audit` → references/rejections.md）
+
+## 澎湃互联 1.2.0-5 · rejected（rev_81dd08871a51e710，12-23 02:37 提交）
+审核原文：应用中心停止显示成功后，音箱推流子进程仍运行并监听 0.0.0.0:8099（TCP），两次启停均复现。
+
+已定位根因（未动手改）：
+- `app/server/console.py` 起推流子进程时用 `start_new_session=True`（= setsid），pid 写在
+  `/vol2/@appdata/mike-hyper/music/stream.pid`（`SPEAKER_PIDFILE`）。
+- `cmd/main` 的 `stop_all()` **完全没管 speaker**：只停 miplay_core / console / mike-hyper-core / lyra，
+  推流进程脱离进程组后无人回收 → 8099 一直监听。
+- 现场核对：`stream.pid`=3250570，`mh-speaker serve 8099` 仍在 `0.0.0.0:8099` 监听，且有个
+  `bash -c ... setsid ...` 的父壳（3250569，旧启动方式留下的），只按 pid 杀会漏。
+
+修法（待做）：
+1. `cmd/main` 新增 `stop_speaker()`：读 `$VAR_DIR/music/stream.pid` → `kill -TERM -<pid>`（整组）
+   → 兜底 `pkill -f 'mh-speaker serve'`（覆盖旧 bash 壳）→ 轮询 `ss -tln | grep :8099` 直到释放，超时 `kill -KILL`；
+2. `stop_all()` 里**先**停 speaker 再停 console（否则 console 退出前可能再拉起）；
+3. 停止完成后校验 8099 已释放，未释放则报错退出（让审核员看到"停不干净"变成可见失败）。
+
+## 待办 Vikunja 2.9.1-1 · rejected（rev_ed94b66181821deb，12-23 09:43 提交）
+1. x86 + ARM 两份 manifest 的 `os_min_version` 0.9.27 → **≥ 1.1.3100**（用了统一网关）
+2. 3456 端口默认只听 `127.0.0.1`，并把 `service.interface` 接进安装向导开关（默认关公网/IPv6）
+自查脚本：`~/.dsh/skills/fnos-app-audit/scripts/precheck_fpk.sh`（当前两个包都会报 os_min_version 不达标）
+
+## 文件管理（未完成，先记录不动）
+- 现状：`fileshare` 页有「授权目录 + 广播开关 + 云端注册管理」，上架包曾摘除导航
+- 用户 12-23 明确：这块没搞完，先记录，精力放在澎湃互联其他部分
+- 待补：具体缺口等用户给方向后再列
+
+## 2026-12-23 18:5x A1 已修并实测
+改动：`cmd/main` 新增 `stop_speaker()`（pidfile 整组 kill → `pkill -f mh-speaker` 兜底 → 轮询端口 → 超时 KILL），
+`stop_all()` 里**先**停 speaker；停止后端口未释放则 `stopped WITH ERROR` 并 `exit 1`。
+同步到 `/vol2/@appcenter/mike-hyper/cmd/main` 与 `/var/apps/mike-hyper/cmd/main`（两份副本）。
+
+实测（三停两启 + 一次负向）：
+- 手动 stop → 8099 释放、无 mh-speaker 残留 ✅
+- start → 8099 重新监听（新 pid）✅
+- 再 stop → 再次释放 ✅
+- `appcenter-cli stop mike-hyper`（真实停止路径）→ 日志 `speaker stopped (port 8099 released)` ✅
+- 负向：用 dummy 占住 8099 再 stop → `WARN` + `ERROR` + `stopped WITH ERROR`，rc=1 ✅
+
+## ⚠ 踩坑：手动起 console 会丢 TRIM_API_TOKEN
+用 `cmd/main start`（自己拼 env）起的 console **没有** `TRIM_API_TOKEN`，
+`/api/fileshare/info` 变成 `available:false, reason:"TRIM_API_TOKEN 未注入"` → 文件管理页看不到授权目录。
+必须用 `sudo appcenter-cli stop mike-hyper && sudo appcenter-cli start mike-hyper`，
+重启后 `/api/fileshare/info` 应为 `available:true, folders:["/vol2/1000/download"]`。
+
+## 2026-12-23 20:0x 备份后端迁移（设备在线/离线）
+手机文件管理器发现那条先放下（记录见 filemanager-decomp/NOTES.md），改为把备份后端对接过来。
+
+**新数据源（本应用自己的，不再依赖澎湃备份目录权限）**
+| 用途 | 路径 | 说明 |
+|---|---|---|
+| 在线/离线 | `$VAR_DIR/connection-status.json` | 本应用 lyra 栈（native_udp_server.py）每次连上手机就写，schema 与澎湃备份**完全一致**：`state/authenticated/devices[{id,name,model,marketName,osVersion,lastSeen,authenticated}]/transferPeers` |
+| 设置/历史 | `$VAR_DIR/backup-state.json` | 从澎湃备份 `application.json` 一次性迁移（settings/receiverEnabled/roots/devices/records），之后由本应用维护 |
+
+**判定规则**：`lastSeen` 在 `BACKUP_ONLINE_WINDOW`（默认 300s）内 **且** `authenticated=true` 才算在线；
+持久化的 `online` 字段一律按新鲜度重算（否则设备断开后页面一直显示在线）。
+
+**自动落历史**：`backup_info.remember_devices()`（30s 节流）把在线设备合并进 `backup-state.json` 的 devices[]，
+写回 `id/name/model/marketName/osVersion/lastSeen/online` —— 与澎湃备份的做法一致，这样断开后仍能显示「离线 · 最近时间」。
+踩过的坑：第一版忘了写 `id`，导致下次读不回来、离线设备直接消失。
+
+**实测**：`/api/backup/info` → `available=True state=True ret=3 recv=True`；
+Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；页面抽屉显示「● 在线」。
+
+## 2026-12-23 20:3x 回收站功能（迁移澎湃备份）
+备份页原来是**只读**的（只有 info/device/batch 三个 GET，一个刷新按钮），所以「回收站」根本没迁，连删除都没有。
+
+**新实现（与澎湃备份同名同结构）**
+- 落盘：`<设备目录>/.guicang-trash/<时间戳>__<批次>/payload` + `trash.json`（batch_id/deleted_at/size/files/source）
+- 后端（backup_info.py）：`list_trash()` / `trash_batch()` / `restore_trash()` / `purge_trash()` / `auto_purge_trash(days=7)`
+- 接口：`GET /api/backup/trash`、`POST /api/backup/trash {name,batch}`、`POST /api/backup/restore {name,trash_id}`、`POST /api/backup/purge {name,trash_id}`
+- 前端：抽屉里「移入回收站」按钮（对当前选中批次）+ 备份页底部「回收站」面板（恢复 / 彻底删除），缓存号 `?v=20261223t`
+- 保留期：`TRASH_KEEP_DAYS=7`，`auto_purge_trash()` 供后续定时调用
+
+**实测（假批次 99991231_000000 / 99991231_120000 全流程）**：移入 → 列表显示（含大小/文件数/时间）→ 恢复回 `.AllBackup` → 再移入 → 彻底删除，四步全绿；截图 `bkp-trash.png`。
+
+坑：新函数里写了 `_backup_base()`，真实函数名是 `_find_backup_root()` → 接口 500（Empty reply）。已改。
+
+## 2026-12-23 21:0x 备份后端「全迁」剩余四项
+| 项 | 实现 | 实测 |
+|---|---|---|
+| 自动清理（保留份数） | `enforce_retention()`：每设备只留最新 N 份，多的移入回收站；`POST /api/backup/cleanup` + 备份页「立即清理」 | `removed=0 keep=3`（各设备批次数未超限） |
+| 回收站过期清理 | `auto_purge_trash(days=7)`，维护线程每 120s 跑一次 | 空回收站 count=0 |
+| 批次校验徽标 | `verify_batch()` 逐文件 stat+可读性，结果写 `backup-state.json` 的 `records[]`；批次行显示「✓ 已校验 / ⚠ 校验异常」；`GET /api/backup/records` | K60 批次：`ok=True files=29 size=1.8GB bad=0` |
+| 操作日志 | `op_log()` 记 trash/restore/purge/retention/cleanup/verify/schedule，`opLog` 保留 200 条；`GET /api/backup/log` + 备份页「操作日志」 | 页面已显示 restore/trash/verify 记录 |
+| 定时备份 | `schedule_status()` + `run_scheduled()`：到点做本地维护（清理+回收站过期+校验）并记录；`POST /api/backup/schedule {force:true}` 可立即跑 | `enabled=false` 时返回 skipped |
+
+**限制（已写进接口 note）**：真正的「发起手机备份」需要手机端主动上报/提供 RPC，我们这边只有 `distributedfile.init` 一个 DFS 方法，没有 backup-trigger；所以到点只做本地维护并记录，UI 上明示。
+
+维护线程：`console.main()` 里 `_maintenance_loop` daemon，每 120s 调 `run_scheduled()` + `auto_purge_trash()`。
+
+⚠ 测试事故：UI 联调时「移入回收站」按钮作用在**当前选中批次**，误把 Pad 的真实批次 `20261214_193750` 移入回收站，随即恢复；已核对两台设备批次都在（K60 `20261214_183230`、Pad `20261214_193750`），回收站 count=0。
+
+## 2026-12-23 21:1x 跨设备恢复开关（迁移 restoreViewSource / restoreDevice）
+- 设置项：`settings.crossDeviceRestore`（默认 false），`GET/POST /api/backup/settings` 读写，白名单字段：crossDeviceRestore/retention/autoCleanup/autoVerify/scheduleEnabled/scheduleTime/displayName
+- 开关关闭时：`GET /api/backup/restore-sources` 直接拒绝（"跨设备恢复未开启"）
+- 开关打开时：列出**其它设备**的批次；`POST /api/backup/restore-cross {target,source,batch}` 用 `shutil.copytree` 复制到目标设备 `.AllBackup/`（复制不搬移，源数据保留；目标已存在同批次则拒绝）
+- UI：备份页「跨设备恢复」面板 + 开关按钮（已开启/已关闭）；设备抽屉里出现「从其它设备恢复」列表 + 每行「恢复到本机」
+- 实测：假批次 99991231_210000 从 Pad 复制到 K60 → `{"ok":true,"size_human":"6 B","files":1}`，随后清理；两台真实批次完好（K60 20261214_183230 / Pad 20261214_193750）
