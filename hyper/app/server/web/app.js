@@ -144,8 +144,7 @@ function renderChips() {
   // 否则用户点了开关看不到任何变化。
   const hc = s.hyperconnect || {};
   const hcOn = !!hc.running && hc.scope !== 'off';
-  $('#serviceChips').innerHTML = chip('控制台', s.web && s.web.running) +
-    chip('互传', hcOn) +
+  $('#serviceChips').innerHTML = chip('互传', hcOn) +
     chip('妙播', s.mixplay && s.mixplay.running) +
     chip('文件共享', FS_CHIP_ON) +
     chip('设备控制', s.remote && s.remote.running);

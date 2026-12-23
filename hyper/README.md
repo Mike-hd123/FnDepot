@@ -1,4 +1,4 @@
-# mike-hyper — 澎湃互联精简版（fnOS 原生应用）
+# mike-hyper — 澎湃互联（fnOS 原生应用）
 
 > 单入口精简应用；源码在 `/vol2/1000/workspace/FnDepot/mike-hyper`。改源码后同步运行时，不自动装、不自动提交开发者中心审核。
 

@@ -19,7 +19,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
 APP_NAME="mike-hyper"
-VERSION="1.2.0-6"
+VERSION="1.3.0-1"
 ARCH="${ARCH:-x86}"
 SIGN="${SIGN:-1}"
 MAIN_BIN="${MAIN_BIN:-mike-hyper-core}"

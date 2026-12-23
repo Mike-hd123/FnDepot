@@ -173,7 +173,7 @@ start_web() {
   RECEIVE_DIR="$RECEIVE_DIR" PORT="$PORT" APP_DIR="$APP_DIR" VAR_DIR="$VAR_DIR" \
     HC_SOCKET="$HC_SOCK" MIXPLAY_PORT="$MIXPLAY_PORT" MIXPLAY_CONF_DIR="${MIX_DIR}/config" \
     MIPLAY_ENGINE="$MIPLAY_ENGINE" \
-    VERSION="1.2.0-3" \
+    VERSION="1.3.0-1" \
     nohup "$PYTHON_BIN" "$WEB_PY" >> "$LOG_FILE" 2>&1 &
   echo $! > "$PID_WEB"
 }

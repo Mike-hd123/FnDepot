@@ -121,7 +121,7 @@ if ACCOUNT_SCOPE not in ACCOUNT_SCOPE_CHOICES:
         "1", "true", "yes", "on") else "same"
 MIXPLAY_PORT = os.environ.get("MIXPLAY_PORT", "18820")
 WEB_BIND = os.environ.get("WEB_BIND", "127.0.0.1")
-VERSION = os.environ.get("VERSION", "1.2.0-3")
+VERSION = os.environ.get("VERSION", "1.3.0-1")
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 ENV_FILE = os.path.join(VAR_DIR, "env")
 # 统一广播名：妙播与文件共享共用同一个值，默认取 NAS 设备名
@@ -2894,7 +2894,7 @@ def main():
     threading.Thread(target=_cloud_heartbeat_loop, name="cloud-heartbeat", daemon=True).start()
     srv = ThreadingHTTPServer((WEB_BIND, PORT), Handler)
     srv.daemon_threads = True
-    print("澎湃互联精简版 Web console listening %s:%d (receive_dir=%s)" % (WEB_BIND, PORT, RECEIVE_DIR),
+    print("澎湃互联 Web console listening %s:%d (receive_dir=%s)" % (WEB_BIND, PORT, RECEIVE_DIR),
           flush=True)
     try:
         srv.serve_forever(poll_interval=0.5)
