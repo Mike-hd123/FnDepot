@@ -495,6 +495,66 @@ def read_device_name():
     return default_device_name()
 
 
+CLOUD_HEARTBEAT_LOG = os.path.join(VAR_DIR, "cloud-heartbeat.log")
+CLOUD_HEARTBEAT_SEC = max(30, int(os.environ.get("MH_HEARTBEAT_SEC") or 90))
+CLOUD_HEARTBEAT_STATE = {"ok": None, "at": 0, "fails": 0, "skipped": ""}
+
+
+def local_ipv4():
+    """本机对外 IPv4（UDP connect 技巧，不发包）。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("192.168.5.1", 53))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return ""
+
+
+def _heartbeat_session():
+    return os.path.join(VAR_DIR, "hc-data/hyperconnect-continuity/session.json")
+
+
+def cloud_heartbeat_once():
+    """发一次云端在线心跳（= 重新 publish 设备记录），结果写 cloud-heartbeat.log。"""
+    if not os.path.isfile(_heartbeat_session()):
+        CLOUD_HEARTBEAT_STATE.update({"skipped": "未登录小米账号", "ok": None})
+        return False
+    out = cloud_registration("publish")
+    ok = bool(out.get("ok"))
+    line = "%s %s %s\n" % (time.strftime("%F %T"), "OK" if ok else "FAIL",
+                           str(out.get("error") or out.get("message") or "published")[:200])
+    try:
+        with open(CLOUD_HEARTBEAT_LOG, "a", encoding="utf-8") as f:
+            f.write(line)
+        # 只留最近 200 行，避免无限增长
+        try:
+            with open(CLOUD_HEARTBEAT_LOG, encoding="utf-8") as f:
+                lines = f.readlines()[-200:]
+            with open(CLOUD_HEARTBEAT_LOG, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    CLOUD_HEARTBEAT_STATE.update({"ok": ok, "at": int(time.time()),
+                                  "fails": 0 if ok else CLOUD_HEARTBEAT_STATE.get("fails", 0) + 1})
+    return ok
+
+
+def cloud_heartbeat_status():
+    out = dict(CLOUD_HEARTBEAT_STATE)
+    out["interval_sec"] = CLOUD_HEARTBEAT_SEC
+    try:
+        with open(CLOUD_HEARTBEAT_LOG, encoding="utf-8") as f:
+            out["last_line"] = f.readlines()[-1].strip() if True else ""
+    except OSError:
+        out["last_line"] = ""
+    return out
+
+
 def cloud_registration(action):
     """云端注册管理：status 只读查询 / publish 重新登记 / retire 注销（子进程，凭证不进日志）。"""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -516,6 +576,14 @@ def cloud_registration(action):
     if action == "publish":
         cmd = ["/usr/bin/python3", os.path.join(here, "miconnect_publish.py"),
                "--kcp-port", os.environ.get("LYRA_KCP_PORT", "49520")]
+        try:
+            name = (load_lyra_settings().get("settings") or {}).get("displayName") or default_device_name()
+            cmd += ["--name", str(name)]
+            ip = local_ipv4()
+            if ip:
+                cmd += ["--host", ip]
+        except Exception:
+            pass
     else:
         tool = os.path.join(here, "miconnect_retire.py")
         if not os.path.isfile(tool):
@@ -2396,7 +2464,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "level": level, "keep_days": days,
                                "levels": list(LOG_LEVELS), "keep_options": list(LOG_KEEP_DAYS)})
         if p == "/api/cloud-registration/status":
-            return self._json(cloud_registration("status"))
+            out = cloud_registration("status")
+            try:
+                out["heartbeat"] = cloud_heartbeat_status()
+            except Exception:
+                pass
+            return self._json(out)
         if p == "/api/cloud-registration/devices":
             return self._json(cloud_registration("list"))
         if p == "/api/fileshare/info":
@@ -2804,6 +2877,20 @@ def main():
             time.sleep(120)
 
     threading.Thread(target=_maintenance_loop, name="backup-maintenance", daemon=True).start()
+
+    def _cloud_heartbeat_loop():
+        time.sleep(15)                      # 等运行时与会话就绪
+        while True:
+            try:
+                ok = cloud_heartbeat_once()
+            except Exception as e:
+                ok = False
+                CLOUD_HEARTBEAT_STATE["fails"] = CLOUD_HEARTBEAT_STATE.get("fails", 0) + 1
+            # 连续失败退避到 5 分钟，成功回到正常间隔
+            delay = CLOUD_HEARTBEAT_SEC if ok or CLOUD_HEARTBEAT_STATE.get("fails", 0) < 3 else 300
+            time.sleep(delay)
+
+    threading.Thread(target=_cloud_heartbeat_loop, name="cloud-heartbeat", daemon=True).start()
     srv = ThreadingHTTPServer((WEB_BIND, PORT), Handler)
     srv.daemon_threads = True
     print("澎湃互联精简版 Web console listening %s:%d (receive_dir=%s)" % (WEB_BIND, PORT, RECEIVE_DIR),
