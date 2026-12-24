@@ -29,7 +29,13 @@ PY
 )
 [ -n "$ROOT" ] || { log "storage 配置里没有 localRoot"; exit 0; }
 
+ACCOUNT=$(python3 - "$STORAGE" <<'INNER' 2>/dev/null
+import json,sys
+print(json.load(open(sys.argv[1])).get("accountFolder",""))
+INNER
+)
 DEVICES="$ROOT/device"
+[ -n "$ACCOUNT" ] && DEVICES="$ROOT/$ACCOUNT/device"
 [ -d "$DEVICES" ] || DEVICES="$ROOT/guicang-devices"
 [ -d "$DEVICES" ] || DEVICES="$ROOT/.guicang-devices"
 [ -d "$DEVICES" ] || { log "设备目录不存在：$DEVICES"; exit 0; }

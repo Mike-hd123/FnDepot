@@ -44,7 +44,7 @@ class ManagedStorage:
         config = json.loads(path.read_text(encoding='utf-8'))
         if config.pop('accountKey', None) != account_key:
             raise ValueError('File service belongs to another account')
-        expected = {'user', 'password', 'port', 'share', 'directory', 'localRoot'}
+        expected = {'user', 'password', 'port', 'share', 'directory', 'localRoot', 'accountFolder'}
         if set(config) - {'enabled'} != expected or config.get('enabled', True) is not True:
             raise ValueError('Invalid storage configuration fields')
         self.user = config['user']
@@ -66,6 +66,21 @@ class ManagedStorage:
             raise ValueError('Invalid dedicated storage root')
         if not self.root.is_absolute() or not self.root.is_dir() or self.root.resolve() != self.root:
             raise ValueError('Invalid local storage directory')
+        # 软隔离布局：localRoot 是公共容器，DFS 根固定 /XiaomiStorage/backups，
+        # 实际落盘在 <容器>/<账号目录>/device/...；切换账号只改配置，手机侧路径不变。
+        folder = str(config.get('accountFolder') or '').strip()
+        if folder and not re.fullmatch(r'小米账号-\d{4}-[0-9a-f]{8,64}', folder):
+            raise ValueError('Invalid backup account folder')
+        self.account_folder = folder
+        self.container = self.root
+        if folder:
+            self.root = self.container / folder
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise ValueError('Backup account directory unavailable')
+        self.devices_parent = self.root
+        self.devices_root = self.root / DEVICE_ROOTS
         self.dfs_root = '/' + self.share + '/' + self.directory
         # Read-only check against the same independent SMB endpoint advertised to
         # the phone. No administrator password or global SMB configuration is used.
@@ -86,7 +101,7 @@ class ManagedStorage:
     def device_root(self, device_id, market_name=None):
         if not isinstance(device_id, str) or not DEVICE_ID.fullmatch(device_id):
             raise ValueError('Invalid backup device ID')
-        parent = self.root / DEVICE_ROOTS
+        parent = self.devices_root
         if parent.resolve() != parent:
             raise ValueError('Invalid backup device directory')
         try:
@@ -129,7 +144,7 @@ class ManagedStorage:
     def active_restore_root(self, device_id):
         if not isinstance(device_id, str) or not DEVICE_ID.fullmatch(device_id):
             raise ValueError('Invalid backup device ID')
-        share = self.root / RESTORE_ROOTS
+        share = self.devices_parent / RESTORE_ROOTS
         pointer = share / 'active.json'
         try:
             info = pointer.lstat()
@@ -198,7 +213,7 @@ class ManagedStorage:
         parts = target.relative_to(scope).parts
         if restore is not None:
             # Samba uses the mount as its share root, with the original DFS path inside it.
-            target = restore.joinpath(self.directory, restore.relative_to(self.root), *parts)
+            target = restore.joinpath(self.directory, restore.relative_to(self.devices_parent), *parts)
         resolved = target.resolve(strict=False)
         if resolved != target:
             # 软链：只有解析后仍在本应用根内、或落在系统授权目录内才放行

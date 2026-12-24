@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# lyra-accounts.sh — 多账号同时在线（轻量）：为主账号之外的已启用账号各起
+#   native_udp_server.py + mdns_advertiser.py 一对轻量进程。
+# 共用 mike-hyper-core、系统 smbd（共享根 /vol2/1000/hyper）与证书，
+# 仅按账号区分 account-uid.json / storage 配置 / KCP 端口 / mDNS 实例名。
+# 用法: bash tools/lyra-accounts.sh start|stop|status
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="${TRIM_APPDEST:-/vol2/@appcenter/mike-hyper}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/mike-hyper/var}"
+PROTO="${APP_DIR}/lyra-protocol"
+PYLIBS="${APP_DIR}/pylibs"
+MAIN_IDENTITY="${VAR_DIR}/lyra-identity"
+MAIN_STORAGE="${VAR_DIR}/lyra-storage.json"
+ACCOUNTS_JSON="${VAR_DIR}/backup-accounts.json"
+PY_BIN="/usr/local/bin/python3.12"
+[ -x "$PY_BIN" ] || PY_BIN="/var/apps/python312/target/bin/python3"
+KCP_HOST="${LYRA_KCP_HOST:-192.168.5.2}"
+KCP_PORT="${LYRA_KCP_PORT:-49520}"
+
+RUN_UID="$(id -u mike-hyper 2>/dev/null || echo 887)"
+RUN_GID="$(id -g mike-hyper 2>/dev/null || echo 901)"
+if [ "$(id -u)" = "$RUN_UID" ]; then
+  PRIV=()
+elif command -v setpriv >/dev/null 2>&1; then
+  PRIV=(setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --init-groups)
+else
+  PRIV=(sudo -n -u mike-hyper --)
+fi
+
+# 输出：key|uid|folder|multi_enabled ，只列有留档 session 且启用同时在线的账号
+list_accounts() {
+  [ -f "$ACCOUNTS_JSON" ] || return 0
+  "$PY_BIN" - "$ACCOUNTS_JSON" "$VAR_DIR/backup-accounts" <<'PY'
+import json, os, sys
+cfg, sdir = sys.argv[1], sys.argv[2]
+try:
+    items = json.load(open(cfg, encoding='utf-8')).get('accounts') or []
+except Exception:
+    items = []
+for a in items:
+    key = str(a.get('accountKey') or '')
+    uid = str(a.get('uid') or '')
+    folder = str(a.get('folder') or '')
+    if not (key and uid.isdigit() and folder):
+        continue
+    if not os.path.isfile(os.path.join(sdir, key, 'session.json')):
+        continue
+    if not a.get('multiEnabled'):
+        continue
+    print('|'.join((key, uid, folder)))
+PY
+}
+
+prepare_account() {
+  local key="$1" uid="$2" folder="$3" short="${key:0:8}"
+  local dir="$VAR_DIR/accounts/$short"
+  local ident="$dir/identity"
+  mkdir -p "$ident"
+  for f in "$MAIN_IDENTITY"/*; do
+    local b; b="$(basename "$f")"
+    case "$b" in
+      account-uid.json) printf '{"account_uid": "%s"}\n' "$uid" > "$ident/$b" ;;
+      discovery-version.json) [ -f "$ident/$b" ] || cp "$f" "$ident/$b" ;;
+      *) [ -e "$ident/$b" ] || ln -s "$f" "$ident/$b" ;;
+    esac
+  done
+  "$PY_BIN" - "$MAIN_STORAGE" "$dir/lyra-storage.json" "$folder" "$key" <<'PY'
+import json, os, sys
+src, dst, folder, key = sys.argv[1:5]
+d = json.load(open(src, encoding='utf-8'))
+d['accountFolder'] = folder
+d['accountKey'] = key
+d['localRoot'] = '/vol2/1000/hyper'
+d['directory'] = 'backups'
+tmp = dst + '.tmp'
+with open(tmp, 'w', encoding='utf-8') as fh:
+    json.dump(d, fh, ensure_ascii=False, indent=1)
+os.replace(tmp, dst)
+os.chmod(dst, 0o600)
+PY
+  chown -R mike-hyper:mike-hyper "$dir"
+  chmod 700 "$dir" "$ident"
+}
+
+alive() { local p="$1"; [ -f "$p" ] && kill -0 "$(cat "$p" 2>/dev/null)" 2>/dev/null; }
+
+start_one() {
+  local key="$1" uid="$2" folder="$3" port="$4"
+  local dir="$VAR_DIR/accounts/${key:0:8}"
+  local ident="$dir/identity"
+  prepare_account "$key" "$uid" "$folder"
+  if ! alive "$dir/kcp.pid"; then
+    nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/mdns_advertiser.py" \
+      --host "$KCP_HOST" --identity "$ident" --kcp-port "$port" --duration 0 \
+      >> "$dir/mdns.log" 2>&1 &
+    echo $! > "$dir/mdns.pid"
+    nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/native_udp_server.py" \
+      --identity "$ident" --host "$KCP_HOST" --port "$port" --duration 0 \
+      --events "$dir/events.jsonl" --storage-config "$dir/lyra-storage.json" --account-storage \
+      >> "$dir/kcp.log" 2>&1 &
+    echo $! > "$dir/kcp.pid"
+    echo "started ${folder:0:12}.. port=$port"
+  fi
+}
+
+stop_one() {
+  local key="$1" dir="$VAR_DIR/accounts/$key"
+  for p in "$dir/kcp.pid" "$dir/mdns.pid"; do
+    if alive "$p"; then kill "$(cat "$p")" 2>/dev/null || true; fi
+    rm -f "$p"
+  done
+}
+
+case "${1:-}" in
+  start)
+    i=1
+    while IFS='|' read -r key uid folder; do
+      [ -n "$key" ] || continue
+      start_one "$key" "$uid" "$folder" "$((KCP_PORT + i))"
+      i=$((i + 1))
+    done < <(list_accounts)
+    ;;
+  stop)
+    for d in "$VAR_DIR"/accounts/*/; do
+      [ -d "$d" ] || continue
+      stop_one "$(basename "$d")"
+    done
+    ;;
+  status)
+    i=1
+    while IFS='|' read -r key uid folder; do
+      [ -n "$key" ] || continue
+      d="$VAR_DIR/accounts/${key:0:8}"
+      echo "$folder port=$((KCP_PORT + i)) kcp=$(alive "$d/kcp.pid" && echo up || echo down) mdns=$(alive "$d/mdns.pid" && echo up || echo down)"
+      i=$((i + 1))
+    done < <(list_accounts)
+    ;;
+  *) echo "用法: $0 start|stop|status" >&2; exit 1 ;;
+esac

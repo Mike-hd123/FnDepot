@@ -107,6 +107,7 @@ PID_MPY_CORE="${VAR_DIR}/mixplay-core.pid"
 # 自研 Lyra 子服务：KCP 握手 + SMB 文件服务（广播沿用现有 rust-bridge，不单独起）
 LYRA_ENABLE="${LYRA_ENABLE:-1}"
 LYRA_KCP_SH="${APP_DIR}/tools/lyra-kcp.sh"
+LYRA_ACCOUNTS_SH="${APP_DIR}/tools/lyra-accounts.sh"
 LYRA_SMB_SH="${APP_DIR}/tools/lyra-smb.sh"
 LOG_MPY_CORE="${VAR_DIR}/mixplay-core.log"
 
@@ -271,6 +272,10 @@ start_lyra() {
   else
     log "WARN: 缺少 lyra-kcp.sh（${LYRA_KCP_SH}），跳过"
   fi
+  if [ -x "$LYRA_ACCOUNTS_SH" ]; then
+    log "start lyra-accounts subservices"
+    "$LYRA_ACCOUNTS_SH" start >> "$LOG_FILE" 2>&1 || log "WARN: lyra-accounts 启动失败"
+  fi
   if [ -x "$LYRA_SMB_SH" ]; then
     log "start lyra-smb subservice"
     "$LYRA_SMB_SH" start >> "$LOG_FILE" 2>&1 || log "WARN: lyra-smb 启动失败（看 lyra-smb.log）"
@@ -280,6 +285,7 @@ start_lyra() {
 }
 
 stop_lyra() {
+  [ -x "$LYRA_ACCOUNTS_SH" ] && "$LYRA_ACCOUNTS_SH" stop >> "$LOG_FILE" 2>&1 || true
   [ -x "$LYRA_KCP_SH" ] && "$LYRA_KCP_SH" stop >> "$LOG_FILE" 2>&1 || true
   [ -x "$LYRA_SMB_SH" ] && "$LYRA_SMB_SH" stop >> "$LOG_FILE" 2>&1 || true
 }

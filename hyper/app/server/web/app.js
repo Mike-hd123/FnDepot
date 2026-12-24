@@ -1053,7 +1053,20 @@ async function loadBackupAccounts() {
     (x.current ? '<span class="bkp-online">● 当前登录</span>' : '') +
     '<p>首次 ' + esc(x.firstAt || '—') + ' · 最近 ' + esc(x.lastAt || '—') +
     ' · 登录 ' + (x.count || 0) + ' 次</p>' +
+    (x.active ? '<p class="ok">● 主账号（主实例，DFS 根 /XiaomiStorage/backups）</p>' : '') +
+    (x.active ? '' :
+      '<button class="ghost" data-multi="' + esc(x.accountKey) + '" data-on="' + (x.multiEnabled ? '0' : '1') + '">' +
+        (x.multiEnabled ? '停用同时在线' : '启用同时在线') + '</button>') +
     '<button class="ghost" data-rm="' + esc(x.accountKey) + '">删除记录</button></div>').join('');
+  box.querySelectorAll('[data-multi]').forEach((b) => b.addEventListener('click', async () => {
+    const on = b.dataset.on === '1';
+    b.disabled = true;
+    const rr = await api('/api/backup/accounts', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: on ? 'enable_multi' : 'disable_multi', accountKey: b.dataset.multi})});
+    toast(rr.ok ? (rr.message || '已处理') : ('失败：' + (rr.error || '未知错误')), !rr.ok);
+    loadBackupAccounts();
+  }));
   box.querySelectorAll('[data-rm]').forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('删除这条账号记录？（不影响当前登录状态）')) return;
     const rr = await api('/api/backup/accounts', {method: 'POST',

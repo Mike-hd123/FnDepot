@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261224b">
+<link rel="stylesheet" href="style.css?v=20261224f">
 </head>
 <body>
 <div class="app">
@@ -220,7 +220,7 @@
           <img id="bkpQrImg" alt="小米账号二维码" width="180" height="180">
           <p id="bkpQrHint">用小米手机扫码并在手机上确认</p>
         </div>
-        <p class="note">当前只登记账号身份与登录时间；副账号的独立 SMB 端点与投影规则尚未启用。</p>
+        <p class="note">软隔离：所有账号共用同一个 SMB 共享根 <code>/vol2/1000/hyper</code>，设备目录为 <code>&lt;账号目录&gt;/device/&lt;设备&gt;</code>；DFS 根固定 <code>/XiaomiStorage/backups</code>，切换账号只改配置、手机侧路径不变。主账号未登录时其它账号目录降为只读。</p>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>已备份的设备</h3>
@@ -384,6 +384,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261224b"></script>
+<script type="module" src="app.js?v=20261224f"></script>
 </body>
 </html>
