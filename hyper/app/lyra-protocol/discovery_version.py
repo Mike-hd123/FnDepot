@@ -6,12 +6,20 @@ import tempfile
 
 
 def _identity_dir(root):
-    """身份目录：兼容 <root>/identity 与直接把身份目录当 root 传进来两种布局。"""
+    """定位身份目录。
+
+    三种布局都要兼容：
+      1) 直接把身份目录当 root 传进来（root 自己有 discovery-version.json）；
+      2) <root>/identity（历史上的目录名）；
+      3) <root>/lyra-identity（本应用实际使用的目录名）。
+    只认 1)+2) 时，DFS 每次发布存储都抛 FileNotFoundError → 手机侧
+    dfs_configuration_rejected 每秒一条，版本号永远不前进。
+    """
     root = Path(root)
-    for candidate in (root / 'identity', root):
+    for candidate in (root, root / 'identity', root / 'lyra-identity'):
         if (candidate / 'discovery-version.json').is_file():
             return candidate
-    return root / 'identity'
+    return root / 'lyra-identity'
 
 
 def advance_discovery_version(root):

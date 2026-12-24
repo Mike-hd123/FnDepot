@@ -1029,13 +1029,21 @@ $('#accountLogout').addEventListener('click', async () => {
   await loadAccount(); await loadDevices();
 });
 
-// ===== 备份账号登记（测试用）=====
+// ===== 备份账号登记与同时在线 =====
 let bkpQrTimer = null;
 function stopBkpQr() {
   if (bkpQrTimer) { clearTimeout(bkpQrTimer); bkpQrTimer = null; }
   const panel = document.getElementById('bkpQrPanel');
   if (panel) panel.classList.add('hidden');
 }
+// 账号卡上显示「这个账号下有几台设备有备份」
+function acctDeviceCount(folder) {
+  const mine = (bkDevices || []).filter((d) => (d.account_folder || '') === (folder || ''));
+  const backed = mine.filter((d) => d.has_backup).length;
+  if (!mine.length) return '这个账号下还没有备份设备';
+  return '这个账号下 ' + mine.length + ' 台设备' + (backed ? ' · ' + backed + ' 台有备份' : '');
+}
+
 async function loadBackupAccounts() {
   const box = document.getElementById('bkpAccounts');
   if (!box) return;
@@ -1049,12 +1057,19 @@ async function loadBackupAccounts() {
     return;
   }
   box.innerHTML = items.map((x) =>
-    '<div class="bkp-acct"><b>' + esc(x.displayName || ('尾号 ' + (x.uidLast4 || '----'))) + '</b>' +
+    '<div class="bkp-acct is-clickable' + (bkFilterAccount && bkFilterAccount === x.folder ? ' is-active' : '') +
+    '" data-filter="' + esc(x.folder || '') + '"><b>' + esc(x.displayName || ('尾号 ' + (x.uidLast4 || '----'))) + '</b>' +
     '<span class="bkp-tag">' + esc(x.folder || '') + '</span>' +
     (x.current ? '<span class="bkp-online">● 当前登录</span>' : '') +
     '<p>首次 ' + esc(x.firstAt || '—') + ' · 最近 ' + esc(x.lastAt || '—') +
     ' · 登录 ' + (x.count || 0) + ' 次</p>' +
+    '<span class="acct-count">' + acctDeviceCount(x.folder) + '</span>' +
     (x.active ? '<p class="ok">● 主账号（主实例，DFS 根 /XiaomiStorage/backups）</p>' : '') +
+    (x.multiEnabled && x.subservice ?
+      '<p class="' + (x.subservice.kcp && x.subservice.mdns ? 'ok' : 'warn') + '">' +
+        '● 同时在线' + (x.kcpPort ? '（端口 ' + x.kcpPort + '）' : '') +
+        ' · KCP ' + (x.subservice.kcp ? '运行中' : '未运行') +
+        ' · 广播 ' + (x.subservice.mdns ? '运行中' : '未运行') + '</p>' : '') +
     (x.active ? '' :
       '<button class="ghost" data-multi="' + esc(x.accountKey) + '" data-on="' + (x.multiEnabled ? '0' : '1') + '">' +
         (x.multiEnabled ? '停用同时在线' : '启用同时在线') + '</button>') +
@@ -1075,6 +1090,16 @@ async function loadBackupAccounts() {
       body: JSON.stringify({action: 'remove', accountKey: b.dataset.rm})});
     toast(rr.ok ? '已删除记录' : ('删除失败：' + (rr.error || '未知错误')), !rr.ok);
     loadBackupAccounts();
+  }));
+  // 点账号卡 = 只看这个账号的设备（纯前端过滤，不切备份根、不动登录状态）
+  box.querySelectorAll('[data-filter]').forEach((el) => el.addEventListener('click', (ev) => {
+    if (ev.target.closest('button')) return;   // 卡里的按钮自己处理
+    const folder = el.dataset.filter || '';
+    bkFilterAccount = (bkFilterAccount === folder) ? '' : folder;   // 再点一次取消
+    bkpRenderGrid();
+    loadBackupAccounts();
+    const grid = document.getElementById('bkpDeviceGrid');
+    if (grid && bkFilterAccount) grid.scrollIntoView({block: 'nearest'});
   }));
 }
 async function syncBackupAccount() {
@@ -1244,6 +1269,8 @@ async function loadBackupInfo() {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   const r = await api('/api/backup/info');
   bkDevices = r.devices || [];
+  // 账号卡里要列「这个账号下的设备」，设备列表晚到时补渲染一次
+  if (document.getElementById('bkpAccounts')) loadBackupAccounts();
   set('bkpRecvHint', r.receiver_enabled === null ? '接收服务状态未知'
     : (r.receiver_enabled ? (r.receiver_paused ? '接收服务已暂停' : '接收服务运行中') : '接收服务已停用'));
   set('bkpTotalSize', r.total_size_human || '0 B');
@@ -1279,11 +1306,40 @@ async function loadBackupInfo() {
     box.innerHTML = '<div class="empty">暂无数据<br><span style="font-size:12px">可在「文件管理」页点「选择并授权目录」把备份根目录授权给本应用</span></div>';
     return;
   }
+  bkpRenderGrid();
+}
+
+// 账号过滤：点上面的账号卡只筛下面的设备列表，不动备份根/存储配置。
+let bkFilterAccount = "";
+function bkpRenderGrid() {
+  const box = document.getElementById('bkpDeviceGrid');
+  if (!box) return;
+  const bar = document.getElementById('bkpFilterBar');
+  const list = bkFilterAccount
+    ? bkDevices.filter((d) => (d.account_folder || '') === bkFilterAccount)
+    : bkDevices;
+  if (bar) {
+    if (bkFilterAccount) {
+      const n = list.filter((d) => d.has_backup).length;
+      bar.hidden = false;
+      bar.innerHTML = '<span>只看 <b>' + esc(bkFilterAccount.replace(/^小米账号-/, '')) +
+        '</b> · ' + n + ' 台设备</span><button type="button" class="ghost" id="bkpFilterClear">显示全部账号</button>';
+      const c = document.getElementById('bkpFilterClear');
+      if (c) c.addEventListener('click', () => { bkFilterAccount = ""; bkpRenderGrid(); });
+    } else {
+      bar.hidden = true;
+      bar.innerHTML = '';
+    }
+  }
   if (!bkDevices.length) {
     box.innerHTML = '<div class="empty">还没有设备备份过</div>';
     return;
   }
-  box.innerHTML = bkDevices.map((d) => {
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">这个账号下还没有备份过的设备</div>';
+    return;
+  }
+  box.innerHTML = list.map((d) => {
     const parts = String(d.name).split('--');
     const model = parts[0] || d.name;
     const did = parts[1] || '';
@@ -1304,20 +1360,8 @@ async function loadBackupInfo() {
       '</span><span class="bkp-dev-arrow">›</span></button>';
   }).join('');
   box.querySelectorAll('.bkp-dev').forEach((el) => el.addEventListener('click', async () => {
-    const acc = el.dataset.account || '';
-    if (acc && bkActiveFolder && acc !== bkActiveFolder) {
-      const list = await api('/api/backup/accounts');
-      const item = (list.accounts || []).find((x) => x.folder === acc);
-      if (item) {
-        const rr = await api('/api/backup/accounts', {method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({action: 'activate', accountKey: item.accountKey})});
-        toast(rr.ok ? ('已切换到 ' + acc + '（重启应用后备份服务生效）') : ('切换失败：' + (rr.error || '未知')), !rr.ok);
-        bkActiveFolder = acc;
-        loadBackupAccounts();
-      }
-    }
-    bkpOpenDrawer(el.dataset.name, acc);
+    // 切账号只是「看哪个账号的数据」，不动备份根/存储配置。
+    bkpOpenDrawer(el.dataset.name, el.dataset.account || '');
   }));
 }
 
@@ -1368,6 +1412,7 @@ async function loadBackupDevice(name, account="") {
   const row = (dt, dd) => '<div><dt>' + dt + '</dt><dd>' + dd + '</dd></div>';
   meta.innerHTML =
     row('在线状态', statusLabel) +
+    (account ? row('所属账号', esc(account)) : '') +
     row('设备目录', esc(r.name)) +
     row('总占用', esc(r.size_human) + ' · ' + r.files + ' 个文件') +
     row('备份批次', rows.length + ' 份');

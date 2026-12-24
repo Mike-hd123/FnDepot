@@ -29,16 +29,19 @@ else
   PRIV=(sudo -n -u mike-hyper --)
 fi
 
-# 输出：key|uid|folder|multi_enabled ，只列有留档 session 且启用同时在线的账号
+# 输出：key|uid|folder|port ，只列有留档 session 且启用同时在线的账号。
+# 端口优先取登记时分配并落盘的 kcpPort（console 心跳按同一端口发布），
+# 缺失时按序号 base+index 兜底，保证 start/status 与云端记录一致。
 list_accounts() {
   [ -f "$ACCOUNTS_JSON" ] || return 0
-  "$PY_BIN" - "$ACCOUNTS_JSON" "$VAR_DIR/backup-accounts" <<'PY'
+  "$PY_BIN" - "$ACCOUNTS_JSON" "$VAR_DIR/backup-accounts" "$KCP_PORT" <<'PY'
 import json, os, sys
-cfg, sdir = sys.argv[1], sys.argv[2]
+cfg, sdir, base = sys.argv[1], sys.argv[2], int(sys.argv[3])
 try:
     items = json.load(open(cfg, encoding='utf-8')).get('accounts') or []
 except Exception:
     items = []
+idx = 0
 for a in items:
     key = str(a.get('accountKey') or '')
     uid = str(a.get('uid') or '')
@@ -49,12 +52,21 @@ for a in items:
         continue
     if not a.get('multiEnabled'):
         continue
-    print('|'.join((key, uid, folder)))
+    idx += 1
+    try:
+        port = int(a.get('kcpPort') or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not 1024 < port < 65536:
+        port = base + idx
+    print('|'.join((key, uid, folder, str(port))))
 PY
 }
 
 prepare_account() {
-  local key="$1" uid="$2" folder="$3" short="${key:0:8}"
+  # 同上：同一句 local 里不能引用前一个变量（展开发生在赋值之前 + set -u）
+  local key="$1" uid="$2" folder="$3"
+  local short="${key:0:8}"
   local dir="$VAR_DIR/accounts/$short"
   local ident="$dir/identity"
   mkdir -p "$ident"
@@ -106,20 +118,28 @@ start_one() {
 }
 
 stop_one() {
-  local key="$1" dir="$VAR_DIR/accounts/$key"
+  # 必须拆成两句：`local a="$1" b="...$a"` 里 $a 在赋值前就展开，
+  # 配合 set -u 会直接 "unbound variable" → 停不掉进程（旧账号一直占着端口）。
+  local key="$1"
+  local dir="$VAR_DIR/accounts/$key"
   for p in "$dir/kcp.pid" "$dir/mdns.pid"; do
     if alive "$p"; then kill "$(cat "$p")" 2>/dev/null || true; fi
     rm -f "$p"
   done
 }
 
+# 停单个账号（按 accountKey 前 8 位）。UI 停用某个账号时不能把别的账号一起停掉。
+stop_key() {
+  local key="$1"
+  [ -n "$key" ] || return 1
+  stop_one "${key:0:8}"
+}
+
 case "${1:-}" in
   start)
-    i=1
-    while IFS='|' read -r key uid folder; do
+    while IFS='|' read -r key uid folder port; do
       [ -n "$key" ] || continue
-      start_one "$key" "$uid" "$folder" "$((KCP_PORT + i))"
-      i=$((i + 1))
+      start_one "$key" "$uid" "$folder" "$port"
     done < <(list_accounts)
     ;;
   stop)
@@ -128,13 +148,14 @@ case "${1:-}" in
       stop_one "$(basename "$d")"
     done
     ;;
+  stop-account)
+    stop_key "${2:-}"
+    ;;
   status)
-    i=1
-    while IFS='|' read -r key uid folder; do
+    while IFS='|' read -r key uid folder port; do
       [ -n "$key" ] || continue
       d="$VAR_DIR/accounts/${key:0:8}"
-      echo "$folder port=$((KCP_PORT + i)) kcp=$(alive "$d/kcp.pid" && echo up || echo down) mdns=$(alive "$d/mdns.pid" && echo up || echo down)"
-      i=$((i + 1))
+      echo "$folder port=$port kcp=$(alive "$d/kcp.pid" && echo up || echo down) mdns=$(alive "$d/mdns.pid" && echo up || echo down)"
     done < <(list_accounts)
     ;;
   *) echo "用法: $0 start|stop|status" >&2; exit 1 ;;

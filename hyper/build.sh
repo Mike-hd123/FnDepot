@@ -112,6 +112,24 @@ cp -a app/. "$STAGING/app/"
 cp -a cmd config wizard manifest "$STAGING/"
 rm -f "$STAGING/wizard/install"
 
+# ---- 2.0 tools/ 必须进包 ----
+# cmd/main 直接调 ${APP_DIR}/tools/lyra-kcp.sh、lyra-accounts.sh、lyra-smb.sh 等；
+# 漏了 tools/ 时启动脚本只打一行 WARN 就跳过，文件共享/备份/多账号全部静默不工作。
+# 历史上这个目录是手工拷到运行时的，所以「本机跑得好好的、重装就坏」。
+# 注意：fnpack 只打白名单顶层条目（app.tgz / cmd / config / manifest / wizard ...），
+# 顶层自建目录会被丢掉。所以 tools/ 放进 app/ 内（app.tgz 解到 APPDEST 根，
+# app/tools → ${APP_DIR}/tools，正是 cmd/main 期望的位置）。
+[ -d tools ] || die "缺 tools/ 目录：lyra-* 子服务脚本与排障工具都在这里，必须进包"
+mkdir -p "$STAGING/app/tools"
+for f in tools/lyra-*.sh tools/lyra-*.py tools/mdns-verify.py \
+         tools/miplay-advert.sh tools/miplay-advert-meopro1.py \
+         tools/migrate-pengpai-data.sh tools/relay-probe.sh; do
+  [ -f "$f" ] && cp -a "$f" "$STAGING/app/tools/"
+done
+chmod +x "$STAGING/app/tools"/*.sh 2>/dev/null || true
+find "$STAGING/app/tools" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+echo "   app/tools/: $(ls "$STAGING/app/tools" | wc -l) 个文件"
+
 # ---- 2.1 剔除第三方专有发行版 ----
 # 商店审核要求：包内不得携带需书面授权方可再分发的模块。
 # MiPlay 内核改为 app/miplay_core（自研）+ app/bin/miplay-rust-bridge（自研）
@@ -197,6 +215,14 @@ case "$INNER_LIST" in
   *pylibs/miservice*) echo "✅ 开源依赖 pylibs 在包内" ;;
   *) die "缺开源依赖目录 pylibs（miservice 未找到）" ;;
 esac
+# tools/ 在 app.tgz 内（解到 APPDEST 根 = ${APP_DIR}/tools）：缺了文件共享/备份会静默不工作
+for _t in tools/lyra-kcp.sh tools/lyra-accounts.sh tools/lyra-smb.sh tools/lyra-link.sh; do
+  case "$INNER_LIST" in
+    *"$_t"*) ;;
+    *) die "缺 $_t（cmd/main 依赖它，缺了文件共享/备份会静默跳过）" ;;
+  esac
+done
+echo "✅ app.tgz 内 tools/ 子服务脚本齐全"
 printf '%s\n' "$MANIFEST_IN" | grep -E "^(version|appname|maintainer|distributor)" || true
 echo "$MANIFEST_IN" | grep -Eq "^version[[:space:]]+=[[:space:]]+${VERSION}[[:space:]]*$" \
   && echo "✅ 包内版本 = ${VERSION}" || die "包内版本与 ${VERSION} 不符"

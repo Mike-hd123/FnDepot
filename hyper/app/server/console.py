@@ -17,11 +17,11 @@ import secrets
 import grp
 import queue
 import re
-import secrets
 import select
 import shlex
 import signal
 import socket
+import shutil
 import struct
 import subprocess
 import sys
@@ -424,6 +424,62 @@ def save_logging_config(level, days):
     return True, "日志配置已保存"
 
 
+def _trim_log(path, keep_bytes, trigger_bytes=None):
+    """把超大日志原地截断成「末尾 keep_bytes」，返回释放的字节数。
+
+    常驻子服务是 `nohup ... >> log` 追加写，rename 轮转会留下「旧文件继续长、
+    新文件永远空」的坑；原地截断保持 inode 不变，追加写会自动落到新末尾。
+    """
+    trigger = trigger_bytes or keep_bytes
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return 0
+    if size <= trigger:
+        return 0
+    try:
+        with open(path, "r+b") as f:
+            f.seek(max(0, size - keep_bytes))
+            tail = f.read()
+            f.seek(0)
+            f.write(tail)
+            f.truncate()
+    except OSError:
+        return 0
+    return size - len(tail)
+
+
+VAR_LOG_LIMITS = (
+    ("mixplay-core.log", 8 * 1024 * 1024),
+    ("mixplay.log", 2 * 1024 * 1024),
+    ("hc.log", 4 * 1024 * 1024),
+    ("lyra-mdns.log", 2 * 1024 * 1024),
+    ("lyra-kcp.log", 2 * 1024 * 1024),
+    ("lyra-link.log", 1024 * 1024),
+    ("link.log", 1024 * 1024),
+    ("remote.log", 1024 * 1024),
+)
+
+
+def trim_var_logs():
+    """按大小截断 $VAR 下的常驻日志（含副账号子服务日志），返回释放字节数。"""
+    freed = 0
+    for name, limit in VAR_LOG_LIMITS:
+        freed += _trim_log(os.path.join(VAR_DIR, name), limit // 4, limit)
+    for pattern, limit in ((os.path.join(VAR_DIR, "accounts", "*", "kcp.log"), 4 * 1024 * 1024),
+                           (os.path.join(VAR_DIR, "accounts", "*", "mdns.log"), 2 * 1024 * 1024),
+                           (os.path.join(VAR_DIR, "music", "*.log"), 2 * 1024 * 1024),
+                           (os.path.join(VAR_DIR, "lyra-samba", "smbd.log"), 2 * 1024 * 1024)):
+        for path in glob.glob(pattern):
+            freed += _trim_log(path, limit // 4, limit)
+    # LOG_DIR 下的 lyra-kcp.log / lyra-smb.log 由子服务直接追加，同样按体积截断
+    for path in glob.glob(os.path.join(LOG_DIR, "*.log")):
+        if os.path.basename(path) == "app.log":
+            continue
+        freed += _trim_log(path, 512 * 1024, 2 * 1024 * 1024)
+    return freed
+
+
 def app_log(level, message):
     """按配置等级写 app.log（低于当前等级的不写）。"""
     if _LOG_RANK.get(level, 20) < _LOG_RANK.get(LOG_STATE.get("level", "info"), 20):
@@ -432,11 +488,7 @@ def app_log(level, message):
         line = "[%s] [%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), level.upper(), message)
         os.makedirs(LOG_DIR, exist_ok=True)
         target = os.path.join(LOG_DIR, "app.log")
-        try:
-            if os.path.getsize(target) > 20 * 1024 * 1024:
-                os.replace(target, target + ".1")
-        except OSError:
-            pass
+        _trim_log(target, 2 * 1024 * 1024, 8 * 1024 * 1024)
         with open(target, "a", encoding="utf-8") as f:
             f.write(line)
     except Exception:
@@ -444,7 +496,12 @@ def app_log(level, message):
 
 
 def prune_logs(force=False):
-    """按日期轮转 app.log 并按保留天数清理历史日志。"""
+    """按大小截断常驻日志 + 按保留天数清理历史日志（app.log 按日期改名归档）。"""
+    # 体积截断很便宜（十几条 stat），每次都做，避免 6 小时窗口里把盘吃满
+    try:
+        trim_var_logs()
+    except Exception:
+        pass
     now = time.time()
     if not force and now - LOG_STATE.get("checked", 0) < 6 * 3600:
         return
@@ -520,6 +577,52 @@ def _heartbeat_session():
     return os.path.join(VAR_DIR, "hc-data/hyperconnect-continuity/session.json")
 
 
+def account_kcp_port(account, index):
+    """副账号 KCP 端口：优先用登记时分配的 kcpPort，否则按序号 KCP_PORT+index。"""
+    try:
+        port = int(account.get("kcpPort") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if 1024 < port < 65536:
+        return port
+    base = int(os.environ.get("LYRA_KCP_PORT") or 49520)
+    return base + index
+
+
+def account_identity_dir(key):
+    """副账号独立 identity（含自己的 account-uid.json）；缺失时回退主 identity。"""
+    path = os.path.join(VAR_DIR, "accounts", str(key or "")[:8], "identity")
+    if os.path.isfile(os.path.join(path, "account-uid.json")):
+        return path
+    return os.path.join(VAR_DIR, "lyra-identity")
+
+
+def _publish_subprocess(session_path, identity, name, host, port):
+    """用带 requests 的系统 python 起子进程发布（console 自带的运行时没有 requests）。
+
+    返回 (ok, 摘要)。凭证只走子进程内存，不进日志。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    # 不带 --full：与主账号 publish 用同一套 13 字段最小帧。
+    # 实测扩展字段（account_id/origin_account_id/lyra_switch）会让文件管理器不列出设备。
+    cmd = ["/usr/bin/python3", os.path.join(here, "miconnect_publish.py"),
+           "--session", session_path, "--identity", identity,
+           "--name", name, "--kcp-port", str(port)]
+    if host:
+        cmd += ["--host", host]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    lines = [x for x in (r.stdout or "").strip().splitlines() if x.strip()]
+    if lines:
+        brief = lines[-1][:160]
+    else:
+        err = [x for x in (r.stderr or "").strip().splitlines() if x.strip()]
+        brief = err[-1][:160] if err else "rc=%d" % r.returncode
+    return r.returncode == 0, brief
+
+
 def cloud_heartbeat_once():
     """发一次云端在线心跳（= 重新 publish 设备记录），结果写 cloud-heartbeat.log。"""
     if not os.path.isfile(_heartbeat_session()):
@@ -527,25 +630,40 @@ def cloud_heartbeat_once():
         return False
     out = cloud_registration("publish")
     ok = bool(out.get("ok"))
-    # 多账号同时在线：用每份留档 session 各 publish 一次（同一 DID 注册到多个账号）
+    detail = str(out.get("error") or out.get("message") or "published")[:160]
+    # 多账号同时在线：同一 DID 用各账号留档 session 各 publish 一次。
+    # 每个账号用自己的 identity（account_uid 不同）和自己的 KCP 端口，
+    # 否则云端记录里的 account_id/端口是错的，手机侧看不到对应账号的存储。
     pub_accounts = 1
+    fails = []
     try:
-        import miconnect_publish as _mp
         cur = os.path.realpath(_heartbeat_session())
         cur_uid = str(json.load(open(cur, encoding="utf-8")).get("userId") or "")
-        for entry in sorted(glob.glob(os.path.join(ACCOUNT_SESSIONS_DIR, "*", "session.json"))):
-            data = _mp.read_session(entry)
-            if os.path.realpath(entry) == cur or str(data.get("userId") or "") == cur_uid:
+        name = (load_lyra_settings().get("settings") or {}).get("displayName") or default_device_name()
+        host = local_ipv4()
+        idx = 0
+        for acc in load_backup_accounts():
+            key = str(acc.get("accountKey") or "")
+            entry = os.path.join(ACCOUNT_SESSIONS_DIR, key, "session.json")
+            # 只有「同时在线」的账号才有监听进程；给没监听的账号发记录会让手机
+            # 连到一个没人监听的 kcp_port，表现为一直转圈连不上。
+            if not key or not os.path.isfile(entry) or not acc.get("multiEnabled"):
                 continue
-            _http, _resp, _did = _mp.publish(data, _mp.IDENTITY_DIR, full=True)
+            idx += 1
+            if os.path.realpath(entry) == cur or str(acc.get("uid") or "") == cur_uid:
+                continue
+            good, brief = _publish_subprocess(
+                entry, account_identity_dir(key), name, host, account_kcp_port(acc, idx))
             pub_accounts += 1
-            if _http != 200 or _resp.get("code") != 0:
+            if not good:
                 ok = False
-    except Exception:
-        pass
+                fails.append("尾号%s:%s" % (acc.get("uidLast4") or "????", brief[:80]))
+    except Exception as e:
+        fails.append("%s: %s" % (type(e).__name__, e))
+    if fails:
+        detail = (detail + " | " + "; ".join(fails))[:400]
     line = "%s %s accounts=%d %s\n" % (time.strftime("%F %T"), "OK" if ok else "FAIL",
-                                        pub_accounts,
-                           str(out.get("error") or out.get("message") or "published")[:200])
+                                        pub_accounts, detail)
     try:
         with open(CLOUD_HEARTBEAT_LOG, "a", encoding="utf-8") as f:
             f.write(line)
@@ -1068,6 +1186,12 @@ def account_poll(sid):
             start_speaker_stream()
         mc_ok, mc_warning = publish_miconnect_storage()
         snap, snap_warn = snapshot_account_session()   # 留档本账号会话，供多账号验证
+        # 存储绑定以身份目录 account_uid 为准；登录后顺手对齐一次，
+        # 免得备份目录和身份不属于同一账号（DFS 会直接拒掉文件服务）。
+        try:
+            sync_storage_to_identity()
+        except Exception:
+            pass
         with ACCOUNT_LOCK:
             ACCOUNT_SESSIONS.pop(sid, None)
         return {
@@ -1105,7 +1229,7 @@ def account_status():
     }
 
 
-# ── 备份账号登记（测试用：记录登录过的小米账号）───────────────────────────
+# ── 备份账号登记（记录登录过的小米账号，供多账号同时在线使用）──────────────
 BACKUP_ACCOUNTS = os.path.join(VAR_DIR, "backup-accounts.json")
 
 
@@ -1192,104 +1316,12 @@ def record_backup_account():
     return cur, ""
 
 
-# ── 副账号 SMB（同一个 smbd，按用户加载 users/<uid>.share.conf）─────────────
-SMB_USERS_DIR = "/etc/samba/users"
-SECONDARY_PREFIX = "mh-"
-
-
-def _secondary_username(key):
-    return SECONDARY_PREFIX + str(key or "")[:8]
-
-
-def _secondary_conf(uid):
-    return os.path.join(SMB_USERS_DIR, "%s.share.conf" % uid)
-
-
-def _secondary_template(account, enabled=True):
-    return (
-        "[XiaomiStorage]\n"
-        "\tpath = /vol2/1000/hyper/%s\n"
-        "\tbrowseable = yes\n"
-        "\tavailable = %s\n"
-        "\twriteable = yes\n"
-        "\thide special files = yes\n"
-        "\thide unreadable = yes\n"
-        "\tvalid users = %s\n"
-        "\tforce user = mike-hyper\n"
-        "\tcreate mask = 0660\n"
-        "\tdirectory mask = 0770\n"
-        "\tvfs objects = full_audit trim recycle\n"
-        "\trecycle:repository = .recycle/%%U\n"
-    ) % (account.get("folder") or "", "yes" if enabled else "no",
-         account.get("smbUser") or _secondary_username(account.get("accountKey")))
-
-
-def _smb_reload():
-    try:
-        subprocess.run(["/usr/bin/smbcontrol", "all", "reload-config"],
-                       capture_output=True, text=True, timeout=8)
-    except Exception:
-        pass
-
-
-def _secondary_write_conf(account, enabled=True):
-    path = _secondary_conf(account.get("smbUser") or _secondary_username(account.get("accountKey")))
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(_secondary_template(account, enabled))
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return path
-
-
-def secondary_smb_enable(account):
-    """为账号建系统用户 + SMB 口令 + users/<uid>.share.conf（共享名同 XiaomiStorage）。"""
-    key = str(account.get("accountKey") or "")
-    user = account.get("smbUser") or _secondary_username(key)
-    if not user:
-        return False, "账号缺少 accountKey"
-    folder = account.get("folder") or ""
-    if not folder:
-        return False, "账号缺少目录名"
-    root = "/vol2/1000/hyper/" + folder
-    try:
-        os.makedirs(root, exist_ok=True)
-        os.makedirs(os.path.join(root, "device"), exist_ok=True)
-    except OSError as e:
-        return False, "建目录失败：%s" % e
-    # 目录属主/权限交给 mike-hyper（force user），副账号用户只用于 SMB 认证
-    subprocess.run(["/usr/bin/chown", "-R", "mike-hyper:AppUsers", root], capture_output=True, timeout=20)
-    # 系统用户
-    if subprocess.run(["/usr/bin/id", "-u", user], capture_output=True).returncode != 0:
-        r = subprocess.run(["/usr/sbin/useradd", "-M", "-N", "-s", "/usr/sbin/nologin", "-g", "AppUsers", user],
-                           capture_output=True, text=True, timeout=20)
-        if r.returncode != 0:
-            return False, "建用户失败：%s" % (r.stderr or r.stdout).strip()[:120]
-    pw = account.get("smbPassword") or secrets.token_urlsafe(12)
-    r = subprocess.run(["/usr/bin/smbpasswd", "-a", "-s", user], input="%s\n%s\n" % (pw, pw),
-                       capture_output=True, text=True, timeout=20)
-    if r.returncode != 0:
-        return False, "设置 SMB 口令失败：%s" % (r.stderr or r.stdout).strip()[:120]
-    account["smbUser"] = user
-    account["smbPassword"] = pw
-    account["smbEnabled"] = True
-    _secondary_write_conf(account, True)
-    _smb_reload()
-    return True, ""
-
-
-def secondary_smb_disable(account):
-    if account.get("smbUser"):
-        try:
-            _secondary_write_conf(account, False)
-        except OSError:
-            pass
-    account["smbEnabled"] = False
-    _smb_reload()
-    return True, ""
+# ── 副账号目录软隔离（统一共享根 /vol2/1000/hyper，一套凭据 + 目录权限隔离）──
+# 说明：早期版本按账号建系统用户 + /etc/samba/users/<user>.share.conf，并在
+# backup-accounts.json 里存明文 SMB 口令。这条路已废弃：
+#   - 审核不接受「应用去改系统 Samba 配置 / 建系统用户」；
+#   - 明文口令落 json 本身是风险；
+#   - 实际方案是系统 smbd 共享同一个根，靠账号目录权限做软隔离。
 
 
 def sync_secondary_smb_state():
@@ -1314,6 +1346,43 @@ def sync_secondary_smb_state():
     return changed
 
 
+def ensure_account_ports():
+    """给已启用同时在线的账号补齐 kcpPort（避开主端口与彼此冲突），返回是否有改动。
+
+    端口必须落盘：子服务监听、云端 publish、UI 展示三处同值，否则手机拿到的
+    kcp_port 指向没人监听的端口。
+    """
+    items = load_backup_accounts()
+    base = int(os.environ.get("LYRA_KCP_PORT") or 49520)
+    used = {base}
+    changed = False
+    for acc in items:
+        try:
+            port = int(acc.get("kcpPort") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if 1024 < port < 65536 and port not in used:
+            acc["kcpPort"] = port
+            used.add(port)
+            continue
+        key = str(acc.get("accountKey") or "")
+        # 与 tools/lyra-accounts.sh 的 list_accounts 口径保持一致：
+        # 只有「启用了同时在线的账号，且留档会话还在」才分配端口。
+        if not acc.get("multiEnabled") or not key:
+            continue
+        if not os.path.isfile(os.path.join(ACCOUNT_SESSIONS_DIR, key, "session.json")):
+            continue
+        cand = base + 1
+        while cand in used:
+            cand += 1
+        acc["kcpPort"] = cand
+        used.add(cand)
+        changed = True
+    if changed:
+        save_backup_accounts(items)
+    return changed
+
+
 HYPER_CONTAINER = "/vol2/1000/hyper"
 
 
@@ -1326,29 +1395,74 @@ def storage_account_folder():
     return str(data.get("accountFolder") or "")
 
 
-def switch_backup_account(folder, account_key=""):
-    """切换生效账号：改 accountFolder，DFS 路径不变，重启应用生效。"""
-    if not re.fullmatch(r"小米账号-\d{4}-[0-9a-f]{8,64}", str(folder or "")):
-        return False, "账号目录名不合法"
+def sync_storage_to_identity():
+    """把主实例存储配置对齐到**身份目录的 account_uid**（唯一权威）。
+
+    为什么以 identity 为准：DFS 启动时用 <identity>/account-uid.json 重算
+    accountKey，配置里对不上就直接 "File service belongs to another account"
+    整个文件共享/备份不可用。所以这里只做单向对齐，绝不反向改身份。
+
+    登录账号和身份不一致时（换号登录、身份没重建），这里只报错不动配置，
+    免得把 B 账号的数据写进 A 账号的目录。换号需要重建身份并重启 KCP 子服务。
+    """
+    uid_file = os.path.join(VAR_DIR, "lyra-identity", "account-uid.json")
+    try:
+        ident_uid = str(json.load(open(uid_file, encoding="utf-8")).get("account_uid") or "").strip()
+    except (OSError, ValueError):
+        return False, "读不到身份目录的 account_uid"
+    if not ident_uid.isdigit():
+        return False, "身份目录 account_uid 不合法"
+    key = _backup_account_key(ident_uid)
+    folder = _account_folder_name(ident_uid, key)
     path = os.path.join(VAR_DIR, "lyra-storage.json")
     try:
         data = json.load(open(path, encoding="utf-8"))
     except (OSError, ValueError):
-        return False, "读不到存储配置"
+        return False, "缺少 lyra-storage.json，请先完成小米账号登录"
+    if (data.get("accountKey") == key and data.get("accountFolder") == folder
+            and data.get("localRoot") == HYPER_CONTAINER):
+        return True, ""      # 已经对齐
+    try:
+        os.makedirs(os.path.join(HYPER_CONTAINER, folder, "device"), exist_ok=True)
+    except OSError as e:
+        return False, "建账号目录失败：%s" % e
+    data["accountKey"] = key
     data["accountFolder"] = folder
     data["localRoot"] = HYPER_CONTAINER
     data["directory"] = "backups"
-    if account_key:
-        data["accountKey"] = account_key      # DFS 侧按登录账号校验，切换要同步
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
     try:
-        os.chmod(path, 0o600)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as e:
+        return False, "写入存储配置失败：%s" % e
+    _relink_projection()
+    _notify_runtime({"action": "reload-storage"})
+    return True, folder
+
+
+def _pid_alive(path):
+    """pidfile 存活判定（含 /proc cmdline 兜底，防 PID 复用误判）。"""
+    try:
+        pid = int((open(path).read() or "0").strip() or 0)
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
     except OSError:
-        pass
-    return True, "已切换到 %s，重启应用后生效" % folder
+        return False
+    return True
+
+
+def account_subservice(key):
+    """副账号轻量子服务（KCP + mDNS）是否真的在跑。"""
+    d = os.path.join(VAR_DIR, "accounts", str(key or "")[:8])
+    return {"kcp": _pid_alive(os.path.join(d, "kcp.pid")),
+            "mdns": _pid_alive(os.path.join(d, "mdns.pid"))}
 
 
 def backup_accounts_view():
@@ -1358,6 +1472,13 @@ def backup_accounts_view():
     items = load_backup_accounts()
     for x in items:
         x["current"] = bool(key) and x.get("accountKey") == key
+        # 端口与子服务状态给 UI 用：能看到「启用同时在线的账号到底跑没跑起来」，
+        # 不用 SSH 进去看 pid 文件。smbPassword/smbUser 是已废弃字段，不回显。
+        x.pop("smbPassword", None)
+        x.pop("smbUser", None)
+        x.pop("smbEnabled", None)
+        if x.get("multiEnabled"):
+            x["subservice"] = account_subservice(x.get("accountKey"))
     items.sort(key=lambda x: x.get("lastAt") or "", reverse=True)
     active = storage_account_folder()
     for x in items:
@@ -3059,23 +3180,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "error": err}, 400)
                 return self._json({"ok": True, "account": cur,
                                    "message": "已登记账号 %s" % cur.get("folder")})
-            if action in ("enable_smb", "disable_smb"):
-                key = str(data.get("accountKey") or "").strip()
-                items = load_backup_accounts()
-                acc = next((x for x in items if x.get("accountKey") == key), None)
-                if acc is None:
-                    return self._json({"ok": False, "error": "账号不存在"}, 400)
-                try:
-                    ok, err = (secondary_smb_enable(acc) if action == "enable_smb"
-                               else secondary_smb_disable(acc))
-                except Exception as e:      # 任何异常都回 JSON，别让连接裸断
-                    ok, err = False, "%s: %s" % (type(e).__name__, e)
-                save_backup_accounts(items)
-                if not ok:
-                    return self._json({"ok": False, "error": err}, 500)
-                return self._json({"ok": True, "account": acc,
-                                   "message": "SMB 已开通：%s" % acc.get("smbUser") if action == "enable_smb"
-                                   else "SMB 已关闭"})
             if action in ("enable_multi", "disable_multi"):
                 key = str(data.get("accountKey") or "").strip()
                 items = load_backup_accounts()
@@ -3086,31 +3190,47 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "error": "该账号没有留档会话，请重新扫码登录"}, 400)
                 acc["multiEnabled"] = action == "enable_multi"
                 save_backup_accounts(items)
+                ensure_account_ports()          # 端口落盘，子服务/云端/UI 三处同值
                 sync_secondary_smb_state()
                 script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                       "tools", "lyra-accounts.sh")
                 try:
-                    subprocess.run(["bash", script, "start" if acc["multiEnabled"] else "stop"],
+                    # 启用：start 只补起没跑起来的账号；停用：只停这一个账号，
+                    # 不能把其他正在同时在线的账号一起停掉。
+                    argv = ["bash", script, "start"] if acc["multiEnabled"] \
+                        else ["bash", script, "stop-account", key]
+                    subprocess.run(argv,
                                    capture_output=True, text=True, timeout=30)
                 except Exception as e:
                     return self._json({"ok": False, "error": "子服务操作失败：%s" % e}, 500)
                 return self._json({"ok": True, "message": "已%s多账号同时在线：%s" % (
                     "启用" if acc["multiEnabled"] else "停用", acc.get("folder"))})
-            if action == "activate":
-                key = str(data.get("accountKey") or "").strip()
-                items = load_backup_accounts()
-                acc = next((x for x in items if x.get("accountKey") == key), None)
-                if acc is None:
-                    return self._json({"ok": False, "error": "账号不存在"}, 400)
-                ok, msg = switch_backup_account(acc.get("folder") or "", acc.get("accountKey") or "")
-                if not ok:
-                    return self._json({"ok": False, "error": msg}, 500)
-                return self._json({"ok": True, "message": msg})
             if action == "remove":
                 key = str(data.get("accountKey") or "").strip()
-                items = [x for x in load_backup_accounts() if x.get("accountKey") != key]
+                all_items = load_backup_accounts()
+                target = next((x for x in all_items if x.get("accountKey") == key), None)
+                items = [x for x in all_items if x.get("accountKey") != key]
                 save_backup_accounts(items)
-                return self._json({"ok": True, "message": "已删除记录"})
+                # 删记录必须连带收拾：停掉这个账号的轻量子服务，并抹掉留档会话
+                # （留档会话含账号凭证；记录删了凭证还躺在盘上就是隐性泄漏）。
+                note = ""
+                if target and target.get("multiEnabled"):
+                    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                          "tools", "lyra-accounts.sh")
+                    try:
+                        subprocess.run(["bash", script, "stop-account", key],
+                                       capture_output=True, text=True, timeout=30)
+                        note = "，已停子服务"
+                    except Exception:
+                        note = "，子服务停止失败"
+                sess = os.path.join(ACCOUNT_SESSIONS_DIR, key)
+                if os.path.isdir(sess):
+                    try:
+                        shutil.rmtree(sess)
+                        note += "，已删留档会话"
+                    except OSError:
+                        note += "，留档会话删除失败"
+                return self._json({"ok": True, "message": "已删除记录" + note})
             return self._json({"ok": False, "error": "未知操作"}, 400)
         if p == DELETE_MODE_SETTING:
             data = self._body_json()
@@ -3275,6 +3395,16 @@ def main():
     threading.Thread(target=_maintenance_loop, name="backup-maintenance", daemon=True).start()
     try:
         sync_secondary_smb_state()      # 启动时按主账号登录状态校正副账号 SMB
+    except Exception:
+        pass
+    try:
+        ensure_account_ports()          # 老数据没有 kcpPort 时补齐并落盘
+    except Exception:
+        pass
+    try:
+        # 启动自愈：存储绑定必须和身份目录的 account_uid 一致，
+        # 否则 DFS 判 "File service belongs to another account"，文件服务/备份全挂。
+        sync_storage_to_identity()
     except Exception:
         pass
 

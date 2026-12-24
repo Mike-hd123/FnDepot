@@ -242,6 +242,21 @@ button.danger:hover{background:#fdf3f2}
 .bkp-acct b{font-size:14px}
 .bkp-acct p{margin:0;font-size:12px;color:var(--muted)}
 .bkp-acct button{align-self:flex-start;margin-top:4px}
+/* 账号卡可点：点了只筛下面的设备列表，不切备份根 */
+.bkp-acct.is-clickable{cursor:pointer}
+.bkp-acct.is-clickable:hover{border-color:var(--blue2);background:#f8faff}
+.bkp-acct.is-active{border-color:var(--blue);background:#eff6ff}
+.bkp-acct .acct-count{font-size:12px;color:var(--muted)}
+/* 设备列表的账号过滤条 */
+.bkp-filter{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  margin-bottom:10px;padding:8px 12px;border:1px solid #bfdbfe;background:#eff6ff;border-radius:10px;font-size:12px}
+.bkp-filter b{color:var(--ink)}
+.bkp-filter button{padding:5px 11px;flex:0 0 auto}
 
 .bkp-sched{display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}
 .bkp-sched label{display:flex;align-items:center;gap:6px;white-space:nowrap}
+/* 全局 input{width:100%} 会把这一行的勾选框/时间框撑成整行，看着像没有设置界面 */
+.bkp-sched input{width:auto;margin-top:0;flex:0 0 auto}
+.bkp-sched input[type=checkbox]{accent-color:var(--blue);width:16px;height:16px}
+.bkp-sched input[type=time]{width:118px;padding:7px 9px}
+.bkp-sched button{padding:7px 14px;flex:0 0 auto}

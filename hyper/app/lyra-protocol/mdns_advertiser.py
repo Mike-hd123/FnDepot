@@ -157,7 +157,9 @@ def main():
                 directed_sent=send_directed(sender,data,destinations(),log)
                 sent+=1
                 if not args.unicast_only:multicast(data)
-                log("mdns_announced",packet_bytes=len(data),sent=sent,directed_sent=directed_sent)
+                # 公告很密（前 3 次 1 秒一条、之后 15 秒一条），只在前几次和每 20 次记一行
+                if sent<=3 or sent%20==0:
+                    log("mdns_announced",packet_bytes=len(data),sent=sent,directed_sent=directed_sent)
                 next_send=now+(1 if sent<3 else 15)
             for key,_ in selector.select(min(1,max(0,min(next_send,next_settings)-time.monotonic()))):
                 try:query,address=key.fileobj.recvfrom(9000)
@@ -176,7 +178,10 @@ def main():
                 else:
                     sender.sendto(packet(), address)
                 matched += 1
-                log("mdns_query_answered", matched=matched)
+                # 手机在发现/重连时会每秒问多次，逐条记会把 lyra-mdns.log 刷到几 MB。
+                # 只记第 1 次和每 50 次，其余靠退出时的 matched_queries 汇总。
+                if matched==1 or matched%50==0:
+                    log("mdns_query_answered", matched=matched)
     finally:
         try:
             send_directed(sender,packet(0),destinations(),log)

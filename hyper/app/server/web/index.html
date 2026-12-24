@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261224g">
+<link rel="stylesheet" href="style.css?v=20261224h">
 </head>
 <body>
 <div class="app">
@@ -220,12 +220,13 @@
           <img id="bkpQrImg" alt="小米账号二维码" width="180" height="180">
           <p id="bkpQrHint">用小米手机扫码并在手机上确认</p>
         </div>
-        <p class="note">软隔离：所有账号共用同一个 SMB 共享根 <code>/vol2/1000/hyper</code>，设备目录为 <code>&lt;账号目录&gt;/device/&lt;设备&gt;</code>；DFS 根固定 <code>/XiaomiStorage/backups</code>，切换账号只改配置、手机侧路径不变。主账号未登录时其它账号目录降为只读。</p>
+        <p class="note">软隔离：所有账号共用同一个 SMB 共享根 <code>/vol2/1000/hyper</code>，设备目录为 <code>&lt;账号目录&gt;/device/&lt;设备&gt;</code>；DFS 根固定 <code>/XiaomiStorage/backups</code>。点上面的账号卡只是筛下面「已备份的设备」列表，不改备份根、不动登录状态；再点一次显示全部。</p>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>已备份的设备</h3>
           <div class="actions" style="margin:0"><button id="bkpRefresh" class="ghost">刷新</button></div>
         </div>
+        <div id="bkpFilterBar" class="bkp-filter" hidden></div>
         <div id="bkpDeviceGrid" class="bkp-devices"><div class="empty">正在读取备份信息…</div></div>
         <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。</p>
       </div>
@@ -389,6 +390,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261224g"></script>
+<script type="module" src="app.js?v=20261224h"></script>
 </body>
 </html>

@@ -122,6 +122,16 @@ _DIAG_EVENTS = {
     "advertise_listening", "media_connect_error", "serve_notify",
 }
 
+# 高频噪声事件：只写 DEBUG。mDNS 探测/协议帧是「手机每秒都在问」的常态，
+# 按 INFO 记会把 mixplay-core.log 一天涨到几十 MB，排障时反而把真正的错误冲掉。
+_QUIET_EVENTS = {"advertise_query", "serve_frame", "serve_reply"}
+
+# 重试风暴事件：投屏失败时手机每几百毫秒重试一次，同一条错误一秒能刷十几行。
+# 按名字限流（默认 30 秒一条，附带被压掉的条数），保留可诊断性又不淹日志。
+_THROTTLE_EVENTS = {"media_connect_failed", "alsa_start", "alsa_error",
+                    "serve_conn_error", "advertise_error"}
+_THROTTLE_SEC = 30.0
+
 
 def _diag_brief(event: dict) -> str:
     keep = ("cid", "sealed", "count", "len", "stage", "handled", "url", "error",
@@ -143,20 +153,22 @@ def _diag_brief(event: dict) -> str:
 
 
 def _record_dir() -> str:
-    return os.environ.get("MIKE_MIPLAY_RECORD_DIR", "/vol2/@appdata/mike-hyper/miplay-record")
+    var = os.environ.get("VAR_DIR") or "/var/apps/mike-hyper/var"
+    return os.environ.get("MIKE_MIPLAY_RECORD_DIR") or os.path.join(var, "miplay-record")
 
 
 def _open_recording():
     """把收到的 PCM 落盘：48k 立体声 s16le 裸流，方便事后确认到底收了多久。
 
-    只保留最近 6 个文件，避免一直投屏把盘塞满。
+    默认**关闭**：投屏音频是用户内容，默认落盘既不隐私也不省盘（单次投屏几百 MB）。
+    需要排障时在 var/env 里设 MIKE_MIPLAY_RECORD=1 打开；只保留最近 3 个文件。
     """
-    if os.environ.get("MIKE_MIPLAY_RECORD", "1") in ("0", "false", "off"):
+    if os.environ.get("MIKE_MIPLAY_RECORD", "0") not in ("1", "true", "on", "yes"):
         return None
     try:
         d = _record_dir()
         os.makedirs(d, exist_ok=True)
-        for name in sorted(os.listdir(d))[:-5]:
+        for name in sorted(os.listdir(d))[:-2]:
             try:
                 os.unlink(os.path.join(d, name))
             except OSError:
@@ -193,6 +205,8 @@ class MiPlayReceiver:
         self._last_error = ""
         self._last_frame_at = 0.0
         self._in_push = False
+        # 诊断日志限流：name -> [上次打印时间, 被压掉的条数]
+        self._throttle: dict[str, list] = {}
         self.last_event: dict[str, Any] = {}
         self.playback_state = "idle"
         self._restarts = 0
@@ -409,7 +423,7 @@ class MiPlayReceiver:
                         self._in_push = True
                     elif name in ("media_done", "media_eof", "media_error"):
                         self._in_push = False
-                    log.info("bridge %s %s", name, _diag_brief(event))
+                    self._log_diag(name, event)
                 if self.on_event:
                     self.on_event(event)
             except asyncio.CancelledError:
@@ -455,6 +469,24 @@ class MiPlayReceiver:
             text = line.decode("utf-8", "ignore").strip()
             if text:
                 log.debug("miplay-bridge stderr: %s", text[:300])
+
+    def _log_diag(self, name: str, event: dict) -> None:
+        """按事件热度决定日志等级与限流（见 _QUIET_EVENTS / _THROTTLE_EVENTS）。"""
+        brief = _diag_brief(event)
+        if name in _QUIET_EVENTS:
+            log.debug("bridge %s %s", name, brief)
+            return
+        if name not in _THROTTLE_EVENTS:
+            log.info("bridge %s %s", name, brief)
+            return
+        now = time.monotonic()
+        state = self._throttle.setdefault(name, [0.0, 0])
+        if now - state[0] < _THROTTLE_SEC:
+            state[1] += 1
+            return
+        dropped, state[0], state[1] = state[1], now, 0
+        log.info("bridge %s %s%s", name, brief,
+                 (" (抑制重复 %d 次)" % dropped) if dropped else "")
 
     async def _send_command(self, payload: dict[str, Any]) -> bool:
         if not self._proc or not self._proc.stdin or self._proc.returncode is not None:
