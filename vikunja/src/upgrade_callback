@@ -1,5 +1,5 @@
 #!/bin/bash
-# 升级后 hook: 数据/配置归位 share + 重启服务 + v13 桌面入口切直连端口模式 + v14 config.yml publicurl 复位
+# 升级后 hook: 数据/配置归位 share + v14 config.yml publicurl 复位 + 桌面入口统一网关模式 + 监听范围归回环
 set -e
 
 # ── 失败要让用户看得见（TRIM_TEMP_LOGFILE 在 upgrade_* 里有效）──
@@ -124,21 +124,27 @@ else
   echo "[v14][upgrade] config.yml not found at ${CFG}, skip publicurl handle"
 fi
 
-# ── v13：把桌面入口从路径反代切到直连端口模式 ──
-# 逻辑与 install_callback 完全一致（详见该文件注释与 README.md v13 节）。
-# 升级时 appcenter 会用新包重建 target/ 并重读 ui/config，entry 必然回滚成
-# 路径模式，所以这里同样要：改 ui/config + 立即 UPDATE + 延时 30s 再 UPDATE +
-# 重启反代/网关。绝不 appcenter-cli start（会覆盖 entry）。
+# ── 桌面入口：统一网关模式（2026-12-24 修正，与 install_callback 完全一致）──
+# 审核驳回原文（审核单 rev_4da35b64e14b1045，2026-12-24）：
+#   「双架构的升级回调仍会删除 gatewayPrefix/gatewaySocket，并把桌面入口改成直连 3456；
+#     本次新增默认配置仅监听 127.0.0.1:3456，升级回调又保留该配置，造成升级后的入口
+#     指向局域网不可达端口。隔离配置夹具已复现该改写……请让升级回调保留统一网关入口，
+#     并与安装回调一致处理监听配置后重新提交。」
+# 根因：本文件残留 v13 时代的端口模式改写（删掉 gatewaySocket/gatewayPrefix、写
+#   "port": N + "url": "/"）。而本版 install_callback 早已改回网关模式、config.yml
+#   默认只听 127.0.0.1 —— 两相组合，升级后桌面图标指向局域网不可达的 3456。
+# 修法：升级与安装共用同一套网关模板；监听范围也按 install_callback 同一规则处理。
+# 绝不 appcenter-cli start（会覆盖 entry）。
 PORT="${TRIM_SERVICE_PORT:-3456}"
-# app.tgz 解到 target/（软链 @appcenter/<app>），ui/config 在 target 下
-# APP_DIR 已在上方解析（含卷探测），此处不再覆盖
 UI_CONFIG="${APP_DIR}/target/ui/config"
 [ -f "${UI_CONFIG}" ] || UI_CONFIG="${APP_DIR}/ui/config"
-
 if [ -f "${UI_CONFIG}" ]; then
-  echo "[v13][upgrade] rewriting ${UI_CONFIG} — removing gatewaySocket/gatewayPrefix"
-  cp -f "${UI_CONFIG}" "${UI_CONFIG}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
-  cat > "${UI_CONFIG}" <<JSONEOF
+  if grep -q '"gatewaySocket"' "${UI_CONFIG}" 2>/dev/null; then
+    echo "[gateway][upgrade] ${UI_CONFIG} 已是统一网关模式，保持不动"
+  else
+    echo "[gateway][upgrade] ${UI_CONFIG} 缺少 gatewaySocket，重写为统一网关模式"
+    cp -f "${UI_CONFIG}" "${UI_CONFIG}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+    cat > "${UI_CONFIG}" <<JSONEOF
 {
   ".url": {
     "mike-vikunja.panel": {
@@ -146,15 +152,33 @@ if [ -f "${UI_CONFIG}" ]; then
       "icon": "images/icon-{0}.png",
       "type": "iframe",
       "protocol": "",
-      "port": ${PORT},
-      "url": "/",
+      "gatewayPrefix": "/app/mike-vikunja",
+      "gatewaySocket": "app.sock",
+      "url": "/app/mike-vikunja",
       "allUsers": true
     }
   }
 }
 JSONEOF
-  chmod 644 "${UI_CONFIG}"
-  chown root:root "${UI_CONFIG}" 2>/dev/null || true
+    chmod 644 "${UI_CONFIG}"
+    chown root:root "${UI_CONFIG}" 2>/dev/null || true
+  fi
+fi
+
+# ── 监听范围：与 install_callback 同一规则（默认回环，经网关反代访问）──
+# install_callback 里这段由安装向导 wizard_listen 决定；升级没有向导，按同一默认值
+# （local = 127.0.0.1）处理，保证两个回调对同一份 config.yml 的判定一致。
+# 桌面与手机都走网关（app.sock -> 127.0.0.1:PORT），不需要对外暴露端口。
+if [ -f "${CFG}" ] && grep -qE '^[[:space:]]*interface:[[:space:]]*"' "${CFG}" 2>/dev/null; then
+  CUR_IF="$(sed -nE 's/^[[:space:]]*interface:[[:space:]]*"([^"]*)".*/\1/p' "${CFG}" | head -1)"
+  case "${CUR_IF}" in
+    127.0.0.1:*) echo "[listen][upgrade] interface 已是 ${CUR_IF}，保持不动" ;;
+    *)
+      cp -a "${CFG}" "${CFG}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+      sed -i -E "s|^([[:space:]]*interface:[[:space:]]*)\"[^\"]*\"|\1\"127.0.0.1:${PORT}\"|" "${CFG}"
+      echo "[listen][upgrade] interface ${CUR_IF:-<空>} -> 127.0.0.1:${PORT}（与安装默认一致，网关反代访问；原配置已备份）"
+      ;;
+  esac
 fi
 
 

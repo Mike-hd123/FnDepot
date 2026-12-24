@@ -163,34 +163,6 @@ else
   fi
 fi
 
-# ── v13：把桌面入口从路径反代切到直连端口模式 ──
-# 根因（v13 实测确认，对照实验坐实）：
-#   1. entry.url 走路径反代还是端口直连，唯一决定字段 = target/ui/config 里的
-#      gatewaySocket / gatewayPrefix —— appcenter **每次** start/reinstall 都会重读
-#      这个文件重建 entry（对照实验：ui/config 已是端口版 + entry 手动 UPDATE 成端口
-#      之后，再 appcenter-cli stop && start，url 和 gateway_socket 都保持端口不回滚，
-#      仅 entry.micro_app 列被翻回 t 但**不影响 URL**）。
-#   2. 之前"appcenter 只在首装读一次"的假设不精确——它其实每次 start 都读；只是首次
-#      安装时 callback 早于 appcenter 建 entry，所以 callback 得**主动 UPDATE SQL 兜底**
-#      让首装当次立刻是端口模式，之后每次 start 由 ui/config 保证持久。
-#   3. hermes-studio / wechat-on-cloud 端口模式，正是因为它们 target/ui/config 里没有
-#      gatewaySocket 字段（首装即端口）。对照：hyatlas/octopus 的 ui/config 有 socket。
-#   4. 单纯改 manifest（micro_app/service_port/desktop_uidir）无效（v12 已证死路）。
-#
-# 对策（v13 实测验证过的组合拳，双保险）：
-#   a) 重写 target/ui/config 去 gatewaySocket —— **持久机制**：appcenter 每次 start 读
-#      它重建 entry，所以这一改让端口模式跨 start/重启都稳定。app.tgz 源头模板已同步
-#      改端口版（见 src/ui-config.json），双保险。
-#   b) 立即 UPDATE entry 表 SQL —— **首装当次兜底**：appcenter 建 entry 早于 callback
-#      运行，SQL 强制把这条记录切成端口。
-#   c) 后台延时 30s 再 UPDATE 一次 —— 防御性双保险：覆盖 appcenter 在 callback 返回后
-#      可能自动 start（此时它读的是新 ui/config，理论不回滚，但多压一次不亏）。
-#   d) 重启 trim_http_cgi + trim_open_gateway —— nginx 反代/网关缓存失效。
-#   e) 不主动 appcenter-cli start —— 让 appcenter 自己走完启动流程。
-#
-# 手机端 /app/mike-vikunja 反代依然可用（sidecar 保留 + gateway 按 app_name 路由），
-# 桌面图标从反代 /app/mike-vikunja 切到直连 :3456 端口。
-# 实际布局：app.tgz 解到 target/（软链到 @appcenter/<app>），ui/config 在 target 下
 # ── 桌面入口：统一网关模式（2026-12-13 修正）──
 # 开发者中心 scan 阶段要求 app/ui/config 用统一网关注册（gatewayPrefix + gatewaySocket）。
 # 裸端口写法（port=N / url="/"）会被判 error_code 13006「安装文件不完整」，前端文案与真实原因不符，
