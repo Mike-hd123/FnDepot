@@ -528,19 +528,23 @@ def cloud_heartbeat_once():
     out = cloud_registration("publish")
     ok = bool(out.get("ok"))
     # 多账号同时在线：用每份留档 session 各 publish 一次（同一 DID 注册到多个账号）
+    pub_accounts = 1
     try:
         import miconnect_publish as _mp
         cur = os.path.realpath(_heartbeat_session())
+        cur_uid = str(json.load(open(cur, encoding="utf-8")).get("userId") or "")
         for entry in sorted(glob.glob(os.path.join(ACCOUNT_SESSIONS_DIR, "*", "session.json"))):
-            if os.path.realpath(entry) == cur:
-                continue
             data = _mp.read_session(entry)
+            if os.path.realpath(entry) == cur or str(data.get("userId") or "") == cur_uid:
+                continue
             _http, _resp, _did = _mp.publish(data, _mp.IDENTITY_DIR, full=True)
+            pub_accounts += 1
             if _http != 200 or _resp.get("code") != 0:
                 ok = False
     except Exception:
         pass
-    line = "%s %s %s\n" % (time.strftime("%F %T"), "OK" if ok else "FAIL",
+    line = "%s %s accounts=%d %s\n" % (time.strftime("%F %T"), "OK" if ok else "FAIL",
+                                        pub_accounts,
                            str(out.get("error") or out.get("message") or "published")[:200])
     try:
         with open(CLOUD_HEARTBEAT_LOG, "a", encoding="utf-8") as f:
