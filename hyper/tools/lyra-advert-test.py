@@ -7,7 +7,7 @@ compare "with 0x25 01 04/01 01" against "without" from a real phone.
 
 Usage:
   sudo python3 lyra-advert-test.py --instance MEPROT1 --name MePro-Test \
-      --ip 192.168.5.2 --kcp-port 55982 --state-version 0x26 \
+      --ip <本机LAN地址> --kcp-port 55982 --state-version 0x26 \
       --tags 25:04,25:01 --seconds 600
 
   --tags ""        advertise without any 0x25 capability TLVs (control group)
@@ -19,11 +19,28 @@ from __future__ import annotations
 
 import argparse
 import base64
+import os
 import signal
 import socket
 import struct
 import sys
 import time
+
+
+def _default_ip() -> str:
+    """本机 LAN IPv4：测试脚本不写死开发机网段（可用 LYRA_KCP_HOST 覆盖）。"""
+    env = os.environ.get("LYRA_KCP_HOST")
+    if env:
+        return env
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 53))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return "127.0.0.1"
 
 SERVICE = "_lyra-mdns._udp.local."
 MDNS_ADDR = ("224.0.0.251", 5353)
@@ -107,7 +124,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--instance", default="MEPROT1", help="8 hex digits, no dashes")
     ap.add_argument("--name", default="MePro-Test", help="model string")
-    ap.add_argument("--ip", default="192.168.5.2")
+    ap.add_argument("--ip", default=_default_ip())
     ap.add_argument("--kcp-port", type=int, default=55982)
     ap.add_argument("--state-version", type=lambda s: int(s, 0), default=0x26)
     ap.add_argument("--account-id", type=lambda s: int(s, 0), default=0x3578)

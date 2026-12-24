@@ -570,7 +570,57 @@ def _resolve_device_dir(name, account=""):
         target = os.path.join(devdir, name)
         if os.path.isdir(target):
             return target
-    return pairs[0][1] if pairs else None
+    # 找不到就返回 None：不要退化成「账号根目录」，否则会把 .AllBackup 扫描到别的层级
+    return None
+
+
+def _active_account_folder():
+    """当前生效账号目录名（lyra-storage.json 的 accountFolder）。"""
+    try:
+        return str(json.load(open(os.path.join(VAR_DIR, "lyra-storage.json"),
+                                  encoding="utf-8")).get("accountFolder") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _devdir_for(account=""):
+    """按账号取 device 根目录（回收站/清理/校验用）。
+
+    account 为空时**只认当前生效账号**；多账号又判不出当前账号就返回 ""，
+    宁可不显示，也不把别的账号的数据端出去。没有账号层（老布局）才退回归根。
+    """
+    pairs = _account_device_dirs()
+    if not pairs:
+        _base, _acc, devdir = _find_backup_root()
+        return devdir or ""
+    if account:
+        if not ACCOUNT_FOLDER_RE.fullmatch(str(account)):
+            return ""
+        hit = [d for f, d in pairs if f == account]
+        return hit[0] if hit else ""
+    active = _active_account_folder()
+    if active:
+        hit = [d for f, d in pairs if f == active]
+        return hit[0] if hit else ""
+    if len(pairs) == 1:
+        return pairs[0][1]
+    return ""
+
+
+def _device_dir_for(name, account=""):
+    """按账号定位单台设备目录：绝不跨账号回退。"""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    devdir = _devdir_for(account)
+    if not devdir:
+        return None
+    target = os.path.join(devdir, name)
+    return target if os.path.isdir(target) else None
+
+
+def account_folders():
+    """所有账号目录名（老布局没有账号层时返回空列表）。"""
+    return [folder for folder, _devdir in _account_device_dirs()]
 
 
 def overview():
@@ -592,8 +642,13 @@ def overview():
 
     snap_devs, live_devs = _snapshot_devices(), _live_devices()
     devices = []
-    for folder, acc_devdir in _account_device_dirs():
+    acc_pairs = _account_device_dirs()
+    for folder, acc_devdir in acc_pairs:
         devices.extend(_linked_device_rows(acc_devdir, snap_devs, live_devs, folder))
+    # 老布局兜底：账号目录一个都没有（升级前是 <root>/device 这种无账号层结构）时，
+    # 退回 _find_backup_root() 的 devdir 按旧逻辑补一行，别让设备列表变空。
+    if not acc_pairs and devdir and os.path.isdir(devdir):
+        devices.extend(_linked_device_rows(devdir, snap_devs, live_devs, ""))
     # 目录已经有的设备不再被"快照/在线并集"重复加一行；纯在线未备份设备标到当前生效账号
     known_ids = {r["device_id"] for r in devices if r.get("account_folder")}
     try:
@@ -676,7 +731,7 @@ def device_detail(name, account=""):
     """单台设备的备份批次与文件清单。name 为设备目录名（型号--设备ID）。"""
     target = _resolve_device_dir(name, account)
     if target is None:
-        return {"ok": False, "error": "未找到备份设备目录"}
+        return {"ok": False, "error": "设备不存在或不属于当前账号"}
     if not os.path.isdir(target):
         return {"ok": False, "error": "设备不存在"}
     if not os.access(target, os.R_OK):
@@ -741,13 +796,13 @@ def device_detail(name, account=""):
     }
 
 
-def batch_detail(name, batch_id):
+def batch_detail(name, batch_id, account=""):
     """单个备份批次的"什么应用多少数据"：物理扫描，不依赖状态文件。
 
     - 应用：.AppBackup/<批次>/<包名>/ 或 .AppBackup/<包名>/<批次>/（两种布局都兼容）
     - 数据目录：.AllBackup/<批次>/<分类>/（DCIM/图片/下载…逐目录大小）
     深扫带 5 秒预算，超时行标 truncated，界面显示 ≈。
-    如何测试：本地见 tools/preview_backup_page.py 的 mock；
+    如何测试：本地见开发仓库 tools/preview_backup_page.py 的 mock（开发用，不随包分发）；
     真机验证：管理台备份页点设备 → 批次默认选中最新 → 应用/目录大小
     与 ls -la 对得上；点其它批次切换后数字跟着变。
     """
@@ -755,14 +810,11 @@ def batch_detail(name, batch_id):
         return {"ok": False, "error": "设备名非法"}
     if not BATCH_ID.match(batch_id or ""):
         return {"ok": False, "error": "批次号非法（应为 20261222_090000 / 20261222090000 这类目录名）"}
-    base, accdir, devdir = _find_backup_root()
-    if not devdir:
-        return {"ok": False, "error": "未找到备份设备目录"}
-    if not os.access(devdir, os.R_OK):
-        return {"ok": False, "error": _no_perm_hint()}
-    target = os.path.join(devdir, name)
-    if not os.path.isdir(target):
+    target = _device_dir_for(name, account)
+    if not target:
         return {"ok": False, "error": "设备不存在"}
+    if not os.access(target, os.R_OK):
+        return {"ok": False, "error": _no_perm_hint()}
 
     apps = []
     approot = os.path.join(target, ".AppBackup")
@@ -915,7 +967,7 @@ def _find_device_dir(devdir, name):
     return None
 
 
-def _trash_entries(devdir):
+def _trash_entries(devdir, account_folder=""):
     out = []
     if not devdir:
         return out
@@ -938,6 +990,7 @@ def _trash_entries(devdir):
                 size, files = _device_size(payload, 3.0)
             out.append({
                 "trash_id": ent.name, "device": dev.name,
+                "account_folder": account_folder,
                 "batch_id": str(meta.get("batch_id") or ""),
                 "deleted_at": int(meta.get("deleted_at") or 0),
                 "deleted_at_human": _stamp(int(meta.get("deleted_at") or 0)),
@@ -947,10 +1000,22 @@ def _trash_entries(devdir):
     return out
 
 
-def list_trash():
-    _base, _acc, devdir = _find_backup_root()
-    rows = _trash_entries(devdir)
-    return {"available": bool(devdir), "count": len(rows),
+def list_trash(account=""):
+    """回收站列表：**严格按账号过滤**，不指定账号时只取当前生效账号。"""
+    folder = account or _active_account_folder()
+    devdir = _devdir_for(folder)
+    if not devdir:
+        if not account_folders():
+            reason = "未找到备份目录"
+        elif folder:
+            reason = "账号 %s 下没有备份目录" % folder
+        else:
+            reason = "无法判定当前生效账号，请先在备份页选择账号"
+        return {"available": False, "count": 0, "items": [],
+                "total_size_human": _human(0), "keep_days": TRASH_KEEP_DAYS,
+                "account": folder, "reason": reason}
+    rows = _trash_entries(devdir, folder)
+    return {"available": True, "count": len(rows), "account": folder, "reason": "",
             "total_size_human": _human(sum(r["size"] for r in rows)),
             "keep_days": TRASH_KEEP_DAYS, "items": rows}
 
@@ -967,9 +1032,8 @@ def _safe_token(value):
     return re.sub(r"[^0-9A-Za-z_.-]", "_", str(value))[:64]
 
 
-def trash_batch(name, batch_id):
-    _base, _acc, devdir = _find_backup_root()
-    dev = _find_device_dir(devdir, name)
+def trash_batch(name, batch_id, account=""):
+    dev = _device_dir_for(name, account)
     if not dev:
         return {"ok": False, "error": "找不到设备目录：%s" % name}
     src = _batch_source(dev, batch_id)
@@ -992,9 +1056,8 @@ def trash_batch(name, batch_id):
             "size_human": _human(size), "files": files}
 
 
-def restore_trash(name, trash_id):
-    _base, _acc, devdir = _find_backup_root()
-    dev = _find_device_dir(devdir, name)
+def restore_trash(name, trash_id, account=""):
+    dev = _device_dir_for(name, account)
     if not dev:
         return {"ok": False, "error": "找不到设备目录：%s" % name}
     ent = os.path.join(dev, TRASH_DIRNAME, _safe_token(trash_id))
@@ -1018,9 +1081,8 @@ def restore_trash(name, trash_id):
     return {"ok": True, "batch_id": batch_id}
 
 
-def purge_trash(name, trash_id):
-    _base, _acc, devdir = _find_backup_root()
-    dev = _find_device_dir(devdir, name)
+def purge_trash(name, trash_id, account=""):
+    dev = _device_dir_for(name, account)
     if not dev:
         return {"ok": False, "error": "找不到设备目录：%s" % name}
     ent = os.path.join(dev, TRASH_DIRNAME, _safe_token(trash_id))
@@ -1035,19 +1097,31 @@ def purge_trash(name, trash_id):
     return {"ok": True, "freed": size, "freed_human": _human(size), "files": files}
 
 
-def auto_purge_trash(days=None):
+def auto_purge_trash(days=None, account=""):
     """回收站过期自动清理（澎湃备份的 backup.cleanup 行为）。"""
     days = int(days or TRASH_KEEP_DAYS)
-    _base, _acc, devdir = _find_backup_root()
+    devdir = _devdir_for(account)
     if not devdir:
         return 0
     cutoff = int(time.time()) - days * 86400
     removed = 0
-    for row in _trash_entries(devdir):
+    for row in _trash_entries(devdir, account):
         if row["deleted_at"] and row["deleted_at"] < cutoff:
-            if purge_trash(row["device"], row["trash_id"]).get("ok"):
+            if purge_trash(row["device"], row["trash_id"],
+                           row.get("account_folder") or account).get("ok"):
                 removed += 1
     return removed
+
+
+def auto_purge_all(days=None):
+    """回收站过期清理：所有账号各清一遍，老布局再兜底一次。"""
+    folders = account_folders()
+    total = 0
+    for folder in folders:
+        total += auto_purge_trash(days, folder)
+    if not folders:
+        total += auto_purge_trash(days)
+    return total
 
 # ── 自动维护（迁移澎湃备份 backup.cleanup / backup.trash / records 校验）──────────
 OPLOG_MAX = 200
@@ -1091,7 +1165,7 @@ def _settings():
     return cfg, (cfg.get("settings") or {})
 
 
-def enforce_retention(dry_run=False):
+def enforce_retention(dry_run=False, account=""):
     """按「保留份数」清理：每台设备只留最新 N 份，多出来的移入回收站。"""
     cfg, st = _settings()
     try:
@@ -1100,7 +1174,7 @@ def enforce_retention(dry_run=False):
         keep = 0
     if keep <= 0:
         return {"ok": True, "removed": 0, "reason": "保留份数未设置"}
-    _base, _acc, devdir = _find_backup_root()
+    devdir = _devdir_for(account)
     if not devdir:
         return {"ok": False, "error": "备份目录不可读"}
     removed, details = 0, []
@@ -1120,7 +1194,7 @@ def enforce_retention(dry_run=False):
                 details.append({"device": dev.name, "batch": old, "would_move": True})
                 removed += 1
                 continue
-            r = trash_batch(dev.name, old)
+            r = trash_batch(dev.name, old, account)
             if r.get("ok"):
                 removed += 1
                 details.append({"device": dev.name, "batch": old,
@@ -1132,10 +1206,9 @@ def enforce_retention(dry_run=False):
     return {"ok": True, "removed": removed, "keep": keep, "details": details}
 
 
-def verify_batch(name, batch_id, budget=20.0):
+def verify_batch(name, batch_id, budget=20.0, account=""):
     """批次校验：逐文件确认可读、统计大小，结果记进 records[]（澎湃备份的校验徽标）。"""
-    _base, _acc, devdir = _find_backup_root()
-    dev = _find_device_dir(devdir, name)
+    dev = _device_dir_for(name, account)
     if not dev:
         return {"ok": False, "error": "找不到设备目录：%s" % name}
     src = _batch_source(dev, batch_id)
@@ -1241,12 +1314,13 @@ def run_scheduled(force=False):
             return {"ok": True, "skipped": "今天已执行"}
     parts = []
     try:
-        r = enforce_retention()
-        parts.append("清理 %s 份" % r.get("removed", 0))
+        removed = sum(int(enforce_retention(account=f).get("removed") or 0)
+                      for f in (account_folders() or [""]))
+        parts.append("清理 %s 份" % removed)
     except Exception as e:
         parts.append("清理失败：%s" % e)
     try:
-        n = auto_purge_trash()
+        n = auto_purge_all()
         parts.append("回收站清理 %s 项" % n)
     except Exception as e:
         parts.append("回收站清理失败：%s" % e)
@@ -1329,16 +1403,21 @@ def restore_sources(name, account=""):
     return {"ok": True, "enabled": True, "items": out}
 
 
-def restore_from_device(target, source, batch_id):
-    """把 source 设备的批次复制到 target 设备目录（复制不搬移，源数据保留）。"""
+def restore_from_device(target, source, batch_id, account=""):
+    """把 source 设备的批次复制到 target 设备目录（复制不搬移，源数据保留）。
+
+    只允许同一账号内互拷：两个设备目录必须同属一个账号，绝不跨账号搬运数据。
+    """
     st = settings_view()
     if not st["crossDeviceRestore"]:
         return {"ok": False, "error": "跨设备恢复未开启"}
-    _base, _acc, devdir = _find_backup_root()
-    src_dev = _find_device_dir(devdir, source)
-    dst_dev = _find_device_dir(devdir, target)
+    folder = account or _active_account_folder()
+    src_dev = _device_dir_for(source, folder)
+    dst_dev = _device_dir_for(target, folder)
     if not src_dev or not dst_dev:
         return {"ok": False, "error": "设备目录不存在"}
+    if os.path.dirname(src_dev) != os.path.dirname(dst_dev):
+        return {"ok": False, "error": "不允许跨账号恢复数据（源与目标不在同一账号）"}
     if source == target:
         return {"ok": False, "error": "源设备与目标设备相同"}
     src = _batch_source(src_dev, batch_id)

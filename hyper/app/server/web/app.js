@@ -1098,6 +1098,7 @@ async function loadBackupAccounts() {
     bkFilterAccount = (bkFilterAccount === folder) ? '' : folder;   // 再点一次取消
     bkpRenderGrid();
     loadBackupAccounts();
+    bkpLoadTrash();          // 回收站跟着账号走，不显示别的账号的条目
     const grid = document.getElementById('bkpDeviceGrid');
     if (grid && bkFilterAccount) grid.scrollIntoView({block: 'nearest'});
   }));
@@ -1441,7 +1442,7 @@ async function loadBackupDevice(name, account="") {
       if (th) th.textContent = '';
       batches.querySelectorAll('.bkp-record').forEach((el) =>
         el.classList.toggle('selected', el.dataset.batch === batchId));
-      bkpLoadBatchDetail(name, batchId);
+      bkpLoadBatchDetail(name, batchId, account);
     };
     batches.querySelectorAll('.bkp-record').forEach((el) =>
       el.addEventListener('click', () => pick(el.dataset.batch)));
@@ -1502,11 +1503,12 @@ async function bkpLoadCrossSources(name) {
     if (!confirm('把 ' + el.dataset.src + ' 的批次 ' + el.dataset.cross + ' 复制到本设备？')) return;
     const res = await api('/api/backup/restore-cross', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target: name, source: el.dataset.src, batch: el.dataset.cross }),
+    body: JSON.stringify({ target: name, source: el.dataset.src, batch: el.dataset.cross,
+                           account: bkCurrentAccount || '' }),
     });
     if (!res.ok) alert(res.error || '恢复失败');
     else alert('已恢复到本机：' + (res.size_human || '') + ' / ' + res.files + ' 个文件');
-    await Promise.all([bkpLoadDevice(name), bkpLoadTrash(), bkpLoadMaint()]);
+    await Promise.all([loadBackupDevice(name, bkCurrentAccount), bkpLoadTrash(), bkpLoadMaint()]);
   }));
 }
 
@@ -1561,9 +1563,13 @@ async function bkpLoadMaint() {
 async function bkpLoadTrash() {
   const box = document.getElementById('bkpTrashList');
   if (!box) return;
-  const r = await api('/api/backup/trash');
+  // 回收站严格按账号过滤：优先备份页选中的账号，其次当前生效账号。
+  const acct = bkFilterAccount || bkActiveFolder || '';
+  const r = await api('/api/backup/trash' + (acct ? '?account=' + encodeURIComponent(acct) : ''));
+  const scope = document.getElementById('bkpTrashScope');
+  if (scope) scope.textContent = r.account ? ('账号 ' + r.account) : '';
   if (!r.available) {
-    box.innerHTML = '<div class="empty">备份目录不可读</div>';
+    box.innerHTML = '<div class="empty">' + esc(r.reason || '备份目录不可读') + '</div>';
     return;
   }
   const items = r.items || [];
@@ -1577,23 +1583,25 @@ async function bkpLoadTrash() {
     '<time>' + esc(x.batch_id) + ' · ' + esc(x.deleted_at_human) + '</time></span>' +
     '<span class="bkp-rec-stat">' + esc(x.size_human) + ' · ' + x.files + ' 个文件</span>' +
     '<span class="actions" style="margin:0">' +
-    '<button class="ghost" type="button" data-restore="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) + '">恢复</button>' +
-    '<button class="danger" type="button" data-purge="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) + '">彻底删除</button>' +
+    '<button class="ghost" type="button" data-restore="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) +
+    '" data-acct="' + esc(x.account_folder || acct) + '">恢复</button>' +
+    '<button class="danger" type="button" data-purge="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) +
+    '" data-acct="' + esc(x.account_folder || acct) + '">彻底删除</button>' +
     '</span></div>').join('');
   box.querySelectorAll('[data-restore]').forEach((el) => el.addEventListener('click', async () => {
     const res = await api('/api/backup/restore', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.restore }),
+      body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.restore, account: el.dataset.acct || '' }),
     });
     if (!res.ok) alert(res.error || '恢复失败');
     await bkpLoadTrash();
-    if (bkpSel.name === el.dataset.dev) bkpLoadDevice(bkpSel.name).catch(() => {});
+    if (bkpSel.name === el.dataset.dev) loadBackupDevice(bkpSel.name, el.dataset.acct || bkCurrentAccount).catch(() => {});
   }));
   box.querySelectorAll('[data-purge]').forEach((el) => el.addEventListener('click', async () => {
     if (!confirm('彻底删除后不可恢复，确定？')) return;
     const res = await api('/api/backup/purge', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.purge }),
+      body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.purge, account: el.dataset.acct || '' }),
     });
     if (!res.ok) alert(res.error || '删除失败');
     bkpLoadTrash();
@@ -1610,13 +1618,14 @@ const BKP_CAT_ICONS = {
   apps: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>',
 };
 
-async function bkpLoadBatchDetail(name, batchId) {
+async function bkpLoadBatchDetail(name, batchId, account="") {
   const detail = document.getElementById('bkpBatchDetail');
   const hint = document.getElementById('bkpDetailHint');
   if (!detail) return;
   hint.textContent = batchId;
   detail.innerHTML = '<div class="empty">读取中…</div>';
-  const r = await api('/api/backup/batch?name=' + encodeURIComponent(name) + '&id=' + encodeURIComponent(batchId));
+  const r = await api('/api/backup/batch?name=' + encodeURIComponent(name) + '&id=' + encodeURIComponent(batchId) +
+    (account ? '&account=' + encodeURIComponent(account) : ''));
   if (!r.ok) {
     detail.innerHTML = '<div class="empty">' + esc(r.error || '读取失败') + '</div>';
     return;
@@ -1705,7 +1714,8 @@ $('#bkpTrashBatch') && $('#bkpTrashBatch').addEventListener('click', async () =>
   if (!confirm('把批次 ' + bkpSel.batch + ' 移入回收站？')) return;
   const r = await api('/api/backup/trash', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: bkpSel.name, batch: bkpSel.batch }),
+    body: JSON.stringify({ name: bkpSel.name, batch: bkpSel.batch,
+                           account: bkCurrentAccount || '' }),
   });
   if (!r.ok) {
     if (hint) hint.textContent = r.error || '移入回收站失败';
@@ -1714,7 +1724,7 @@ $('#bkpTrashBatch') && $('#bkpTrashBatch').addEventListener('click', async () =>
   if (hint) hint.textContent = '已移入回收站：' + (r.size_human || '');
   await bkpLoadTrash();
   loadBackupInfo().catch(() => {});
-  bkpLoadDevice(bkpSel.name).catch(() => {});
+  loadBackupDevice(bkpSel.name, bkCurrentAccount).catch(() => {});
 });
 bkpLoadTrash();
 setInterval(() => {

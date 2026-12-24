@@ -95,8 +95,8 @@
       <div class="panel" id="mixOutputsPanel">
         <div class="panel-head"><h3>输出设备（多选）</h3><button id="refreshMiplayOutputs" class="ghost">刷新设备</button></div>
         <div id="miplayLoginHint" class="banner warn hidden">
-          <span id="miplayLoginText">请先在小米账号页扫码登录</span>
-          <a href="#account" id="gotoAccount" class="link-btn">前往小米账号页</a>
+          <span id="miplayLoginText">请先在设置页扫码登录小米账号</span>
+          <a href="#settings" id="gotoAccount" class="link-btn">前往设置页</a>
         </div>
         <div id="miplayMultiHint" class="banner warn hidden">
           <span id="miplayMultiReason"></span>
@@ -244,11 +244,11 @@
         <p class="note">开启后，可在设备抽屉里把「其它设备」的备份批次恢复到本机（复制，源数据保留）。关闭时只能恢复本设备自己的批次。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>回收站</h3>
+        <div class="panel-head"><h3>回收站</h3><span class="hint" id="bkpTrashScope"></span>
           <div class="actions" style="margin:0"><button id="bkpTrashRefresh" class="ghost">刷新</button></div>
         </div>
         <div id="bkpTrashList" class="bkp-trash"><div class="empty">正在读取回收站…</div></div>
-        <p class="note">回收站位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
+        <p class="note">只显示当前备份账号的回收站，位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
       </div>
               <div class="panel">
         <div class="panel-head"><h3>备份根目录</h3><span class="hint">澎湃备份存储位置</span></div>
@@ -299,7 +299,7 @@
       </div>
     </div>
     <section id="settings" class="page">
-      <div class="block-head"><span class="badge">07</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
+      <div class="block-head"><span class="badge">06</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
       <div class="panel">
         <div class="panel-head"><h3>广播名称与开关</h3><span class="hint">妙播与文件共享共用同一个名字</span></div>
         <label>设备名称（手机投音与文件管理器看到的是同一个）

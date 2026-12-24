@@ -182,7 +182,8 @@ class Config:
     alsa_command: str = "aplay"
 
     # HTTP WAV egress for XiaoAi speakers
-    stream_bind_host: str = "0.0.0.0"
+    # 空 = 自动取本机 LAN 地址；显式配置才覆盖。默认不再监听 0.0.0.0（上架合规）。
+    stream_bind_host: str = ""
     stream_bind_port: int = 18821
     stream_advertise_host: str = ""
     stream_advertise_port: int = 0
@@ -272,6 +273,7 @@ _ENV_MAP = {
     "MIKE_MIPLAY_CONF_DIR": ("identity_dir", str),
     "MIKE_MIPLAY_ALSA_DEVICE": ("alsa_device", str),
     "MIKE_MIPLAY_STREAM_PORT": ("stream_bind_port", int),
+    "MIKE_MIPLAY_STREAM_BIND_HOST": ("stream_bind_host", str),
     "MIKE_MIPLAY_ADVERTISE_HOST": ("stream_advertise_host", str),
     "MIKE_MIPLAY_XIAOMI_COOKIE": ("xiaomi_cookie", str),
     "MIKE_MIPLAY_TOKEN_STORE": ("xiaomi_token_store", str),

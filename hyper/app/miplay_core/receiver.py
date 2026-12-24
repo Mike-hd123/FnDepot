@@ -241,7 +241,8 @@ class MiPlayReceiver:
                     self._handle_fanout_client, self.cfg.pcm_host, self.cfg.pcm_fanout_port
                 )
                 self._fanout_port = self._fanout_server.sockets[0].getsockname()[1]
-                log.info("PCM 分发口 0.0.0.0:%s（音箱推流订阅）", self._fanout_port)
+                log.info("PCM 分发口 %s:%s（音箱推流订阅）",
+                         self.cfg.pcm_host, self._fanout_port)
             cmd = [
                 self.bin_path,
                 # 必须带 --serve：只有 serve 模式才会应答手机的明文握手（cmd 54/41）

@@ -15,19 +15,36 @@
 用法（建议用配套的 miplay-advert.sh 起停）：
 
   sudo python3 miplay-advert-meopro1.py --instance 4D453031 --name MePro1 \
-      --ip 192.168.5.2 --port 18832 --log /var/log/miplay-advert-meopro1.jsonl
+      --ip <本机LAN地址> --port 18832 --log /var/log/miplay-advert-meopro1.jsonl
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import json
+import os
 import signal
 import socket
 import struct
 import sys
 import threading
 import time
+
+
+def _default_ip() -> str:
+    """本机 LAN IPv4：不写死开发机网段（可用 LYRA_KCP_HOST 覆盖）。"""
+    env = os.environ.get("LYRA_KCP_HOST")
+    if env:
+        return env
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 53))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return "127.0.0.1"
 
 SERVICE = "_lyra-mdns._udp.local."
 MDNS_ADDR = ("224.0.0.251", 5353)
@@ -177,7 +194,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--instance", default="4D453031", help="8 位十六进制实例 ID")
     ap.add_argument("--name", default="MePro1", help="模型名（手机列表里显示）")
-    ap.add_argument("--ip", default="192.168.5.2")
+    ap.add_argument("--ip", default=_default_ip())
     ap.add_argument("--port", type=int, default=18832, help="广播里的 KCP 端口")
     ap.add_argument("--seconds", type=float, default=0, help="0 = 一直广播")
     ap.add_argument("--log", default="", help="JSONL 事件日志路径")

@@ -28,7 +28,8 @@ OUT="${RUN_DIR}/stdout.log"
 INSTANCE="${INSTANCE:-4D453031}"
 NAME="${NAME:-MePro1}"
 PORT="${PORT:-18832}"
-IP="${IP:-192.168.5.2}"
+IP="${IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+[ -n "$IP" ] || IP="127.0.0.1"
 
 mkdir -p "$RUN_DIR"
 chmod 755 "$RUN_DIR" 2>/dev/null || true

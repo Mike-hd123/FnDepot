@@ -16,7 +16,10 @@ MAIN_STORAGE="${VAR_DIR}/lyra-storage.json"
 ACCOUNTS_JSON="${VAR_DIR}/backup-accounts.json"
 PY_BIN="/usr/local/bin/python3.12"
 [ -x "$PY_BIN" ] || PY_BIN="/var/apps/python312/target/bin/python3"
-KCP_HOST="${LYRA_KCP_HOST:-192.168.5.2}"
+# 不给就用本机 LAN：不要写死开发机网段（换台 NAS 就广播不可达地址）
+_lan_ip() { hostname -I 2>/dev/null | awk '{print $1}'; }
+KCP_HOST="${LYRA_KCP_HOST:-$(_lan_ip)}"
+[ -n "$KCP_HOST" ] || KCP_HOST="127.0.0.1"
 KCP_PORT="${LYRA_KCP_PORT:-49520}"
 
 RUN_UID="$(id -u mike-hyper 2>/dev/null || echo 887)"

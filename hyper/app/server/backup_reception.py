@@ -139,7 +139,10 @@ def scan():
         if (row["device"], row["batch"]) in recs:
             continue
         try:
-            bi.verify_batch(row["device"], row["batch"])
+            # 设备可能不在「当前生效账号」下：逐个账号试，命中即止
+            for folder in (bi.account_folders() or [""]):
+                if bi.verify_batch(row["device"], row["batch"], account=folder).get("ok"):
+                    break
         except Exception:
             pass
     return {"ok": True, "items": merged}

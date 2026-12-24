@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import socket
 import struct
 import threading
 import time
@@ -18,6 +19,21 @@ from urllib.parse import urlparse
 from .fanout import Fanout, Subscription
 
 log = logging.getLogger("miplay_core.stream")
+
+_WILDCARD = ("", "0.0.0.0", "::", "[::]")
+
+
+def _lan_ipv4() -> str:
+    """本机 LAN IPv4（UDP connect 技巧，不发包）；取不到才回环。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 53))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return "127.0.0.1"
 
 
 def wav_header(sample_rate: int = 44100, channels: int = 2,
@@ -111,14 +127,22 @@ class StreamServer:
                 self.send_header("Content-Type", "audio/wav")
                 self.end_headers()
 
-        self._httpd = ThreadingHTTPServer(
-            (self.cfg.stream_bind_host, self.cfg.stream_bind_port), Handler
-        )
+        bind_host = self._bind_host()
+        self._httpd = ThreadingHTTPServer((bind_host, self.cfg.stream_bind_port), Handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever,
                                         name="miplay-wav-stream", daemon=True)
         self._thread.start()
         log.info("WAV stream listening on %s:%d",
-                 self.cfg.stream_bind_host, self._httpd.server_address[1])
+                 self._httpd.server_address[0], self._httpd.server_address[1])
+
+    def _bind_host(self) -> str:
+        """绑定地址：显式配置 > 广播地址 > 本机 LAN。永不落到 0.0.0.0。"""
+        for value in (getattr(self.cfg, "stream_bind_host", ""),
+                      getattr(self.cfg, "stream_advertise_host", "")):
+            host = (value or "").strip()
+            if host not in _WILDCARD:
+                return host
+        return _lan_ipv4()
 
     @property
     def bound_port(self) -> int:

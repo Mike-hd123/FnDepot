@@ -2482,6 +2482,8 @@ def start_speaker_stream():
     env = dict(os.environ)
     env["MH_MUSIC_DIR"] = SPEAKER_DIR
     env["MH_OUTPUTS"] = os.path.join(VAR_DIR, "miplay_outputs.json")
+    # 推流只绑本机 LAN 地址（可用 MH_SPEAKER_BIND 覆盖），不监听 0.0.0.0 与公网 IPv6。
+    env["MH_SPEAKER_BIND"] = os.environ.get("MH_SPEAKER_BIND") or local_ipv4() or "127.0.0.1"
     try:
         os.makedirs(SPEAKER_DIR, mode=0o700, exist_ok=True)
         log_path = os.path.join(SPEAKER_DIR, "stream.log")
@@ -2953,7 +2955,8 @@ class Handler(BaseHTTPRequestHandler):
             nm = (qs.get("name") or [""])[0]
             return self._json(backup_info.device_detail(nm, (qs.get("account") or [""])[0]))
         if p == "/api/backup/trash":
-            return self._json(backup_info.list_trash())
+            qs = urllib.parse.parse_qs(parsed.query)
+            return self._json(backup_info.list_trash((qs.get("account") or [""])[0]))
         if p == "/api/backup/log":
             q = urllib.parse.parse_qs(parsed.query)
             return self._json({"items": backup_info.list_op_log((q.get("limit") or ["50"])[0])})
@@ -2972,7 +2975,7 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(parsed.query)
             nm = (q.get("name") or [""])[0]
             bid = (q.get("id") or [""])[0]
-            return self._json(backup_info.batch_detail(nm, bid))
+            return self._json(backup_info.batch_detail(nm, bid, (q.get("account") or [""])[0]))
         if p.startswith("/api/"):
             return self._json({"error": "unknown api"}, 404)
         return self._static(p)
@@ -2993,11 +2996,13 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/backup/trash":
             data = self._body_json()
             return self._json(backup_info.trash_batch(
-                str(data.get("name") or ""), str(data.get("batch") or "")))
+                str(data.get("name") or ""), str(data.get("batch") or ""),
+                str(data.get("account") or "")))
         if p == "/api/backup/restore":
             data = self._body_json()
             return self._json(backup_info.restore_trash(
-                str(data.get("name") or ""), str(data.get("trash_id") or "")))
+                str(data.get("name") or ""), str(data.get("trash_id") or ""),
+                str(data.get("account") or "")))
         if p == "/api/backup/reception":
             return self._json(backup_reception.scan())
         if p == "/api/backup/settings":
@@ -3006,20 +3011,29 @@ class Handler(BaseHTTPRequestHandler):
             d = self._body_json()
             return self._json(backup_info.restore_from_device(
                 str(d.get("target") or ""), str(d.get("source") or ""),
-                str(d.get("batch") or "")))
+                str(d.get("batch") or ""), str(d.get("account") or "")))
         if p == "/api/backup/cleanup":
-            return self._json(backup_info.enforce_retention())
+            folders = backup_info.account_folders() or [""]
+            rows = [backup_info.enforce_retention(account=f) for f in folders]
+            return self._json({
+                "ok": all(r.get("ok") for r in rows),
+                "removed": sum(int(r.get("removed") or 0) for r in rows),
+                "details": [d for r in rows for d in (r.get("details") or [])],
+                "accounts": folders,
+            })
         if p == "/api/backup/verify":
             data = self._body_json()
             return self._json(backup_info.verify_batch(
-                str(data.get("name") or ""), str(data.get("batch") or "")))
+                str(data.get("name") or ""), str(data.get("batch") or ""),
+                account=str(data.get("account") or "")))
         if p == "/api/backup/schedule":
             data = self._body_json()
             return self._json(backup_info.run_scheduled(force=bool(data.get("force"))))
         if p == "/api/backup/purge":
             data = self._body_json()
             return self._json(backup_info.purge_trash(
-                str(data.get("name") or ""), str(data.get("trash_id") or "")))
+                str(data.get("name") or ""), str(data.get("trash_id") or ""),
+                str(data.get("account") or "")))
         if p == "/api/send":
             data = self._body_json()
             device_id = str(data.get("deviceId", "") or "")
@@ -3388,7 +3402,7 @@ def main():
         while True:
             try:
                 backup_info.run_scheduled()
-                backup_info.auto_purge_trash()
+                backup_info.auto_purge_all()
                 backup_reception.scan()
                 sync_secondary_smb_state()      # 主账号登录状态变化时校正副账号目录权限
             except Exception:

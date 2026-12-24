@@ -24,7 +24,10 @@ PY_BIN="/usr/local/bin/python3.12"
 RUN_USER="${LYRA_RUN_USER:-mike-hyper}"
 
 KCP_PORT="${LYRA_KCP_PORT:-49520}"
-KCP_HOST="${LYRA_KCP_HOST:-192.168.5.2}"
+# 不给就用本机 LAN：不要写死开发机网段
+_lan_ip() { hostname -I 2>/dev/null | awk '{print $1}'; }
+KCP_HOST="${LYRA_KCP_HOST:-$(_lan_ip)}"
+[ -n "$KCP_HOST" ] || KCP_HOST="127.0.0.1"
 STORAGE_CONFIG="${LYRA_STORAGE_CONFIG:-${VAR_DIR}/lyra-storage.json}"
 STORAGE_ARGS=()
 # 不传 --storage-config 时 dfs_runtime 不 ready，手机请求 DistributedFile 会被
