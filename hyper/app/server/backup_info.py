@@ -329,7 +329,7 @@ def _fresh_online(device, now=None):
     return bool(device.get("authenticated", True))
 
 
-def _linked_device_rows(devdir, snap_devs, live_devs):
+def _linked_device_rows(devdir, snap_devs, live_devs, account_folder=""):
     """三层并集：目录设备 ∪ application.json 设备 ∪ 在线设备。
 
     每行：name/device_id/online/last_seen(+human)/model/market_name/
@@ -354,6 +354,7 @@ def _linked_device_rows(devdir, snap_devs, live_devs):
                     "online": False, "last_seen": 0, "last_seen_human": "",
                     "size": size, "size_human": _human(size), "files": files,
                     "has_backup": bool(files) or size > 0,
+                    "account_folder": account_folder,
                 })
         except OSError:
             pass
@@ -524,6 +525,54 @@ def _no_perm_hint():
             "请到「文件管理」页点「选择并授权目录」，把备份根目录授权给本应用后即可查看。")
 
 
+ACCOUNT_FOLDER_RE = re.compile(r"^小米账号-\d{4}-[0-9a-f]{8,64}$")
+
+
+def _account_device_dirs():
+    """返回公共容器下所有账号的 (账号目录名, <账号>/device 路径)。"""
+    cfg = _read_json(_state_path()) or {}
+    container = str(((cfg.get("settings") or {}).get("path") or "")).strip().rstrip("/")
+    if not container or not os.path.isdir(container):
+        container = "/vol2/1000/hyper"
+    out = []
+    try:
+        for entry in sorted(os.scandir(container), key=lambda e: e.name):
+            if not entry.is_dir(follow_symlinks=False) or not ACCOUNT_FOLDER_RE.fullmatch(entry.name):
+                continue
+            for name in ("device", "guicang-devices", ".guicang-devices"):
+                devdir = os.path.join(entry.path, name)
+                if os.path.isdir(devdir):
+                    out.append((entry.name, devdir))
+                    break
+    except OSError:
+        pass
+    return out
+
+
+def _resolve_device_dir(name, account=""):
+    """按账号目录定位单台设备目录（account 为空时先找当前生效账号）。"""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    pairs = _account_device_dirs()
+    if account:
+        if not ACCOUNT_FOLDER_RE.fullmatch(str(account)):
+            return None
+        pairs = [p for p in pairs if p[0] == account]
+    else:
+        try:
+            active = str(json.load(open(os.path.join(VAR_DIR, "lyra-storage.json"),
+                                        encoding="utf-8")).get("accountFolder") or "")
+        except (OSError, ValueError):
+            active = ""
+        if active:
+            pairs = sorted(pairs, key=lambda p: 0 if p[0] == active else 1)
+    for _folder, devdir in pairs:
+        target = os.path.join(devdir, name)
+        if os.path.isdir(target):
+            return target
+    return pairs[0][1] if pairs else None
+
+
 def overview():
     """概览：服务状态、设备数、总占用、保留份数。
 
@@ -541,7 +590,21 @@ def overview():
     settings = cfg.get("settings") or {}
     base, accdir, devdir = _find_backup_root()
 
-    devices = _linked_device_rows(devdir, _snapshot_devices(), _live_devices())
+    snap_devs, live_devs = _snapshot_devices(), _live_devices()
+    devices = []
+    for folder, acc_devdir in _account_device_dirs():
+        devices.extend(_linked_device_rows(acc_devdir, snap_devs, live_devs, folder))
+    # 目录已经有的设备不再被"快照/在线并集"重复加一行；纯在线未备份设备标到当前生效账号
+    known_ids = {r["device_id"] for r in devices if r.get("account_folder")}
+    try:
+        active_folder = str(json.load(open(os.path.join(VAR_DIR, "lyra-storage.json"),
+                                           encoding="utf-8")).get("accountFolder") or "")
+    except (OSError, ValueError):
+        active_folder = ""
+    devices = [r for r in devices if r.get("account_folder") or r["device_id"] not in known_ids]
+    for r in devices:
+        if not r.get("account_folder"):
+            r["account_folder"] = active_folder
     # 每台设备最近一次成功接收的时间（用于"最近备份"展示）
     last_backup = {}
     for item in (cfg.get("receptions") or []):
@@ -609,18 +672,15 @@ def overview():
     }
 
 
-def device_detail(name):
+def device_detail(name, account=""):
     """单台设备的备份批次与文件清单。name 为设备目录名（型号--设备ID）。"""
-    if not name or "/" in name or "\\" in name or name.startswith("."):
-        return {"ok": False, "error": "设备名非法"}
-    base, accdir, devdir = _find_backup_root()
-    if not devdir:
+    target = _resolve_device_dir(name, account)
+    if target is None:
         return {"ok": False, "error": "未找到备份设备目录"}
-    if not os.access(devdir, os.R_OK):
-        return {"ok": False, "error": _no_perm_hint()}
-    target = os.path.join(devdir, name)
     if not os.path.isdir(target):
         return {"ok": False, "error": "设备不存在"}
+    if not os.access(target, os.R_OK):
+        return {"ok": False, "error": _no_perm_hint()}
     allb = os.path.join(target, ".AllBackup")
     batches = []
     if os.path.isdir(allb):
@@ -661,7 +721,8 @@ def device_detail(name):
     online = False
     last_seen_human = ""
     device_id = _device_id_of(name)
-    for row in _linked_device_rows(devdir, _snapshot_devices(), _live_devices()):
+    for row in _linked_device_rows(os.path.dirname(target), _snapshot_devices(),
+                                   _live_devices(), account):
         if row["name"] == name or (device_id and row["device_id"] == device_id):
             online = row["online"]
             last_seen_human = row["last_seen_human"]
@@ -1236,13 +1297,14 @@ def update_settings(patch):
     return {"ok": True, "changed": changed, "settings": settings_view()}
 
 
-def restore_sources(name):
+def restore_sources(name, account=""):
     """跨设备恢复：列出「其它设备」的批次（仅在开关打开时可用）。"""
     st = settings_view()
     if not st["crossDeviceRestore"]:
         return {"ok": False, "enabled": False,
                 "error": "跨设备恢复未开启：请先在备份页打开该开关"}
-    _base, _acc, devdir = _find_backup_root()
+    target = _resolve_device_dir(name, account) if name else None
+    devdir = os.path.dirname(target) if target else None
     if not devdir:
         return {"ok": False, "error": "备份目录不可读"}
     out = []

@@ -1041,6 +1041,7 @@ async function loadBackupAccounts() {
   if (!box) return;
   let r = null;
   try { r = await api('/api/backup/accounts'); } catch (e) { r = null; }
+  bkActiveFolder = (r && r.activeFolder) || "";
   const items = (r && r.accounts) || [];
   if (!items.length) {
     box.innerHTML = '<div class="empty">还没有登记过账号' +
@@ -1212,6 +1213,33 @@ function bkpPaintCapacity(r) {
   }
 }
 
+async function loadBackupSchedule() {
+  const box = document.getElementById('bkpSchedEnabled');
+  const time = document.getElementById('bkpSchedTime');
+  const meta = document.getElementById('bkpMaintMeta');
+  let r = null;
+  try { r = await api('/api/backup/schedule'); } catch (e) { r = null; }
+  if (box) box.checked = !!(r && r.enabled);
+  if (time && r && r.time) time.value = r.time;
+  if (meta && r) {
+    meta.innerHTML =
+      '<div><dt>定时备份</dt><dd>' + (r.enabled ? '已开启' : '未开启') + (r.time ? ' · ' + esc(r.time) : '') + '</dd></div>' +
+      '<div><dt>下次执行</dt><dd>' + esc(r.next_run || '—') + '</dd></div>' +
+      '<div><dt>上次执行</dt><dd>' + esc(r.last_run_human || '—') + '</dd></div>' +
+      '<div><dt>上次结果</dt><dd>' + esc(r.last_result || '—') + '</dd></div>';
+  }
+}
+const bkpSchedSave = document.getElementById('bkpSchedSave');
+if (bkpSchedSave) bkpSchedSave.addEventListener('click', async () => {
+  const enabled = !!(document.getElementById('bkpSchedEnabled') || {}).checked;
+  const when = (document.getElementById('bkpSchedTime') || {}).value || '03:00';
+  const r = await api('/api/backup/settings', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({scheduleEnabled: enabled, scheduleTime: when})});
+  toast(r.ok ? '定时备份设置已保存' : ('保存失败：' + (r.error || '未知错误')), !r.ok);
+  loadBackupSchedule();
+});
+
 async function loadBackupInfo() {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   const r = await api('/api/backup/info');
@@ -1225,6 +1253,7 @@ async function loadBackupInfo() {
   set('bkpSchedule', r.schedule_enabled ? ('已开启' + (r.schedule_time ? ' · ' + r.schedule_time : '')) : '未开启');
   set('bkpReceiver', r.receiver_enabled === null ? '—' : (r.receiver_enabled ? (r.receiver_paused ? '已暂停' : '运行中') : '已停用'));
   bkpPaintCapacity(r);
+  loadBackupSchedule().catch(() => {});
 
   const notice = document.getElementById('bkpNotice');
   const box = document.getElementById('bkpDeviceGrid');
@@ -1264,19 +1293,39 @@ async function loadBackupInfo() {
     const usage = d.has_backup
       ? ('已备份 ' + esc(d.size_human) + ' · ' + d.files + ' 个文件' + (d.last_backup_human ? ' · 最近 ' + esc(d.last_backup_human) : ''))
       : (d.online ? '已连接，还没有备份数据' : '未连接，还没有备份数据');
-    return '<button type="button" class="bkp-dev" data-name="' + esc(d.name) + '">' +
+    return '<button type="button" class="bkp-dev" data-name="' + esc(d.name) +
+      '" data-account="' + esc(d.account_folder || '') + '">' +
       bkpPhoneHtml(d.name) +
       '<span class="bkp-dev-meta"><h4>' + esc(model) + '</h4>' +
       '<p>' + usage + '</p>' +
       '<span class="bkp-dev-status">' + status +
-      (did ? '<span class="bkp-tag">' + esc(did.slice(0, 10)) + '</span>' : '') + '</span>' +
+      (did ? '<span class="bkp-tag">' + esc(did.slice(0, 10)) + '</span>' : '') +
+      (d.account_folder ? '<span class="bkp-tag">' + esc(d.account_folder.replace(/^小米账号-/, '')) + '</span>' : '') + '</span>' +
       '</span><span class="bkp-dev-arrow">›</span></button>';
   }).join('');
-  box.querySelectorAll('.bkp-dev').forEach((el) => el.addEventListener('click', () => bkpOpenDrawer(el.dataset.name)));
+  box.querySelectorAll('.bkp-dev').forEach((el) => el.addEventListener('click', async () => {
+    const acc = el.dataset.account || '';
+    if (acc && bkActiveFolder && acc !== bkActiveFolder) {
+      const list = await api('/api/backup/accounts');
+      const item = (list.accounts || []).find((x) => x.folder === acc);
+      if (item) {
+        const rr = await api('/api/backup/accounts', {method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: 'activate', accountKey: item.accountKey})});
+        toast(rr.ok ? ('已切换到 ' + acc + '（重启应用后备份服务生效）') : ('切换失败：' + (rr.error || '未知')), !rr.ok);
+        bkActiveFolder = acc;
+        loadBackupAccounts();
+      }
+    }
+    bkpOpenDrawer(el.dataset.name, acc);
+  }));
 }
 
-function bkpOpenDrawer(name) {
+let bkActiveFolder = "";
+let bkCurrentAccount = "";
+function bkpOpenDrawer(name, account="") {
   bkCurrent = name;
+  bkCurrentAccount = account;
   const backdrop = document.getElementById('bkpBackdrop');
   const mount = document.getElementById('bkpPhoneMount');
   const meta = document.getElementById('bkpDrawerMeta');
@@ -1293,21 +1342,22 @@ function bkpOpenDrawer(name) {
   document.getElementById('bkpBatchHint').textContent = '';
   document.getElementById('bkpLinks').hidden = true;
   backdrop.hidden = false;
-  loadBackupDevice(name);
+  loadBackupDevice(name, account);
 }
 
 function bkpCloseDrawer() {
   const backdrop = document.getElementById('bkpBackdrop');
   if (backdrop) backdrop.hidden = true;
   bkCurrent = '';
+  bkCurrentAccount = '';
 }
 
-async function loadBackupDevice(name) {
+async function loadBackupDevice(name, account="") {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   const batches = document.getElementById('bkpBatches');
   const meta = document.getElementById('bkpDrawerMeta');
   if (!batches || !meta) return;
-  const r = await api('/api/backup/device?name=' + encodeURIComponent(name));
+  const r = await api('/api/backup/device?name=' + encodeURIComponent(name) + (account ? '&account=' + encodeURIComponent(account) : ''));
   if (!r.ok) {
     batches.innerHTML = '<div class="empty">' + esc(r.error || '读取失败') + '</div>';
     return;
@@ -1388,7 +1438,7 @@ async function bkpLoadCrossSources(name) {
     box.hidden = true;
     return;
   }
-  const r = await api('/api/backup/restore-sources?name=' + encodeURIComponent(name));
+  const r = await api('/api/backup/restore-sources?name=' + encodeURIComponent(name) + (bkCurrentAccount ? '&account=' + encodeURIComponent(bkCurrentAccount) : ''));
   const items = (r.items || []);
   head.hidden = false;
   box.hidden = false;

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261224f">
+<link rel="stylesheet" href="style.css?v=20261224g">
 </head>
 <body>
 <div class="app">
@@ -210,7 +210,7 @@
         <div class="notice amber" id="bkpNotice" hidden></div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>备份账号</h3><span class="hint">登录过的账号记录（测试用）</span></div>
+        <div class="panel-head"><h3>备份账号</h3><span class="hint">登录过的账号与同时在线状态</span></div>
         <div id="bkpAccounts" class="bkp-accounts"><div class="empty">读取中…</div></div>
         <div class="actions">
           <button id="bkpAccountLogin" class="primary">用小米账号登录并登记</button>
@@ -263,6 +263,11 @@
 <div class="panel">
         <div class="panel-head"><h3>自动维护</h3>
           <div class="actions" style="margin:0"><button id="bkpCleanup" class="ghost">立即清理</button><button id="bkpMaintRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div class="bkp-sched">
+          <label>定时备份开关 <input type="checkbox" id="bkpSchedEnabled"></label>
+          <input type="time" id="bkpSchedTime" value="03:00" aria-label="定时备份时间">
+          <button id="bkpSchedSave" class="primary" type="button">保存</button>
         </div>
         <dl class="bkp-dl" id="bkpMaintMeta"></dl>
         <h4 class="bkp-sub">操作日志 <span class="hint" id="bkpLogHint"></span></h4>
@@ -384,6 +389,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261224f"></script>
+<script type="module" src="app.js?v=20261224g"></script>
 </body>
 </html>

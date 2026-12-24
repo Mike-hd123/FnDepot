@@ -2825,8 +2825,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/backup/info":
             return self._json(backup_info.overview())
         if p == "/api/backup/device":
-            nm = (urllib.parse.parse_qs(parsed.query).get("name") or [""])[0]
-            return self._json(backup_info.device_detail(nm))
+            qs = urllib.parse.parse_qs(parsed.query)
+            nm = (qs.get("name") or [""])[0]
+            return self._json(backup_info.device_detail(nm, (qs.get("account") or [""])[0]))
         if p == "/api/backup/trash":
             return self._json(backup_info.list_trash())
         if p == "/api/backup/log":
@@ -2842,7 +2843,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(backup_info.settings_view())
         if p == "/api/backup/restore-sources":
             q = urllib.parse.parse_qs(parsed.query)
-            return self._json(backup_info.restore_sources((q.get("name") or [""])[0]))
+            return self._json(backup_info.restore_sources((q.get("name") or [""])[0], (q.get("account") or [""])[0]))
         if p == "/api/backup/batch":
             q = urllib.parse.parse_qs(parsed.query)
             nm = (q.get("name") or [""])[0]
