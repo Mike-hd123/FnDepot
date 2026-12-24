@@ -16,7 +16,7 @@
 #   C) 抓包期手机直连了某端口且有数据       → 直连成立（v2 直绑即可，加固收尾）
 set -uo pipefail
 
-STORAGE="${STORAGE_JSON:-/vol1/@appdata/pengpai.yueqihe/lyra-storage.json}"
+STORAGE="${STORAGE_JSON:-/var/apps/mike-hyper/var/lyra-storage.json}"
 PHONE=""
 CAPTURE=0
 while [ $# -gt 0 ]; do

@@ -52,7 +52,10 @@ def _smbd_running():
 SMB_GUARD_KEYS = ("wide links", "follow symlinks")
 SMB_CONF_OURS = os.path.join(os.environ.get("VAR_DIR") or "/var/apps/mike-hyper/var",
                              "lyra-samba", "smb.conf")
-SMB_CONF_SYSTEM = ("/etc/samba/smb.conf", "/etc/samba/users/893.share.conf")
+# 系统共享配置：主配置 + 本应用运行账号自己的 users/<uid>.share.conf。
+# 不要写死别的应用的 uid——那个应用一旦卸载，这里就会读不到文件、误报软链投影不生效。
+SMB_CONF_SYSTEM = ("/etc/samba/smb.conf",
+                   "/etc/samba/users/%d.share.conf" % os.getuid())
 
 
 def _smb_conf_missing(path):

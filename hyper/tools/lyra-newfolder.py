@@ -115,7 +115,7 @@ def process_new_dir(dev_dir: Path, name: str, target: Path):
         os.rename(src, dst)                # 原子 mv（同文件系统）
         os.symlink(dst, src)               # 原位建软链
         try:
-            os.chown(src, 893, 901)        # pengpai.yueqihe:AppUsers（与设备目录一致）
+            os.chown(src, 887, 901)        # mike-hyper:AppUsers（与设备目录一致）
         except OSError:
             pass
         log(f"重定向 {dev_dir.name}/{name} -> {dst}")
