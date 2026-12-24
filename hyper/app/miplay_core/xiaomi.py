@@ -319,7 +319,15 @@ class XiaomiController:
         if str(detail.get("audio_id") or "") != aid:
             return False
         try:
-            return bool(await self._mina.player_stop(target.device_id))
+            # 停的时候带上 play 用的 audio_id：云端是按 audio_id 认会话的，
+            # 只发 action=stop 时有些音箱会把状态留在「播放中」
+            # （表现为 stray stop 反复返回成功、但状态一直不落）。
+            stopped = await self._mina.ubus_request(
+                target.device_id, 'player_play_operation', 'mediaplayer',
+                {'action': 'stop', 'media': 'app_ios', 'audio_id': aid})
+            if not stopped:
+                stopped = bool(await self._mina.player_stop(target.device_id))
+            return stopped
         except Exception as exc:
             log.debug("speaker %s stray stop failed: %s", did, exc)
             return False

@@ -56,6 +56,7 @@ class StreamServer:
         # PCM 断流超过 idle_timeout 就主动关掉这条 HTTP 流：音箱读到 EOF 才会
         # 退出"播放中"状态。否则连接一直挂着但没数据，音箱会永远显示在播放。
         self.idle_timeout = float(idle_timeout)
+        # 明确的「停止投送」由 abort_all() 立即收流；正常空档仍靠 idle_timeout
         # 每个音箱连接都回退这么多音频再开始播：两台音箱因此对齐到同一时间轴。
         frame = int(cfg.channels) * int(cfg.sample_width)
         self._prefill_bytes = int(cfg.sample_rate) * frame * 300 // 1000
@@ -184,6 +185,7 @@ class StreamServer:
         with self._lock:
             self._subs.add(sub)
             self.clients += 1
+            self._stopping = False
         try:
             # 裸 WAV 流：先写标准 RIFF/WAVE 头，随后直接写 PCM 字节。
             # 不用 Transfer-Encoding: chunked —— 嵌入式播放器（小米音箱）
@@ -199,6 +201,8 @@ class StreamServer:
             # 流逝时间喂等量，保证给音箱的字节流长期严格 1x 实时。
             last_feed = last_data
             while True:
+                if self._stopping:
+                    break
                 chunk = sub.read(0.5)
                 if chunk is None:
                     idle = time.monotonic() - last_data
@@ -236,6 +240,21 @@ class StreamServer:
             with self._lock:
                 self._subs.discard(sub)
                 self.clients = max(0, self.clients - 1)
+
+    def abort_all(self) -> None:
+        """手机停止投送时立刻收掉所有流：音箱读到 EOF 才会退出「播放中」。
+
+        正常播放中的几百毫秒空档仍由 idle_timeout 兜（避免误判成断流），
+        只有明确的会话结束（media_done / media_eof / TEARDOWN）才走这里。
+        """
+        self._stopping = True
+        with self._lock:
+            subs = list(self._subs)
+        for sub in subs:
+            try:
+                sub.close()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         if self._httpd:

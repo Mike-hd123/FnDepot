@@ -188,6 +188,11 @@ async def _serve_async(args: argparse.Namespace) -> int:
     def on_event(event: dict) -> None:
         nonlocal volume_task, pending_volume
         name = str(event.get("event") or event.get("type") or "")
+        # 手机端「停止投送」：桥会吐 media_done / media_eof / wfd_teardown。
+        # 立刻收掉音箱流，音箱读到 EOF 才退出「播放中」，不必等 12 秒 idle。
+        if name in ("media_done", "media_eof", "wfd_teardown"):
+            stream.abort_all()
+            return
         if name != "volume" or xiaomi is None or not pushed_dids:
             return
         raw = event.get("percent")

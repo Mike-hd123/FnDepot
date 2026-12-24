@@ -286,6 +286,12 @@ start_lyra() {
   else
     log "WARN: 缺少 lyra-kcp.sh（${LYRA_KCP_SH}），跳过"
   fi
+  # 广播自检：Lyra 广播由 python(128) 与 rust 桥(256) 两个进程各发一条，实例 ID /
+  # kcp_port / state_version 必须一致，否则手机会在两条记录间反复重解析（妙播「会断」）。
+  # 唯一控制点见 tools/lyra-broadcast.sh；这里只做启动后自检，不阻塞启动。
+  if [ -x "${APP_DIR}/tools/lyra-broadcast.sh" ]; then
+    ( sleep 20; "${APP_DIR}/tools/lyra-broadcast.sh" status 2>&1 | sed 's/^/[broadcast] /' >> "$LOG_FILE" ) &
+  fi
   if [ -x "$LYRA_ACCOUNTS_SH" ]; then
     log "start lyra-accounts subservices"
     "$LYRA_ACCOUNTS_SH" start >> "$LOG_FILE" 2>&1 || log "WARN: lyra-accounts 启动失败"
