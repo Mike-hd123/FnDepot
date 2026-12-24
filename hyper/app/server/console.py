@@ -638,13 +638,13 @@ def save_lyra_setting(key, value):
 
 def delete_mode():
     value = str((load_lyra_settings().get("settings") or {}).get("deleteMode") or "").strip().lower()
-    return value if value in DELETE_MODES else "trash"
+    return value if value in DELETE_MODES else "system"
 
 
 def save_delete_mode(mode):
     mode = str(mode or "").strip().lower()
     if mode not in DELETE_MODES:
-        return False, "删除方式只能是 trash（回收站）或 direct（直接删除）"
+        return False, "删除方式只能是 system（系统回收站）或 direct（直接删除）"
     try:
         save_lyra_setting("deleteMode", mode)
     except Exception as e:
@@ -705,8 +705,8 @@ FS_BROADCAST_SETTING = "/api/settings/fs-broadcast"
 CLOUD_REG_SETTING = "/api/cloud-registration"
 LOGGING_SETTING = "/api/settings/logging"
 DELETE_MODE_SETTING = "/api/settings/delete-mode"
-DELETE_MODES = ("trash", "direct")
-DELETE_MODE_LABELS = {"trash": "放到回收站", "direct": "直接删除"}
+DELETE_MODES = ("system", "direct")
+DELETE_MODE_LABELS = {"system": "放到系统回收站", "direct": "直接删除"}
 LOG_DIR = os.environ.get("LOG_DIR") or os.path.join(
     os.environ.get("SHARE_ROOT", "/var/apps/mike-hyper/shares/mike-hyper"), "log")
 LOG_CONFIG_FILE = os.path.join(VAR_DIR, "logging.json")

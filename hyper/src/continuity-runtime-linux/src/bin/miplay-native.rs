@@ -136,6 +136,16 @@ macro_rules! take_value {
 
 /// 解析 `--control-key` 的十六进制串。只接受 16/24/32 字节（AES-128/192/256）。
 /// 失败时给出明确原因，绝不回显密钥内容。
+/// 控制端口绑定地址：默认 127.0.0.1（审核要求不默认暴露 0.0.0.0），
+/// 需要跨机调试时用 MIKE_MIPLAY_CONTROL_BIND 显式指定。
+fn control_bind_addr() -> String {
+    std::env::var("MIKE_MIPLAY_CONTROL_BIND")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
+}
+
 fn parse_hex_key(raw: &str) -> anyhow::Result<Vec<u8>> {
     let cleaned: String = raw.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
     anyhow::ensure!(!cleaned.is_empty(), "--control-key is empty");
@@ -585,7 +595,7 @@ fn run_receive(
         eprintln!("[miplay-native] control listener disabled (--control-port 0)");
         None
     } else {
-        let addr = format!("0.0.0.0:{}", args.control_port);
+        let addr = format!("{}:{}", control_bind_addr(), args.control_port);
         let mut server = control::server::ControlServer::bind(
             &addr,
             control_key.as_deref(),
@@ -599,7 +609,8 @@ fn run_receive(
         })?;
         server.set_same_account(args.same_account);
         eprintln!(
-            "[miplay-native] control listener on 0.0.0.0:{} (has_key={})",
+            "[miplay-native] control listener on {}:{} (has_key={})",
+            control_bind_addr(),
             args.control_port,
             server.has_key()
         );
@@ -836,7 +847,7 @@ fn run_serve(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'static 
         args.control_port != 0,
         "--serve requires a non-zero --control-port"
     );
-    let addr = format!("0.0.0.0:{}", args.control_port);
+    let addr = format!("{}:{}", control_bind_addr(), args.control_port);
     let listener = TcpListener::bind(&addr)?;
     listener.set_nonblocking(true)?;
     // 本端上报的 did：默认用真机取样里第三方桥接报的那个 14 位数字，
@@ -1426,7 +1437,7 @@ fn run_control_only(args: &Args, shutdown: Arc<AtomicBool>) -> anyhow::Result<&'
     } else {
         Some(parse_hex_key(&args.control_key_hex)?)
     };
-    let addr = format!("0.0.0.0:{}", args.control_port);
+    let addr = format!("{}:{}", control_bind_addr(), args.control_port);
     let mut server =
         control::server::ControlServer::bind(&addr, key.as_deref(), shutdown.clone())?;
     server.set_same_account(args.same_account);

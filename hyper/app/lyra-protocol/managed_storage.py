@@ -358,10 +358,8 @@ class ManagedStorage:
         return [PathInfo(20, self.share, dfs_path, total, avail, sub_paths=tuple(subs))]
 
     # ── 授权目录内的删除（文件管理器删文件/文件夹）─────────────────────────
-    TRASH_DIR = ".hyper-trash"
-
     def delete_mode(self):
-        """删除方式：trash（默认，进回收站）| direct（直接删除）。
+        """删除方式：system（默认，进 fnOS 系统回收站）| direct（直接删除）。
 
         读 <VAR>/lyra-settings.json 的 settings.deleteMode；读不到就按默认 trash。
         """
@@ -375,17 +373,78 @@ class ManagedStorage:
             except (OSError, ValueError):
                 continue
             mode = str(((data or {}).get("settings") or {}).get("deleteMode") or "").strip().lower()
-            if mode in ("trash", "direct"):
+            if mode in ("system", "direct"):
                 return mode
-        return "trash"
+        return "system"
+
+    @staticmethod
+    def _system_trash_dir(root):
+        """fnOS 系统回收站目录：<卷>/<uid>/.@#local/trash/<共享名>。
+
+        形如 /vol2/1000/download → /vol2/1000/.@#local/trash/download；
+        父目录名不是纯数字（非用户根）时返回 None，退回应用回收站。
+        """
+        home = root.parent
+        if not home.name.isdigit():
+            return None
+        return home / ".@#local" / "trash" / root.name
+
+    @staticmethod
+    def _trash_conflict(dest, is_dir):
+        """系统回收站按原名存放，重名时按 "名字 (n)" 递增。"""
+        if not (dest.exists() or dest.is_symlink()):
+            return dest
+        n = 1
+        while True:
+            if is_dir:
+                cand = dest.with_name("%s (%d)" % (dest.name, n))
+            else:
+                cand = dest.with_name("%s (%d)%s" % (dest.stem, n, dest.suffix))
+            if not (cand.exists() or cand.is_symlink()):
+                return cand
+            n += 1
+
+    def _move_to_system_trash(self, real, root):
+        """把条目移进 fnOS 系统回收站，并写 trim-trashbin-record 元数据。
+
+        失败抛 OSError，由调用方退回应用回收站。
+        """
+        trash = self._system_trash_dir(root)
+        if trash is None:
+            raise OSError("no system trash for %s" % root)
+        trash.mkdir(parents=True, exist_ok=True)
+        dest = self._trash_conflict(trash / real.name, real.is_dir())
+        try:
+            os.rename(real, dest)
+        except OSError:
+            if real.is_dir():
+                shutil.copytree(real, dest, symlinks=True)
+                shutil.rmtree(real)
+            else:
+                shutil.copy2(real, dest, follow_symlinks=False)
+                os.unlink(real)
+        try:
+            uid = int(root.parent.name)
+        except ValueError:
+            uid = os.getuid()
+        try:
+            os.setxattr(dest, b"user.trim-trashbin-record",
+                        ("u:%d,t:%d" % (uid, int(time.time()))).encode())
+        except OSError:
+            # 没有元数据文件管理器就看不到，回滚后交给应用回收站
+            try:
+                os.rename(dest, real)
+            except OSError:
+                pass
+            raise
+        return dest
 
     def delete_entry(self, peer, path, *, device_id=None):
         """删除授权目录里的文件/文件夹。
 
         - 投影软链本身：只删链接，不动目标
         - 目标必须真实落在系统授权目录内，且不能是授权目录根
-        - trash 模式：同盘 rename 到 <授权目录>/.hyper-trash/<时间戳>__<名字>（点开头，手机不可见）
-        - direct 模式：直接 unlink / rmtree
+        - direct 模式 / 系统回收站不可用时：直接 unlink / rmtree
         """
         target, _parts, _restore = self._storage_path(path, device_id)
         if target.is_symlink():
@@ -409,26 +468,18 @@ class ManagedStorage:
             else:
                 os.unlink(real)
             return True
-        # 回收站：同文件系统 rename，避免大目录复制
-        trash = owner / self.TRASH_DIR
-        trash.mkdir(mode=0o700, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        name = real.name or "item"
-        dest = trash / ("%s__%s" % (stamp, name))
-        n = 1
-        while dest.exists() or dest.is_symlink():
-            dest = trash / ("%s__%s_%d" % (stamp, name, n))
-            n += 1
-        try:
-            os.rename(real, dest)
-        except OSError:
-            # 跨设备等极端情况：退化成复制+删除
-            if real.is_dir():
-                shutil.copytree(real, dest, symlinks=True)
-                shutil.rmtree(real)
-            else:
-                shutil.copy2(real, dest, follow_symlinks=False)
-                os.unlink(real)
+        if mode == "system":
+            try:
+                self._move_to_system_trash(real, owner)
+                return True
+            except OSError as error:
+                # 系统回收站不可写（目录未授权等）：按直接删除处理，并留痕
+                sys.stderr.write("WARN: system trash unavailable for %s (%s), deleting directly\n"
+                                 % (real, error))
+        if real.is_dir() and not real.is_symlink():
+            shutil.rmtree(real)
+        else:
+            os.unlink(real)
         return True
 
     def samba_info(self):

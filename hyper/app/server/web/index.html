@@ -20,9 +20,9 @@
     <nav id="sideNav">
       <a class="nav active" data-page="transfer" href="#transfer" title="设备互传"><i>⇄</i><span>设备互传</span></a>
       <a class="nav" data-page="mixplay" href="#mixplay" title="设备妙播"><i>♪</i><span>设备妙播</span></a>
-      <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>⧉</i><span>设备控制</span></a>
+      <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>▣</i><span>设备控制</span></a>
       <a class="nav" data-page="fileshare" href="#fileshare" title="文件管理"><i>▤</i><span>文件管理</span></a>
-      <a class="nav" data-page="backup" href="#backup" title="备份信息"><i>⭳</i><span>备份信息</span></a>
+      <a class="nav" data-page="backup" href="#backup" title="备份信息"><i>⇩</i><span>备份信息</span></a>
       <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
     </nav>
     <div class="side-foot"><span id="footVersion">v1.3.0</span><br>fnOS 原生应用<br>
@@ -164,12 +164,12 @@
         <div class="panel-head"><h3>删除文件方式</h3><span class="hint">默认放回收站</span></div>
         <label>手机文件管理器删除文件 / 文件夹时
           <select id="deleteMode">
-            <option value="trash">放到回收站（默认，可找回）</option>
-            <option value="direct">直接删除（不进回收站）</option>
+            <option value="system">放到系统回收站（默认，可在文件管理器「回收站」里还原）</option>
+            <option value="direct">直接删除（不进回收站，不可找回）</option>
           </select>
         </label>
         <div class="actions"><button id="saveDeleteMode" class="primary">保存</button></div>
-        <p class="note">回收站放在每个授权目录下的隐藏目录 <code>.hyper-trash</code>（点开头，手机端看不到）；保存后立即生效，不用重启。</p>
+        <p class="note">默认进 fnOS 系统回收站（文件管理器「回收站」可见、可还原）；选「直接删除」则不可找回。保存后立即生效，不用重启。</p>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>文件共享存放目录</h3><span class="hint">互传接收目录</span></div>

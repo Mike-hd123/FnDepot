@@ -1,8 +1,8 @@
 """澎湃备份信息读取（只读）。
 
 数据来源：
-- /vol1/@appdata/pengpai.yueqihe/state/application.json —— 设置/保留份数/服务状态
-- /vol1/@appdata/pengpai.yueqihe/protocol/connection-status.json —— 设备连接诊断
+- 旧版备份应用的 application.json —— 设置/保留份数/服务状态（可选，环境变量显式给出）
+- 旧版备份应用的 connection-status.json —— 设备连接诊断（可选，环境变量显式给出）
 - <备份根>/<账号目录>/backups/guicang-devices/<设备名--设备ID>/ —— 每台设备目录
   - .AllBackup/<批次时间戳>/ —— 一次备份的全部文件
   - download -> 授权目录投影（补丁建的符号链接）
@@ -29,9 +29,12 @@ import re
 import shutil
 import time
 
-BACKUP_STATE = "/vol1/@appdata/pengpai.yueqihe/state"
-APP_JSON = os.path.join(BACKUP_STATE, "application.json")
-CONN_JSON = "/vol1/@appdata/pengpai.yueqihe/protocol/connection-status.json"
+# 旧版备份应用的状态文件（可选只读兼容）。默认不指向任何外部应用路径，
+# 需要读历史状态时由环境变量显式给出，避免把别的应用包名/绝对路径写死在包里。
+LEGACY_STATE = (os.environ.get("MH_LEGACY_BACKUP_STATE") or "").strip().rstrip("/")
+LEGACY_CONN = (os.environ.get("MH_LEGACY_CONN_JSON") or "").strip()
+APP_JSON = os.path.join(LEGACY_STATE, "application.json") if LEGACY_STATE else ""
+CONN_JSON = LEGACY_CONN
 
 # ── 迁移澎湃备份后端：优先用本应用自己的状态源 ─────────────────────────
 # 在线/离线：本应用 lyra 栈（native_udp_server.py）每次连上手机都会写
@@ -49,13 +52,21 @@ ONLINE_WINDOW = int(os.environ.get("BACKUP_ONLINE_WINDOW") or 900)
 
 
 def _state_path():
-    """设置/记录来源：优先自己的 backup-state.json，退回澎湃备份的 application.json。"""
-    return OWN_STATE_JSON if os.access(OWN_STATE_JSON, os.R_OK) else APP_JSON
+    """设置/记录来源：优先自己的 backup-state.json，没有可读的旧版状态时仍用自己的。"""
+    if os.access(OWN_STATE_JSON, os.R_OK):
+        return OWN_STATE_JSON
+    if APP_JSON and os.access(APP_JSON, os.R_OK):
+        return APP_JSON
+    return OWN_STATE_JSON
 
 
 def _conn_path():
     """在线状态来源：优先本应用 lyra 栈写的 connection-status.json。"""
-    return OWN_CONN_JSON if os.access(OWN_CONN_JSON, os.R_OK) else CONN_JSON
+    if os.access(OWN_CONN_JSON, os.R_OK):
+        return OWN_CONN_JSON
+    if CONN_JSON and os.access(CONN_JSON, os.R_OK):
+        return CONN_JSON
+    return OWN_CONN_JSON
 
 # 澎湃备份的六个内容分类（从 guicang-console 逆向实证：
 # const contentCategories=[['images',...],['communications',...],['files',...],
@@ -509,7 +520,7 @@ def _find_backup_root():
 
 
 def _no_perm_hint():
-    return ("无读取权限：备份目录属于澎湃备份应用（pengpai.yueqihe）。"
+    return ("无读取权限：备份目录当前不属于本应用。"
             "请到「文件管理」页点「选择并授权目录」，把备份根目录授权给本应用后即可查看。")
 
 

@@ -238,6 +238,8 @@ start_mixplay_core() {
   MIKE_MIPLAY_HOMES_FILE="${VAR_DIR}/miplay_homes.json" \
   MIKE_MIPLAY_ADVERTISE_HOST="$advertise_host" \
   MIKE_MIPLAY_BRIDGE_BIN="$bridge" \
+  MIKE_MIPLAY_CONTROL_BIND="${MIKE_MIPLAY_CONTROL_BIND:-127.0.0.1}" \
+  MH_SPEAKER_BIND="${MH_SPEAKER_BIND:-}" \
   MIKE_DEVICE_DATA_DIR="${HC_DATA}/hyperconnect-continuity" \
   MIKE_DEVICE_SESSION="${HC_DATA}/hyperconnect-continuity/session.json" \
   HOME="${HOME:-${TRIM_PKGHOME:-$VAR_DIR}}" \

@@ -226,7 +226,17 @@ fn main() -> anyhow::Result<()> {
             }
 
             let stream = LiveStream::new(48_000);
-            let addr: SocketAddr = ([0, 0, 0, 0], port).into();
+            // 审核要求：默认只绑本机 LAN 地址，避免 0.0.0.0 / IPv6 全域暴露。
+            // 音箱按 local_ip() 拼拉流 URL，绑到该地址不影响播放；MH_SPEAKER_BIND 可覆盖。
+            let bind_host = std::env::var("MH_SPEAKER_BIND")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(local_ip);
+            let bind_ip: std::net::IpAddr = bind_host
+                .parse()
+                .map_err(|_| anyhow::anyhow!("MH_SPEAKER_BIND 需要 IP 地址，收到 {bind_host}"))?;
+            let addr: SocketAddr = (bind_ip, port).into();
             stream.serve(addr)?;
             let base = format!("http://{}:{port}", local_ip());
             println!("SERVE_OK {base}/live.wav");

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """小米 MiConnect 云端设备注册（deviceType=20 → 手机「智能存储」）。
 
-协议逆向自澎湃备份（pengpai.yueqihe）的 protocol/：
+协议逆向自小米互联（澎湃）的 protocol/：
   ui_bridge.publish / identity_protocol / native_frames / qr_directory_probe.signed_call
 
 复用 mike-hyper 现有的 miconnect 会话与 lyra-identity，不需要重新扫码登录。

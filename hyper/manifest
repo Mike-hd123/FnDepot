@@ -1,7 +1,7 @@
 appname                    = mike-hyper
 version                    = 1.3.0-1
 display_name               = 澎湃互联
-desc                       = 澎湃互联 —— 单入口中文控制台（经 fnOS 统一网关 /app/mike-hyper 访问，复用系统登录鉴权）：HyperConnect 设备发现与文件互传 + 小米妙播本机接收端 + 应用内小米账号扫码登录。妙播接收仅作本机后台服务（127.0.0.1），不暴露独立控制台。
+desc                       = 澎湃互联 —— 单入口中文控制台（经 fnOS 统一网关 /app/mike-hyper 访问，复用系统登录鉴权）：HyperConnect 设备发现与文件互传 + 小米妙播本机接收端 + 应用内小米账号扫码登录。妙播推流默认只绑本机局域网地址（可用 MH_SPEAKER_BIND 覆盖），桥接控制端口固定回环 127.0.0.1，不监听 0.0.0.0 与公网 IPv6。
 platform                   = x86
 source                     = thirdparty
 maintainer                 = Mike
@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 合规适配：将最低系统版本要求提高到 1.2.0401。
+changelog                  = 修复应用停止后音箱推流子进程残留（停止即回收整棵进程树并校验端口释放）；音箱推流只绑本机局域网地址、桥接控制端口固定回环，不再监听 0.0.0.0；移除包内写死的外部应用路径与用户名；备份根改为公共路径并支持多账号目录结构；修正备份页在线状态与已备份列表显示；设备控制页不再自动启动；新增「关于」说明与免责声明。
