@@ -9,6 +9,7 @@
 import base64
 import http.client
 import http.cookiejar
+import hashlib
 import json
 import os
 import grp
@@ -1080,6 +1081,73 @@ def account_status():
         "localSession": os.path.isfile(os.path.join(HC_ACCOUNT_DIR, "session.json")),
         "error": err,
     }
+
+
+# ── 备份账号登记（测试用：记录登录过的小米账号）───────────────────────────
+BACKUP_ACCOUNTS = os.path.join(VAR_DIR, "backup-accounts.json")
+
+
+def _backup_account_key(uid):
+    """与 lyra-protocol/managed_storage.storage_account_key 同一算法。"""
+    return hashlib.sha256(b"guicang/storage-account/v1\0" + uid.encode("ascii")).hexdigest()
+
+
+def _account_folder_name(uid, key):
+    return "小米账号-%s-%s" % (str(uid)[-4:], key[:8])
+
+
+def load_backup_accounts():
+    try:
+        data = json.load(open(BACKUP_ACCOUNTS, encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [x for x in (data.get("accounts") or []) if isinstance(x, dict)]
+
+
+def save_backup_accounts(items):
+    tmp = BACKUP_ACCOUNTS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"accounts": items}, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, BACKUP_ACCOUNTS)
+    try:
+        os.chmod(BACKUP_ACCOUNTS, 0o600)
+    except OSError:
+        pass
+
+
+def record_backup_account():
+    """把当前登录的小米账号登记进列表（重复登录只更新 lastAt/count）。"""
+    st = account_status()
+    uid = str(st.get("userId") or "").strip()
+    if not st.get("loggedIn") or not uid.isdigit():
+        return None, "当前没有登录的小米账号，请先扫码登录"
+    key = _backup_account_key(uid)
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    items = load_backup_accounts()
+    cur = next((x for x in items if x.get("accountKey") == key), None)
+    if cur is None:
+        cur = {"accountKey": key, "uid": uid, "uidLast4": uid[-4:],
+               "folder": _account_folder_name(uid, key), "firstAt": now, "count": 0}
+        items.append(cur)
+    cur["lastAt"] = now
+    cur["count"] = int(cur.get("count") or 0) + 1
+    if st.get("displayName"):
+        cur["displayName"] = st.get("displayName")
+    save_backup_accounts(items)
+    return cur, ""
+
+
+def backup_accounts_view():
+    st = account_status()
+    uid = str(st.get("userId") or "")
+    key = _backup_account_key(uid) if uid.isdigit() else ""
+    items = load_backup_accounts()
+    for x in items:
+        x["current"] = bool(key) and x.get("accountKey") == key
+    items.sort(key=lambda x: x.get("lastAt") or "", reverse=True)
+    return {"ok": True, "loggedIn": bool(st.get("loggedIn")), "userId": uid,
+            "displayName": st.get("displayName") or "", "accountKey": key,
+            "accounts": items}
 
 
 def account_logout():
@@ -2494,6 +2562,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return self.wfile.write(data)
+        if p == "/api/backup/accounts":
+            return self._json(backup_accounts_view())
         if p == DELETE_MODE_SETTING:
             return self._json({"ok": True, "delete_mode": delete_mode(),
                                "modes": list(DELETE_MODES), "labels": DELETE_MODE_LABELS})
@@ -2756,6 +2826,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "path": str(data.get("path") or "").strip(),
                                "message": err})
+        if p == "/api/backup/accounts":
+            data = self._body_json()
+            action = str(data.get("action") or "").strip().lower()
+            if action == "sync":
+                cur, err = record_backup_account()
+                if err:
+                    return self._json({"ok": False, "error": err}, 400)
+                return self._json({"ok": True, "account": cur,
+                                   "message": "已登记账号 %s" % cur.get("folder")})
+            if action == "remove":
+                key = str(data.get("accountKey") or "").strip()
+                items = [x for x in load_backup_accounts() if x.get("accountKey") != key]
+                save_backup_accounts(items)
+                return self._json({"ok": True, "message": "已删除记录"})
+            return self._json({"ok": False, "error": "未知操作"}, 400)
         if p == DELETE_MODE_SETTING:
             data = self._body_json()
             ok, msg = save_delete_mode(data.get("delete_mode"))

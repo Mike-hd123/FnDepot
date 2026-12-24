@@ -210,6 +210,19 @@
         <div class="notice amber" id="bkpNotice" hidden></div>
       </div>
       <div class="panel">
+        <div class="panel-head"><h3>备份账号</h3><span class="hint">登录过的账号记录（测试用）</span></div>
+        <div id="bkpAccounts" class="bkp-accounts"><div class="empty">读取中…</div></div>
+        <div class="actions">
+          <button id="bkpAccountLogin" class="primary">用小米账号登录并登记</button>
+          <button id="bkpAccountSync" class="ghost">登记当前账号</button>
+        </div>
+        <div id="bkpQrPanel" class="qr-panel hidden">
+          <img id="bkpQrImg" alt="小米账号二维码" width="180" height="180">
+          <p id="bkpQrHint">用小米手机扫码并在手机上确认</p>
+        </div>
+        <p class="note">当前只登记账号身份与登录时间；副账号的独立 SMB 端点与投影规则尚未启用。</p>
+      </div>
+      <div class="panel">
         <div class="panel-head"><h3>已备份的设备</h3>
           <div class="actions" style="margin:0"><button id="bkpRefresh" class="ghost">刷新</button></div>
         </div>

@@ -39,7 +39,7 @@ function showPage(name) {
   if (name === 'remote') ensureRemote();
   if (name === 'fileshare') { loadFileShare(); loadCloudReg(); }
   if (name === 'settings') { loadLogging(); loadAccount(); }
-  if (name === 'backup') { loadBackupInfo().catch(() => {}); }
+  if (name === 'backup') { loadBackupInfo().catch(() => {}); loadBackupAccounts().catch(() => {}); }
 }
 document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e) => {
   e.preventDefault();
@@ -1028,6 +1028,76 @@ $('#accountLogout').addEventListener('click', async () => {
   toast(r.ok ? '已退出登录' : ('退出失败：' + (r.error || '未知错误')), !r.ok);
   await loadAccount(); await loadDevices();
 });
+
+// ===== 备份账号登记（测试用）=====
+let bkpQrTimer = null;
+function stopBkpQr() {
+  if (bkpQrTimer) { clearTimeout(bkpQrTimer); bkpQrTimer = null; }
+  const panel = document.getElementById('bkpQrPanel');
+  if (panel) panel.classList.add('hidden');
+}
+async function loadBackupAccounts() {
+  const box = document.getElementById('bkpAccounts');
+  if (!box) return;
+  let r = null;
+  try { r = await api('/api/backup/accounts'); } catch (e) { r = null; }
+  const items = (r && r.accounts) || [];
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">还没有登记过账号' +
+      (r && r.loggedIn ? '（当前已登录，可点「登记当前账号」）' : '') + '</div>';
+    return;
+  }
+  box.innerHTML = items.map((x) =>
+    '<div class="bkp-acct"><b>' + esc(x.displayName || ('尾号 ' + (x.uidLast4 || '----'))) + '</b>' +
+    '<span class="bkp-tag">' + esc(x.folder || '') + '</span>' +
+    (x.current ? '<span class="bkp-online">● 当前登录</span>' : '') +
+    '<p>首次 ' + esc(x.firstAt || '—') + ' · 最近 ' + esc(x.lastAt || '—') +
+    ' · 登录 ' + (x.count || 0) + ' 次</p>' +
+    '<button class="ghost" data-rm="' + esc(x.accountKey) + '">删除记录</button></div>').join('');
+  box.querySelectorAll('[data-rm]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('删除这条账号记录？（不影响当前登录状态）')) return;
+    const rr = await api('/api/backup/accounts', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: 'remove', accountKey: b.dataset.rm})});
+    toast(rr.ok ? '已删除记录' : ('删除失败：' + (rr.error || '未知错误')), !rr.ok);
+    loadBackupAccounts();
+  }));
+}
+async function syncBackupAccount() {
+  const r = await api('/api/backup/accounts', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action: 'sync'})});
+  toast(r.ok ? (r.message || '已登记') : ('登记失败：' + (r.error || '未知错误')), !r.ok);
+  if (r.ok) loadBackupAccounts();
+}
+async function pollBkpQr(sid) {
+  const r = await api('/api/account/qr-poll?sid=' + encodeURIComponent(sid));
+  if (r.state === 'confirmed') {
+    stopBkpQr();
+    toast(r.accepted === false ? ('登录已确认，但同步失败：' + (r.error || '未知错误')) : '小米账号登录成功', r.accepted === false);
+    await loadAccount();
+    await loadDevices();
+    if (r.accepted !== false) await syncBackupAccount();
+  } else if (r.state === 'expired' || r.state === 'failed' || !r.ok) {
+    stopBkpQr();
+    toast('二维码已过期或登录失败，请重新获取', true);
+  } else {
+    bkpQrTimer = setTimeout(() => pollBkpQr(sid), 1600);
+  }
+}
+const bkpAccountLogin = document.getElementById('bkpAccountLogin');
+if (bkpAccountLogin) bkpAccountLogin.addEventListener('click', async () => {
+  stopBkpQr();
+  const r = await api('/api/account/qr', {method: 'POST'});
+  if (!r.ok) { toast('获取二维码失败：' + (r.error || '未知错误'), true); return; }
+  const img = document.getElementById('bkpQrImg');
+  if (img) img.src = API_BASE + r.qr_url + '&t=' + Date.now();
+  const panel = document.getElementById('bkpQrPanel');
+  if (panel) panel.classList.remove('hidden');
+  bkpQrTimer = setTimeout(() => pollBkpQr(r.sid), 1200);
+});
+const bkpAccountSync = document.getElementById('bkpAccountSync');
+if (bkpAccountSync) bkpAccountSync.addEventListener('click', syncBackupAccount);
 
 // ===== 文件管理（真实数据）=====
 async function loadFileShare() {
