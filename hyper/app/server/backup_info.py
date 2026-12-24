@@ -570,7 +570,20 @@ def _resolve_device_dir(name, account=""):
         target = os.path.join(devdir, name)
         if os.path.isdir(target):
             return target
-    # 找不到就返回 None：不要退化成「账号根目录」，否则会把 .AllBackup 扫描到别的层级
+    # 兼容只给型号名的调用（"Redmi K60 Pro"）：按 "<型号>--<设备ID>" 唯一匹配。
+    # 找不到就返回 None：不要退化成「账号根目录」，否则会把 .AllBackup 扫描到别的层级，
+    # 界面上会出现「设备有 5.8GB」但「可恢复的备份 0 份」（2026-12-24 实测）。
+    hits = []
+    for _folder, devdir in pairs:
+        try:
+            entries = os.listdir(devdir)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith(name + "--") and os.path.isdir(os.path.join(devdir, entry)):
+                hits.append(os.path.join(devdir, entry))
+    if len(hits) == 1:
+        return hits[0]
     return None
 
 
@@ -615,7 +628,16 @@ def _device_dir_for(name, account=""):
     if not devdir:
         return None
     target = os.path.join(devdir, name)
-    return target if os.path.isdir(target) else None
+    if os.path.isdir(target):
+        return target
+    # 与 _resolve_device_dir 一致：允许只给型号名（"Redmi K60 Pro"）→ 唯一前缀匹配
+    try:
+        entries = os.listdir(devdir)
+    except OSError:
+        return None
+    hits = [os.path.join(devdir, e) for e in entries
+            if e.startswith(name + "--") and os.path.isdir(os.path.join(devdir, e))]
+    return hits[0] if len(hits) == 1 else None
 
 
 def account_folders():

@@ -19,14 +19,22 @@ function toast(msg, bad) {
   const t = $('#toast');
   t.textContent = msg;
   t.classList.toggle('bad', !!bad);
+  t.setAttribute('role', bad ? 'alert' : 'status');
+  t.setAttribute('aria-live', bad ? 'assertive' : 'polite');
   t.classList.remove('hidden');
   clearTimeout(toast._t);
   toast._t = setTimeout(() => t.classList.add('hidden'), 4200);
 }
 function fmtSize(n) {
-  if (n < 1024) return n + ' B';
-  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1048576).toFixed(1) + ' MB';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = Number(n) || 0;
+  for (let i = 0; i < units.length; i++) {
+    if (v < 1024 || i === units.length - 1) {
+      return (i === 0 ? Math.round(v) + ' B' : v.toFixed(1) + ' ' + units[i]);
+    }
+    v /= 1024;
+  }
+  return '0 B';
 }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
@@ -36,10 +44,12 @@ function showPage(name) {
   if (!document.getElementById(name)) name = 'transfer';
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
+  if (name !== 'settings') stopQr();
+  if (name !== 'backup') stopBkpQr();
   if (name === 'remote') ensureRemote();
   if (name === 'fileshare') { loadFileShare(); loadCloudReg(); }
   if (name === 'settings') { loadLogging(); loadAccount(); }
-  if (name === 'backup') { loadBackupInfo().catch(() => {}); loadBackupAccounts().catch(() => {}); }
+  if (name === 'backup') { loadBackupInfo().catch(() => {}); }
 }
 document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e) => {
   e.preventDefault();
@@ -51,16 +61,37 @@ window.addEventListener('hashchange', () => { showPage((location.hash || '#trans
 
 // ---- 关于 ----
 (function bindAbout() {
-  const btn = document.getElementById('aboutBtn');
   const box = document.getElementById('aboutModal');
-  if (!btn || !box) return;
-  const close = () => { box.hidden = true; };
-  btn.addEventListener('click', (e) => { e.preventDefault(); box.hidden = false; });
+  if (!box) return;
+  const triggers = ['aboutBtn', 'aboutBtnSettings'].map((id) => document.getElementById(id)).filter(Boolean);
+  if (!triggers.length) return;
+  let lastFocus = null;
+  const open = () => {
+    lastFocus = document.activeElement;
+    box.hidden = false;
+    const ok = document.getElementById('aboutClose');
+    if (ok) ok.focus();
+  };
+  const close = () => {
+    box.hidden = true;
+    if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
+    lastFocus = null;
+  };
+  triggers.forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); open(); }));
   box.addEventListener('click', (e) => { if (e.target === box) close(); });
   const ok = document.getElementById('aboutClose');
   if (ok) ok.addEventListener('click', close);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !box.hidden) close(); });
 })();
+{
+  const ga = document.getElementById('gotoAccount');
+  if (ga) ga.addEventListener('click', () => {
+    setTimeout(() => {
+      const panel = document.getElementById('accountPanel');
+      if (panel) panel.scrollIntoView({block: 'start'});
+    }, 0);
+  });
+}
 
 const MOBILE_MQ = window.matchMedia('(max-width:860px)');
 function isMobile() { return MOBILE_MQ.matches; }
@@ -155,6 +186,8 @@ async function loadStatus() {
   LAST_STATUS = s;
   renderChips();
   $('#footVersion').textContent = 'v' + (s.version || '1.2.0-2');
+  const aboutVer = document.getElementById('aboutVersion');
+  if (aboutVer) aboutVer.textContent = 'v' + (s.version || '-');
   const m = s.mixplay || {};
   const a = s.audio || {};
   $('#mixEnabled').checked = !!m.running;
@@ -458,7 +491,7 @@ async function loadMiplayOutputs() {
   const loginText = $('#miplayLoginText');
   if (loginText) {
     loginText.textContent = d.loggedIn !== false ? '' :
-      (d.appLoggedIn ? '澎湃互联已登录，但妙播播放引擎还未同步；请重新扫码一次' : '请先在小米账号页扫码登录');
+      (d.appLoggedIn ? '澎湃互联已登录，但妙播播放引擎还未同步；请重新扫码一次' : '请先到「设置」页的小米账号里扫码登录');
   }
   $('#miplayLoginHint').classList.toggle('hidden', d.loggedIn !== false);
   updateMultiHint(d.multiOutputSupported !== false);
@@ -600,6 +633,8 @@ async function viewLogs() {
   if (btn) btn.addEventListener('click', saveLogging);
   const v = document.getElementById('viewLogs');
   if (v) v.addEventListener('click', viewLogs);
+  const dl = document.getElementById('dlLogs');
+  if (dl) dl.href = API_BASE + '/api/logs/download';
 }
 
 // ---- 云端注册管理（等价澎湃备份的「管理注册 NAS」）----
@@ -1058,12 +1093,13 @@ async function loadBackupAccounts() {
   }
   box.innerHTML = items.map((x) =>
     '<div class="bkp-acct is-clickable' + (bkFilterAccount && bkFilterAccount === x.folder ? ' is-active' : '') +
-    '" data-filter="' + esc(x.folder || '') + '"><b>' + esc(x.displayName || ('尾号 ' + (x.uidLast4 || '----'))) + '</b>' +
-    '<span class="bkp-tag">' + esc(x.folder || '') + '</span>' +
+    '" data-filter="' + esc(x.folder || '') + '" title="' + esc(x.folder || '') + '"><b>' + esc(x.displayName || ('尾号 ' + (x.uidLast4 || '----'))) + '</b>' +
+    '<span class="bkp-tag" title="' + esc(x.folder || '') + '">' + esc('尾号 ' + (x.uidLast4 || (String(x.folder || '').replace(/^小米账号-/, '').split('-')[0] || '----'))) + '</span>' +
     (x.current ? '<span class="bkp-online">● 当前登录</span>' : '') +
     '<p>首次 ' + esc(x.firstAt || '—') + ' · 最近 ' + esc(x.lastAt || '—') +
     ' · 登录 ' + (x.count || 0) + ' 次</p>' +
     '<span class="acct-count">' + acctDeviceCount(x.folder) + '</span>' +
+    '<button type="button" class="ghost bkp-acct-filter" data-filterbtn="' + esc(x.folder || '') + '" aria-pressed="' + (bkFilterAccount === x.folder ? 'true' : 'false') + '">' + (bkFilterAccount === x.folder ? '取消只看该账号' : '只看该账号设备') + '</button>' +
     (x.active ? '<p class="ok">● 主账号（主实例，DFS 根 /XiaomiStorage/backups）</p>' : '') +
     (x.multiEnabled && x.subservice ?
       '<p class="' + (x.subservice.kcp && x.subservice.mdns ? 'ok' : 'warn') + '">' +
@@ -1092,15 +1128,20 @@ async function loadBackupAccounts() {
     loadBackupAccounts();
   }));
   // 点账号卡 = 只看这个账号的设备（纯前端过滤，不切备份根、不动登录状态）
-  box.querySelectorAll('[data-filter]').forEach((el) => el.addEventListener('click', (ev) => {
-    if (ev.target.closest('button')) return;   // 卡里的按钮自己处理
-    const folder = el.dataset.filter || '';
+  const applyFilter = (folder) => {
     bkFilterAccount = (bkFilterAccount === folder) ? '' : folder;   // 再点一次取消
     bkpRenderGrid();
     loadBackupAccounts();
     bkpLoadTrash();          // 回收站跟着账号走，不显示别的账号的条目
     const grid = document.getElementById('bkpDeviceGrid');
     if (grid && bkFilterAccount) grid.scrollIntoView({block: 'nearest'});
+  };
+  box.querySelectorAll('[data-filter]').forEach((el) => el.addEventListener('click', (ev) => {
+    if (ev.target.closest('button')) return;   // 卡里的按钮自己处理
+    applyFilter(el.dataset.filter || '');
+  }));
+  box.querySelectorAll('[data-filterbtn]').forEach((b) => b.addEventListener('click', () => {
+    applyFilter(b.dataset.filterbtn || '');
   }));
 }
 async function syncBackupAccount() {
@@ -1138,6 +1179,8 @@ if (bkpAccountLogin) bkpAccountLogin.addEventListener('click', async () => {
 });
 const bkpAccountSync = document.getElementById('bkpAccountSync');
 if (bkpAccountSync) bkpAccountSync.addEventListener('click', syncBackupAccount);
+const bkpQrCancel = document.getElementById('bkpQrCancel');
+if (bkpQrCancel) bkpQrCancel.addEventListener('click', stopBkpQr);
 
 // ===== 文件管理（真实数据）=====
 async function loadFileShare() {
@@ -1323,7 +1366,7 @@ function bkpRenderGrid() {
     if (bkFilterAccount) {
       const n = list.filter((d) => d.has_backup).length;
       bar.hidden = false;
-      bar.innerHTML = '<span>只看 <b>' + esc(bkFilterAccount.replace(/^小米账号-/, '')) +
+      bar.innerHTML = '<span>只看 <b>' + esc('尾号 ' + (bkFilterAccount.replace(/^小米账号-/, '').split('-')[0] || '----')) +
         '</b> · ' + n + ' 台设备</span><button type="button" class="ghost" id="bkpFilterClear">显示全部账号</button>';
       const c = document.getElementById('bkpFilterClear');
       if (c) c.addEventListener('click', () => { bkFilterAccount = ""; bkpRenderGrid(); });
@@ -1357,7 +1400,7 @@ function bkpRenderGrid() {
       '<p>' + usage + '</p>' +
       '<span class="bkp-dev-status">' + status +
       (did ? '<span class="bkp-tag">' + esc(did.slice(0, 10)) + '</span>' : '') +
-      (d.account_folder ? '<span class="bkp-tag">' + esc(d.account_folder.replace(/^小米账号-/, '')) + '</span>' : '') + '</span>' +
+      (d.account_folder ? '<span class="bkp-tag" title="' + esc(d.account_folder) + '">' + esc('尾号 ' + (d.account_folder.replace(/^小米账号-/, '').split('-')[0] || '----')) + '</span>' : '') + '</span>' +
       '</span><span class="bkp-dev-arrow">›</span></button>';
   }).join('');
   box.querySelectorAll('.bkp-dev').forEach((el) => el.addEventListener('click', async () => {
@@ -1368,6 +1411,18 @@ function bkpRenderGrid() {
 
 let bkActiveFolder = "";
 let bkCurrentAccount = "";
+let bkpLastFocus = null;
+
+function bkpCloseDrawer() {
+  const backdrop = document.getElementById('bkpBackdrop');
+  if (backdrop) backdrop.hidden = true;
+  bkCurrent = '';
+  bkCurrentAccount = '';
+  const back = (bkpLastFocus && bkpLastFocus.isConnected) ? bkpLastFocus
+    : document.querySelector('.bkp-dev');
+  if (back && typeof back.focus === 'function') back.focus();
+  bkpLastFocus = null;
+}
 function bkpOpenDrawer(name, account="") {
   bkCurrent = name;
   bkCurrentAccount = account;
@@ -1386,15 +1441,24 @@ function bkpOpenDrawer(name, account="") {
   document.getElementById('bkpDetailHint').textContent = '';
   document.getElementById('bkpBatchHint').textContent = '';
   document.getElementById('bkpLinks').hidden = true;
+  const cHead = document.getElementById('bkpCrossHead');
+  if (cHead) cHead.hidden = true;
+  const cList = document.getElementById('bkpCrossList');
+  if (cList) cList.hidden = true;
+  bkpLastFocus = document.activeElement;
+  const foreign = !!(account && bkActiveFolder && account !== bkActiveFolder);
+  const acctNotice = document.getElementById('bkpAcctNotice');
+  if (acctNotice) {
+    acctNotice.hidden = !foreign;
+    acctNotice.textContent = foreign
+      ? '这台设备属于另一个账号（' + '尾号 ' + (String(account).replace(/^小米账号-/, '').split('-')[0] || '----') +
+        '）。这里的批次与回收站都按这个账号定位，与当前生效账号互不影响；跨账号复制会被拒绝。'
+      : '';
+  }
   backdrop.hidden = false;
+  const bkpCloseBtn = document.getElementById('bkpDrawerClose');
+  if (bkpCloseBtn) bkpCloseBtn.focus();
   loadBackupDevice(name, account);
-}
-
-function bkpCloseDrawer() {
-  const backdrop = document.getElementById('bkpBackdrop');
-  if (backdrop) backdrop.hidden = true;
-  bkCurrent = '';
-  bkCurrentAccount = '';
 }
 
 async function loadBackupDevice(name, account="") {
@@ -1437,7 +1501,7 @@ async function loadBackupDevice(name, account="") {
     }).join('');
     // 默认选中最新一份；点击其它版本切换详情
     const pick = (batchId) => {
-      bkpSel = { name, batch: batchId };
+      bkpSel = { name, batch: batchId, account: account || '' };
       const th = document.getElementById('bkpTrashHint');
       if (th) th.textContent = '';
       batches.querySelectorAll('.bkp-record').forEach((el) =>
@@ -1457,7 +1521,7 @@ async function loadBackupDevice(name, account="") {
   }
 }
 
-let bkpSel = { name: '', batch: '' };
+let bkpSel = { name: '', batch: '', account: '' };
 
 let bkpSettings = { crossDeviceRestore: false };
 
@@ -1503,11 +1567,11 @@ async function bkpLoadCrossSources(name) {
     if (!confirm('把 ' + el.dataset.src + ' 的批次 ' + el.dataset.cross + ' 复制到本设备？')) return;
     const res = await api('/api/backup/restore-cross', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target: name, source: el.dataset.src, batch: el.dataset.cross,
-                           account: bkCurrentAccount || '' }),
+      body: JSON.stringify({ target: name, source: el.dataset.src, batch: el.dataset.cross,
+                             account: bkCurrentAccount || '' }),
     });
-    if (!res.ok) alert(res.error || '恢复失败');
-    else alert('已恢复到本机：' + (res.size_human || '') + ' / ' + res.files + ' 个文件');
+    if (!res.ok) toast(res.error || '恢复失败', true);
+    else toast('已恢复到本机：' + (res.size_human || '') + ' / ' + res.files + ' 个文件');
     await Promise.all([loadBackupDevice(name, bkCurrentAccount), bkpLoadTrash(), bkpLoadMaint()]);
   }));
 }
@@ -1593,7 +1657,8 @@ async function bkpLoadTrash() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.restore, account: el.dataset.acct || '' }),
     });
-    if (!res.ok) alert(res.error || '恢复失败');
+    if (!res.ok) toast(res.error || '恢复失败', true);
+    else toast('已恢复到设备：' + el.dataset.dev);
     await bkpLoadTrash();
     if (bkpSel.name === el.dataset.dev) loadBackupDevice(bkpSel.name, el.dataset.acct || bkCurrentAccount).catch(() => {});
   }));
@@ -1603,7 +1668,8 @@ async function bkpLoadTrash() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: el.dataset.dev, trash_id: el.dataset.purge, account: el.dataset.acct || '' }),
     });
-    if (!res.ok) alert(res.error || '删除失败');
+    if (!res.ok) toast(res.error || '删除失败', true);
+    else toast('已彻底删除');
     bkpLoadTrash();
   }));
 }
@@ -1673,7 +1739,15 @@ $('#bkpBackdrop') && $('#bkpBackdrop').addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   const bp = document.getElementById('bkpBackdrop');
-  if (e.key === 'Escape' && bp && !bp.hidden) bkpCloseDrawer();
+  if (!bp || bp.hidden) return;
+  if (e.key === 'Escape') { bkpCloseDrawer(); return; }
+  if (e.key === 'Tab') {
+    const f = bp.querySelectorAll('button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  }
 });
 $('#bkpRefresh') && $('#bkpRefresh').addEventListener('click', () => {
   loadBackupInfo().catch(() => {});
@@ -1692,7 +1766,7 @@ $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('click', async () 
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ crossDeviceRestore: next }),
   });
-  if (!r.ok) alert(r.error || '设置失败');
+  if (!r.ok) toast(r.error || '设置失败', true);
   await bkpLoadSettings();
   bkpLoadMaint();
 });
@@ -1700,36 +1774,40 @@ $('#bkpMaintRefresh') && $('#bkpMaintRefresh').addEventListener('click', () => b
 $('#bkpCleanup') && $('#bkpCleanup').addEventListener('click', async () => {
   if (!confirm('按「保留份数」把多出的批次移入回收站？')) return;
   const r = await api('/api/backup/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  if (!r.ok) alert(r.error || '清理失败');
-  else if (!r.removed) alert('没有需要清理的批次（当前保留 ' + (r.keep || 0) + ' 份）');
+  if (!r.ok) toast(r.error || '清理失败', true);
+  else if (!r.removed) toast('没有需要清理的批次（当前保留 ' + (r.keep || 0) + ' 份）');
+  else toast('已将 ' + r.removed + ' 个批次移入回收站');
   await Promise.all([bkpLoadMaint(), bkpLoadTrash()]);
   loadBackupInfo().catch(() => {});
 });
 $('#bkpTrashBatch') && $('#bkpTrashBatch').addEventListener('click', async () => {
   const hint = document.getElementById('bkpTrashHint');
   if (!bkpSel.name || !bkpSel.batch) {
-    if (hint) hint.textContent = '先在左侧选中一个设备';
+    toast('请先在设备列表打开一台设备并选中一个备份批次', true);
     return;
   }
   if (!confirm('把批次 ' + bkpSel.batch + ' 移入回收站？')) return;
   const r = await api('/api/backup/trash', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: bkpSel.name, batch: bkpSel.batch,
-                           account: bkCurrentAccount || '' }),
+    body: JSON.stringify({ name: bkpSel.name, batch: bkpSel.batch, account: bkpSel.account || '' }),
   });
   if (!r.ok) {
+    toast(r.error || '移入回收站失败', true);
     if (hint) hint.textContent = r.error || '移入回收站失败';
     return;
   }
-  if (hint) hint.textContent = '已移入回收站：' + (r.size_human || '');
+  if (hint) hint.textContent = '';
+  toast('已移入回收站：' + (r.size_human || ''));
   await bkpLoadTrash();
   loadBackupInfo().catch(() => {});
-  loadBackupDevice(bkpSel.name, bkCurrentAccount).catch(() => {});
+  loadBackupDevice(bkpSel.name, bkpSel.account || '').catch(() => {});
 });
 bkpLoadTrash();
 setInterval(() => {
   const section = document.getElementById('backup');
   if (section && section.classList.contains('active') && !document.hidden) {
+    const ae = document.activeElement;
+    if (ae && section.contains(ae) && /^(BUTTON|INPUT|SELECT|TEXTAREA|SUMMARY|A)$/.test(ae.tagName)) return;
     loadBackupInfo().catch(() => {});
   }
 }, 20000);

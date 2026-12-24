@@ -81,7 +81,11 @@ class ManagedStorage:
                 raise ValueError('Backup account directory unavailable')
         self.devices_parent = self.root
         self.devices_root = self.root / DEVICE_ROOTS
-        self.dfs_root = '/' + self.share + '/' + self.directory
+        # DFS 根必须和磁盘上「共享根之下的真实路径」一致，手机才能把 DFS 路径映射到 SMB。
+        # 共享根 = 公共容器，落盘在 <容器>/<账号目录>/device/…，所以账号布局下 DFS 根是
+        # /XiaomiStorage/<账号目录>；没有账号层的老布局才用 /XiaomiStorage/backups。
+        # 每个账号、每台设备由 getPathInfo 各自下发自己的基本路径（多账号互不干扰）。
+        self.dfs_root = '/' + self.share + '/' + (folder or self.directory)
         # Read-only check against the same independent SMB endpoint advertised to
         # the phone. No administrator password or global SMB configuration is used.
         command = ['smbclient', '//127.0.0.1/' + self.share, '-p', str(self.port), '-m', 'SMB3',
@@ -208,9 +212,16 @@ class ManagedStorage:
         target = self.root.joinpath(*PurePosixPath(suffix).parts)
         restore = self.active_restore_root(device_id) if device_id is not None else None
         scope = restore or (self.device_root(device_id) if device_id is not None else self.root)
-        if not target.is_relative_to(scope):
+        # 手机端的路径形态实测是 /XiaomiStorage/backups/device/<型号--ID>/…（2026-12-24
+        # rpc-capture 抓到的 isExist 参数），所以 DFS 根必须映射到账号根，不是设备根。
+        # 但通道绑定了设备时，仍只放行三处：DFS 根本身、device 汇总层（手机要先列设备）、
+        # 以及该设备目录内部 —— 别的设备、别的账号一律拒绝。
+        allowed = (target.is_relative_to(scope) or target == self.root
+                   or (device_id is not None and target == self.devices_root))
+        if not allowed:
             raise ValueError('Path outside phone backup directory')
-        parts = target.relative_to(scope).parts
+        parts = (target.relative_to(scope).parts if target.is_relative_to(scope)
+                 else target.relative_to(self.root).parts)
         if restore is not None:
             # Samba uses the mount as its share root, with the original DFS path inside it.
             target = restore.joinpath(self.directory, restore.relative_to(self.devices_parent), *parts)
@@ -260,21 +271,65 @@ class ManagedStorage:
                 observe_blocked_backup(restore.joinpath(*parts), restore.name)
         return exists
 
+    def is_projection(self, target):
+        """该路径是否是「授权目录投影」——解析后落在系统授权根下、且不在备份根里。"""
+        try:
+            resolved = target.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return False
+        if resolved.is_relative_to(self.root):
+            return False
+        return any(resolved.is_relative_to(root) for root in self.authorized_roots())
+
+    def _resolve_base(self, target):
+        """把 target 归到「备份存储根」或「系统授权目录根」，返回 (base, 剩余路径)。
+
+        授权目录投影（如设备目录里的 download -> /vol2/1000/download）解析后会落在
+        授权根下，于是从授权根重新走一遍，既放行投影目录、又不会跨根越权。
+        """
+        try:
+            resolved = target.resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            # 软链成环时 resolve() 会抛 ELOOP/OSError：明确报「循环软链」，不静默放行
+            raise ValueError('Storage symlink loop') from error
+        if resolved.is_relative_to(self.root):
+            return self.root, resolved.relative_to(self.root).parts
+        for root in self.authorized_roots():
+            if resolved.is_relative_to(root):
+                return root, resolved.relative_to(root).parts
+        raise ValueError('Path outside authorized storage')
+
     @contextmanager
     def _parent_fd(self, target):
-        # Walk from the authorized root again at open time. A directory may
-        # have been replaced over SMB since the initial path validation.
+        # 打开前再走一遍：SMB 上目录可能已被替换。
+        # 先解析（软链跟随一次），再按「根 + 解析后的相对路径」逐级 O_NOFOLLOW 打开：
+        # 解析结果里已不含软链，所以既能进授权目录投影（download 软链到
+        # /vol2/1000/download），又不会跟着软链跳出授权范围。
+        # 循环软链由 resolve() 自身上限 + visited inode 双保险拦住。
         if os.open not in os.supports_dir_fd:
             yield None, target
             return
+        base, parts = self._resolve_base(target)
+        if not parts:
+            raise ValueError('Storage root itself is not a file')
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        directory = os.open(self.root, flags)
+        directory = os.open(base, flags)
+        info = os.fstat(directory)
+        seen = {(info.st_dev, info.st_ino)}
         try:
-            for component in target.parent.relative_to(self.root).parts:
+            for component in parts[:-1]:
+                if len(seen) > 64:
+                    raise ValueError('Storage path too deep')
                 child = os.open(component, flags, dir_fd=directory)
+                info = os.fstat(child)
+                key = (info.st_dev, info.st_ino)
+                if key in seen:
+                    os.close(child)
+                    raise ValueError('Storage symlink loop')
+                seen.add(key)
                 os.close(directory)
                 directory = child
-            yield directory, target.name
+            yield directory, parts[-1]
         finally:
             os.close(directory)
 
@@ -319,7 +374,12 @@ class ManagedStorage:
 
     def file_md5(self, peer, path, cancelled, *, device_id):
         target, parts, _ = self._storage_path(path, device_id)
-        if len(parts) < 3 or parts[0] not in BACKUP_FOLDERS or parts[1].startswith('.'):
+        # 备份目录之外的「授权目录投影」（如 download -> /vol2/1000/download）
+        # 允许读校验：目录过滤只管备份目录，投影目录按普通文件处理。
+        if self.is_projection(target):
+            if len(parts) < 2:
+                raise ValueError('Unexpected backup metadata path')
+        elif len(parts) < 3 or parts[0] not in BACKUP_FOLDERS or parts[1].startswith('.'):
             raise ValueError('Unexpected backup metadata path')
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
         with self._parent_fd(target) as (directory, name):

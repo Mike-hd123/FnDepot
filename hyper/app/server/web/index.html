@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261224h">
+<link rel="stylesheet" href="style.css?v=20261224i">
 </head>
 <body>
 <div class="app">
@@ -88,15 +88,15 @@
         <div class="panel">
           <div class="panel-head"><h3>接收服务</h3></div>
           <div id="mixStatus" class="kv">状态加载中…</div>
-          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。广播开关与广播名称已移到「设置」页的「广播名称」卡片。</p>
+          <p class="note">接收服务与播放目标相互独立；播放目标在下方“输出设备”里勾选。广播开关与广播名称已移到「设置」页的「广播名称与开关」卡片。</p>
           <p class="note" id="audioHint"></p>
         </div>
       </div>
       <div class="panel" id="mixOutputsPanel">
         <div class="panel-head"><h3>输出设备（多选）</h3><button id="refreshMiplayOutputs" class="ghost">刷新设备</button></div>
         <div id="miplayLoginHint" class="banner warn hidden">
-          <span id="miplayLoginText">请先在设置页扫码登录小米账号</span>
-          <a href="#settings" id="gotoAccount" class="link-btn">前往设置页</a>
+          <span id="miplayLoginText">请先在「设置」页的「小米账号」里扫码登录</span>
+          <a href="#settings" id="gotoAccount" class="link-btn">前往设置 · 小米账号</a>
         </div>
         <div id="miplayMultiHint" class="banner warn hidden">
           <span id="miplayMultiReason"></span>
@@ -140,7 +140,7 @@
           <div class="stat"><span class="stat-k">广播服务</span><b class="stat-v" id="fsBroadcastState">读取中…</b></div>
           <div class="stat"><span class="stat-k">广播名称</span><b class="stat-v" id="fsBroadcastName">读取中…</b></div>
         </div>
-        <p class="note">广播名称在「设置」页修改（妙播与文件共享共用）；文件共享广播的开关由澎湃备份应用控制。</p>
+        <p class="note">广播名称在「设置」页修改（妙播与文件共享共用）；文件共享广播的开关在「设置」页「广播名称与开关」里。</p>
         <hr style="border:0;border-top:1px dashed var(--line);margin:18px 0 4px">
         <div class="panel-head"><h3>云端注册管理</h3><span class="hint">小米账号设备目录</span></div>
         <p class="note" id="regStatus">读取中…</p>
@@ -186,7 +186,7 @@
             </div>
     </section>
     <section id="backup" class="page">
-      <div class="block-head"><span class="badge">05</span><h2>备份信息</h2><span class="hint">手机备份监控 · 迁移过渡期只读</span></div>
+      <div class="block-head"><span class="badge">05</span><h2>备份信息</h2><span class="hint">手机备份监控 · 批次查看与维护</span></div>
       <div class="panel">
         <div class="panel-head"><h3>存储空间</h3><span class="hint" id="bkpRecvHint">读取中…</span></div>
         <div class="bkp-cap-heading"><h3>手机备份占用</h3><span id="bkpDiskFree">可用 —</span></div>
@@ -210,6 +210,14 @@
         <div class="notice amber" id="bkpNotice" hidden></div>
       </div>
       <div class="panel">
+        <div class="panel-head"><h3>已备份的设备</h3>
+          <div class="actions" style="margin:0"><button id="bkpRefresh" class="ghost">刷新</button></div>
+        </div>
+        <div id="bkpFilterBar" class="bkp-filter" hidden></div>
+        <div id="bkpDeviceGrid" class="bkp-devices"><div class="empty">正在读取备份信息…</div></div>
+        <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。</p>
+      </div>
+      <div class="panel">
         <div class="panel-head"><h3>备份账号</h3><span class="hint">登录过的账号与同时在线状态</span></div>
         <div id="bkpAccounts" class="bkp-accounts"><div class="empty">读取中…</div></div>
         <div class="actions">
@@ -219,17 +227,19 @@
         <div id="bkpQrPanel" class="qr-panel hidden">
           <img id="bkpQrImg" alt="小米账号二维码" width="180" height="180">
           <p id="bkpQrHint">用小米手机扫码并在手机上确认</p>
+          <button id="bkpQrCancel" class="ghost" type="button">取消扫码</button>
         </div>
         <p class="note">软隔离：所有账号共用同一个 SMB 共享根 <code>/vol2/1000/hyper</code>，设备目录为 <code>&lt;账号目录&gt;/device/&lt;设备&gt;</code>；DFS 根固定 <code>/XiaomiStorage/backups</code>。点上面的账号卡只是筛下面「已备份的设备」列表，不改备份根、不动登录状态；再点一次显示全部。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>已备份的设备</h3>
-          <div class="actions" style="margin:0"><button id="bkpRefresh" class="ghost">刷新</button></div>
+        <div class="panel-head"><h3>回收站</h3><span class="hint" id="bkpTrashScope"></span>
+          <div class="actions" style="margin:0"><button id="bkpTrashRefresh" class="ghost">刷新</button></div>
         </div>
-        <div id="bkpFilterBar" class="bkp-filter" hidden></div>
-        <div id="bkpDeviceGrid" class="bkp-devices"><div class="empty">正在读取备份信息…</div></div>
-        <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。</p>
+        <div id="bkpTrashList" class="bkp-trash"><div class="empty">正在读取回收站…</div></div>
+        <p class="note">只显示当前备份账号的回收站，位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
       </div>
+      <details class="bkp-adv">
+        <summary>高级与维护 <span class="hint">接收状态 · 跨设备恢复 · 备份根目录 · 自动维护</span></summary>
       <div class="panel">
         <div class="panel-head"><h3>接收状态</h3>
           <div class="actions" style="margin:0"><button id="bkpRecvRefresh" class="ghost">刷新</button></div>
@@ -242,13 +252,6 @@
           <button id="bkpCrossToggle" class="ghost" type="button">已关闭</button>
         </div>
         <p class="note">开启后，可在设备抽屉里把「其它设备」的备份批次恢复到本机（复制，源数据保留）。关闭时只能恢复本设备自己的批次。</p>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>回收站</h3><span class="hint" id="bkpTrashScope"></span>
-          <div class="actions" style="margin:0"><button id="bkpTrashRefresh" class="ghost">刷新</button></div>
-        </div>
-        <div id="bkpTrashList" class="bkp-trash"><div class="empty">正在读取回收站…</div></div>
-        <p class="note">只显示当前备份账号的回收站，位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
       </div>
               <div class="panel">
         <div class="panel-head"><h3>备份根目录</h3><span class="hint">澎湃备份存储位置</span></div>
@@ -273,8 +276,9 @@
         <dl class="bkp-dl" id="bkpMaintMeta"></dl>
         <h4 class="bkp-sub">操作日志 <span class="hint" id="bkpLogHint"></span></h4>
         <div id="bkpLog" class="bkp-log"><div class="empty">读取中…</div></div>
-        <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目、校验最新批次完整性。</p>
+        <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目。完整性校验在接收完成后自动进行。</p>
       </div>
+      </details>
     </section>
     <div class="bkp-backdrop" id="bkpBackdrop" hidden>
       <div class="bkp-drawer" role="dialog" aria-modal="true" aria-labelledby="bkpDrawerTitle">
@@ -283,6 +287,7 @@
           <button class="ghost" id="bkpDrawerClose" type="button">关闭</button>
         </header>
         <div class="bkp-drawer-body">
+          <div class="banner bad" id="bkpAcctNotice" hidden></div>
           <div class="bkp-drawer-top">
             <div id="bkpPhoneMount"></div>
             <dl class="bkp-dl" id="bkpDrawerMeta"></dl>
@@ -299,7 +304,7 @@
       </div>
     </div>
     <section id="settings" class="page">
-      <div class="block-head"><span class="badge">06</span><h2>设置</h2><span class="hint">保存后重启生效</span></div>
+      <div class="block-head"><span class="badge">06</span><h2>设置</h2><span class="hint">多数设置保存后立即生效</span></div>
       <div class="panel">
         <div class="panel-head"><h3>广播名称与开关</h3><span class="hint">妙播与文件共享共用同一个名字</span></div>
         <label>设备名称（手机投音与文件管理器看到的是同一个）
@@ -330,7 +335,7 @@
         </div>
         <p class="note" id="broadcastHint">名称改一次两边同步；关闭妙播开关只停妙播服务，互传与文件共享不受影响。文件共享关闭后手机文件管理器与备份都不再列出本机。</p>
       </div>
-      <div class="panel">
+      <div class="panel" id="accountPanel">
         <div class="panel-head"><h3>小米账号</h3><button id="accountLogin" class="primary">扫码登录</button></div>
         <div id="accountStatus" class="kv">状态加载中…</div>
         <div class="actions"><button id="accountLogout" class="ghost">退出登录</button></div>
@@ -373,6 +378,11 @@
         <p class="note">日志写在应用共享目录下的 <code>log/</code>（app.log、lyra-kcp.log 等），按日期轮转；超过保留天数的历史文件自动清理，单文件超过 20MB 自动滚动。</p>
       </div>
       <div class="panel" id="configPanel"></div>
+      <div class="panel" id="aboutPanel">
+        <div class="panel-head"><h3>关于</h3><span class="hint">版本与免责声明</span></div>
+        <p class="note">澎湃互联（mike-hyper）· 当前版本 <b id="aboutVersion">—</b></p>
+        <div class="actions"><button id="aboutBtnSettings" class="ghost" type="button">查看关于与免责声明</button></div>
+      </div>
     </section>
 
 
@@ -380,7 +390,7 @@
 
   </main>
 </div>
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <div id="aboutModal" class="about-backdrop" hidden>
   <div class="about-card" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
     <h3 id="aboutTitle">关于澎湃互联</h3>
@@ -390,6 +400,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261224h"></script>
+<script type="module" src="app.js?v=20261224i"></script>
 </body>
 </html>
