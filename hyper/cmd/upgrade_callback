@@ -15,6 +15,7 @@ if [ -z "${TRIM_PKGVAR:-}" ]; then
   fi
 fi
 : "${TRIM_APPDEST:=/var/apps/mike-hyper}"
+export TRIM_PKGVAR TRIM_APPDEST
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
 LOG="${TRIM_PKGVAR}/upgrade.log"
 echo "===== upgrade_callback $(date) ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?} =====" >> "$LOG"
@@ -58,12 +59,11 @@ chmod -R a+rX "${TRIM_APPDEST}" 2>/dev/null || true
 # 升级后重启服务：幂等；不依赖 appcenter-cli。旧进程可能还跑着被替换的二进制。
 MAIN_SELF="${TRIM_APPDEST:-}/cmd/main"
 if [ -x "$MAIN_SELF" ]; then
-  "$MAIN_SELF" stop >> "$LOG" 2>&1 || true
-  if ! "$MAIN_SELF" start >> "$LOG" 2>&1; then
-    echo "FATAL: 升级后服务启动失败，看 ${LOG}" >> "$LOG"
-    echo "FATAL: 升级后服务启动失败，看 ${LOG}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
-    exit 1
-  fi
+  # 同 config_callback：回调有超时限制，而 main start 内部最多等端口 30s，
+  # 同步重启会把回调拖到超时。这里后台重启，回调立即返回，结果照样记进 upgrade.log。
+  setsid bash -c "\"$MAIN_SELF\" stop >> \"$LOG\" 2>&1; \"$MAIN_SELF\" start >> \"$LOG\" 2>&1" \
+    >/dev/null 2>&1 < /dev/null &
+  echo "restart scheduled (async)" >> "$LOG"
 else
   echo "WARN: 未找到可执行的 ${MAIN_SELF}，跳过重启" >> "$LOG"
 fi

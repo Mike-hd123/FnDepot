@@ -14,6 +14,7 @@ if [ -z "${TRIM_PKGVAR:-}" ]; then
   fi
 fi
 : "${TRIM_APPDEST:=/var/apps/mike-hyper}"
+export TRIM_PKGVAR TRIM_APPDEST
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
 LOG="${TRIM_PKGVAR}/config.log"
 ENV_FILE="${TRIM_PKGVAR}/env"
@@ -66,14 +67,16 @@ env_set_or_del RECEIVE_DIR "$NEW_RECEIVE_DIR"
 echo "env updated: ${ENV_FILE} (RECEIVE_DIR=${NEW_RECEIVE_DIR})" >> "$LOG"
 
 MAIN_SELF="${TRIM_APPDEST:-}/cmd/main"
+echo "restart: MAIN_SELF=${MAIN_SELF}" >> "$LOG"
 if [ ! -x "$MAIN_SELF" ]; then
   echo "FATAL: 找不到可执行的 ${MAIN_SELF}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
   exit 1
 fi
-"$MAIN_SELF" stop >> "$LOG" 2>&1 || true
-if ! "$MAIN_SELF" start >> "$LOG" 2>&1; then
-  echo "FATAL: 配置已保存但服务重启失败，请看 ${LOG}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
-  exit 1
-fi
+# fnOS 对回调有超时限制（「添加数据访问权限」实测约 30s）。main start 内部要等端口就绪
+# 最多 30s，同步重启会把回调直接拖到超时 → 应用中心报「回调脚本错误」，且永远写不到 done。
+# 这里脱离会话后台重启，回调立即返回 0；重启结果照样记进 config.log 供核对。
+setsid bash -c "\"$MAIN_SELF\" stop >> \"$LOG\" 2>&1; \"$MAIN_SELF\" start >> \"$LOG\" 2>&1" \
+  >/dev/null 2>&1 < /dev/null &
+echo "restart scheduled (async)" >> "$LOG"
 echo "===== done =====" >> "$LOG"
 exit 0
