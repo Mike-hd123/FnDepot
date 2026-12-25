@@ -17,6 +17,7 @@ WOC_IMAGE_NAME_VAL="${wizard_WOC_IMAGE_NAME:-${WOC_IMAGE_NAME:-}}"
 WOC_IMAGE_VAL="${wizard_WOC_WECHAT_IMAGE:-${WOC_WECHAT_IMAGE:-}}"
 WOC_NET_VAL="${wizard_WOC_DOCKER_NETWORK:-${WOC_DOCKER_NETWORK:-}}"
 WOC_NETMODE_VAL="${wizard_WOC_NET_MODE:-${WOC_NET_MODE:-}}"
+WOC_MIRRORS_VAL="${wizard_WOC_IMAGE_MIRRORS:-${WOC_IMAGE_MIRRORS:-}}"
 
 # 拼接镜像：registry 留空时默认走南大镜像源（国内服务器多连不上 docker.io，留空走官方源会拉不到）
 # 仅当向导提交了任一新字段才拼接，避免覆盖既有 WOC_WECHAT_IMAGE
@@ -47,6 +48,11 @@ fi
 
 if [ -n "$WOC_IMAGE_VAL" ]; then
   upsert_key "WOC_WECHAT_IMAGE" "$WOC_IMAGE_VAL" "$CONF"
+fi
+# 镜像源列表：逗号分隔（中文逗号/空格也认）。仅在向导显式提交时写，避免覆盖既有设置。
+if [ -n "${wizard_WOC_IMAGE_MIRRORS+x}" ]; then
+  MIRRORS_NORM="$(printf '%s' "$WOC_MIRRORS_VAL" | tr '，' ',' | tr -d ' ')"
+  upsert_key "WOC_IMAGE_MIRRORS" "$MIRRORS_NORM" "$CONF"
 fi
 if [ -n "${wizard_WOC_DOCKER_NETWORK+x}" ] || [ -n "$WOC_NET_VAL" ]; then
   upsert_key "WOC_DOCKER_NETWORK" "$WOC_NET_VAL" "$CONF"

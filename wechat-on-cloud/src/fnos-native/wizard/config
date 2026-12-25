@@ -26,6 +26,13 @@
         ]
       },
       {
+        "type": "text",
+        "field": "WOC_IMAGE_MIRRORS",
+        "label": "镜像源（逗号分隔，按顺序自动重试）",
+        "initValue": "ghcr.nju.edu.cn,ghcr.io,docker.io",
+        "helpText": "拉实例镜像时按顺序试这些源，任一成功即用；留空=只试上面填的主源。常用：ghcr.nju.edu.cn（南大）、ghcr.io、docker.io、自建 Harbor。拉不动就把最快的那个挪到最前面。"
+      },
+      {
         "type": "radio",
         "field": "WOC_NET_MODE",
         "label": "网络模式",

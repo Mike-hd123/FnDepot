@@ -131,16 +131,11 @@ kill_proxy() {
   done
 }
 
-ensure_proxy() {
-  proxy_sock="${APP_DIR}/app.sock"
-  [ -S "$proxy_sock" ] && return 0
-  proxy_script="${APP_DIR}/server/proxy.py"
-  if [ -f "$proxy_script" ] && command -v python3 >/dev/null 2>&1; then
-    rm -f "$proxy_sock"
-    nohup python3 "$proxy_script" > "${VAR_DIR}/proxy.log" 2>&1 &
-    echo $! > "$PROXY_PID_FILE"
-  fi
-}
+# ⚠️ ensure_proxy 已删除（2026-12-24 事故）。上游 v1.8.0 起面板自己 bind app.sock
+# （server/src/index.ts 末尾的 app.listen({path: SOCK_PATH})，TCP 8080 转发器已移除）。
+# 再起 proxy.py 会 unlink 并抢走 app.sock、转发到无人监听的 8080 → 网关连上代理、
+# 代理连不上后端 → 云微整个打不开。老版本装过的 proxy.py 由 stop/start 里的
+# kill_proxy 清掉，不需要再启动。
 
 # 宿主侧面板按容器名反代需 /etc/hosts 映射。实例重建/新建后 IP 会变，
 # 面板启动时刷一次，再加后台 30s 循环持续同步，避免新建实例 /etc/hosts 缺失。
@@ -186,7 +181,9 @@ do_start() {
   sync_woc_hosts
   export PORT="${PORT:-8080}"
   export WOC_PANEL_PORT="${WOC_PANEL_PORT:-8080}"
-  export HOST="${HOST:-0.0.0.0}"
+  # 面板已不再监听 TCP（唯一监听面 = app.sock，见 server/src/index.ts 末尾），
+  # PORT/HOST 仅为兼容保留；默认给回环，避免审计看到 0.0.0.0 误判对外暴露。
+  export HOST="${HOST:-127.0.0.1}"
   export SOCK_PATH="${SOCK_PATH:-${APP_DIR}/app.sock}"
   # 方案 A 网关单入口：网关前缀必须与 ui/config 的 gatewayPrefix 一致（/app/<appname>）。
   # appname=mike-woc 无点 → 前缀合法（官方要求公开路径避免点号）。后端 rewriteUrl 依赖此 env
@@ -197,7 +194,7 @@ do_start() {
   # fnOS 升级/重装会保留旧安装写入的 WOC_VERSION 环境变量（如 1.5.2），若用「未设置才默认」的
   # :- 写法，旧值会覆盖，导致面板版本与实例镜像 tag 错配（1.7.1 面板 + 旧版镜像）。强制赋值
   # 后面板与实例镜像 tag 始终与包版本一致，wizard 的「镜像版本」字段仅作展示。
-  export WOC_VERSION="$(echo "${TRIM_APPVER:-1.7.1-1}" | sed -E 's/-[0-9]+$//')"
+  export WOC_VERSION="$(echo "${TRIM_APPVER:-1.8.0-1}" | sed -E 's/-[0-9]+$//')"
   export PANEL_ALLOWED_HOSTS="${PANEL_ALLOWED_HOSTS:-*.mike-hd123.fnos.net}"
   # docker 权限检测：非 root 运行时若无 docker 组，实例管理不可用
   if ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker 2>/dev/null; then
@@ -213,7 +210,17 @@ do_start() {
     . "${TRIM_PKGETC}/settings.conf"
   fi
   # 自读后仍留 :- 兜底链：env(显式) > settings.conf > 默认。WOC_VERSION 例外——仍强制跟随包版本。
+  # 镜像：安装向导/运行配置给的是「加速地址 + 镜像名」两栏，这里拼成完整引用；
+  # 也兼容直接给整串 WOC_WECHAT_IMAGE（老配置/高级用户）。
+  if [ -n "${WOC_IMAGE_NAME:-}" ]; then
+    _woc_reg="${WOC_IMAGE_REGISTRY:-ghcr.nju.edu.cn}"
+    _woc_reg="${_woc_reg%/}"
+    export WOC_WECHAT_IMAGE="${_woc_reg}/${WOC_IMAGE_NAME}"
+  fi
   export WOC_WECHAT_IMAGE="${WOC_WECHAT_IMAGE:-ghcr.nju.edu.cn/gloridust/wechat-on-cloud:latest}"
+  # 镜像源列表：拉实例镜像时按顺序重试，任一成功即用（国内单源经常拉不动）。
+  # 逗号分隔；应用中心「设置 → 运行配置 → 镜像源」可改，留空=只试主源。
+  export WOC_IMAGE_MIRRORS="${WOC_IMAGE_MIRRORS:-ghcr.nju.edu.cn,ghcr.io,docker.io}"
   export WOC_DOCKER_NETWORK="${WOC_DOCKER_NETWORK:-}"
   # 实例网络模式（1.7.1-6）：bridge=单网卡（只挂 woc-mgmt，经宿主 NAT 出网，不挑网段，默认）；
   # dual=双网卡（woc-mgmt + woc-lan ipvlan，保留微信备份同广播域）。
@@ -274,7 +281,7 @@ do_start() {
     sleep 1
     panel_alive && break
   done
-  ensure_proxy
+  # 面板自己 bind app.sock，这里不再起 TCP 转发器（见上面 ensure_proxy 删除说明）。
   if panel_alive; then
     echo "===== panel start $(date '+%F %T') pid=$(cat "$PID_FILE" 2>/dev/null) =====" >> "$LOG_FILE" 2>/dev/null
     echo "Panel started"

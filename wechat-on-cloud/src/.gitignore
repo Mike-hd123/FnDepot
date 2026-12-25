@@ -142,3 +142,6 @@ dist
 /.claude
 .DS_Store
 /scratchpad
+
+# woc-agent：Dockerfile 里从 panel/agent 源码静态编译的产物，随面板镜像走，不入库
+panel/server/agent/

@@ -6,7 +6,7 @@
         "type": "text",
         "field": "WOC_VERSION",
         "label": "镜像版本",
-        "initValue": "1.7.1"
+        "initValue": "1.8.0"
       },
       {
         "type": "text",
@@ -20,6 +20,13 @@
         "field": "WOC_IMAGE_NAME",
         "label": "微信实例镜像名",
         "initValue": "gloridust/wechat-on-cloud:latest"
+      },
+      {
+        "type": "text",
+        "field": "WOC_IMAGE_MIRRORS",
+        "label": "镜像源（逗号分隔，按顺序自动重试）",
+        "initValue": "ghcr.nju.edu.cn,ghcr.io,docker.io",
+        "helpText": "拉微信实例镜像时按顺序试这些源；留空=只试上面的加速地址。装完也能在应用中心「设置 → 运行配置」里改。"
       },
       {
         "type": "tips",

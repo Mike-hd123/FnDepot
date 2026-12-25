@@ -15,15 +15,17 @@ import { tarArchive, tarEntry, tarFileStream, tarSingleFile, openTarStream, scan
 import { instanceAppType, getDesktopDark, getOrphanScanDirs, listInstances, setInstanceLanIP, setInstanceMgmtIP, type Instance } from './store.js';
 import { describeHostCpu, describeHostMemPolicy, summarizeMinidump } from './crash-diag.js';
 import { getSharedAccessibleFolders } from './trim-api.js';
+import { agentCall, agentEnabled, agentStatus, closeAgent, isUserFacing, type AgentReply } from './agent.js';
 
 // 实例镜像引用。版本耦合（架构守则 R1）：面板与实例镜像同一 release 同步出包、按同版本号
 // 互相验证——正式版面板把 :latest 改写为与自身相同的版本 tag（如 1.4.1），保证
 // 「面板 vX 管的实例镜像也是 vX」，杜绝旧面板拉到新实例镜像（或反之）产生未验证组合。
 // 用户在 env 显式指定了非 latest tag（自行锁版）则完全尊重；开发版面板（dev-*）保持 latest。
+// 预发布版（如 1.8.0-beta.1）同样按自身版本耦合：同一次发版也出了同名的实例镜像 tag，而 :latest 仍是上一个正式版。
 function resolveWechatImage(): string {
   const raw = process.env.WOC_WECHAT_IMAGE || 'ghcr.io/gloridust/wechat-on-cloud:latest';
   const ver = (process.env.WOC_VERSION || '').trim().replace(/^v/, '');
-  if (!/^\d+\.\d+\.\d+$/.test(ver)) return raw; // 开发版/未知版本 → 保持原样
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(ver)) return raw; // 开发版/未知版本 → 保持原样
   const noDigest = raw.split('@')[0];
   const m = noDigest.match(/^(.*):([^/:]+)$/);
   if (m && m[2] !== 'latest') return raw; // 用户显式锁了别的 tag → 尊重
@@ -991,19 +993,19 @@ function provisionError(stage: ProvisionStage, e: any, image = WECHAT_IMAGE): Pr
     const pullTips =
       `面板经 Docker 直连镜像源，NAS 界面里的「加速」一般管不到。任选其一后点「重试创建」：` +
       `① 在 NAS 的 Docker 镜像页（或宿主 docker pull）手动拉取 ${image}，面板会直接复用；` +
-      `② 把 .env 的 WOC_IMAGE_PREFIX 换成能连上的源（如 ghcr.nju.edu.cn/gloridust），docker compose up -d 重建面板；` +
+      `② 在应用中心「设置 → 运行配置 → 镜像源」里换/加一个能连上的源（如 ghcr.nju.edu.cn、docker.io），保存后自动重启生效；` +
       `③ 给 Docker 配镜像加速器（daemon.json 的 registry-mirrors）。`;
     if (e?.stalled) {
       reason = `${Math.round(PULL_STALL_MS / 60000)} 分钟没有任何下载进度，网络卡住了`;
       advice = pullTips;
     } else if (/toomanyrequests|rate limit/.test(m)) {
       reason = '镜像源限流，拉取次数超限';
-      advice = `Docker Hub 对匿名拉取按出口 IP 限次。等一段时间再点「重试创建」，或把 .env 的 WOC_IMAGE_PREFIX 换成别的源（如 ghcr.io/gloridust、ghcr.nju.edu.cn/gloridust），docker compose up -d 重建面板。`;
+      advice = `Docker Hub 对匿名拉取按出口 IP 限次。等一段时间再点「重试创建」，或在「设置 → 运行配置 → 镜像源」里换成别的源（如 ghcr.nju.edu.cn、ghcr.io）后重试。`;
     } else if (/manifest unknown|not found|does not exist|pull access denied|denied|unauthorized|no matching manifest/.test(m)) {
       reason = /no matching manifest/.test(m) ? '镜像源上没有适合本机 CPU 架构的版本' : '镜像源上找不到这个镜像，或需要登录';
       advice =
-        `核对 .env 的 WOC_IMAGE_PREFIX / WOC_VERSION 有没有写错，或换一个源（docker.io/gloridust、ghcr.io/gloridust、ghcr.nju.edu.cn/gloridust），` +
-        `docker compose up -d 重建面板后点「重试创建」。`;
+        `核对「设置 → 运行配置」里的镜像名/版本有没有写错，或在「镜像源」里换一个源（ghcr.nju.edu.cn、ghcr.io、docker.io），` +
+        `保存后点「重试创建」。`;
     } else {
       reason = '连不上镜像源：网络受限、被墙或代理有问题';
       advice = pullTips;
@@ -1027,6 +1029,12 @@ function provisionError(stage: ProvisionStage, e: any, image = WECHAT_IMAGE): Pr
       `若提示「未探测到默认路由网卡」，在 .env 设 WOC_IPVLAN_PARENT=<宿主默认路由网卡名，如 eth0/eno1/enp2s0，` +
       `NAS 界面「网络」里能查到> 后 docker compose up -d 重建面板，${retry}；` +
       `若提示 ipvlan 不支持，需宿主内核加载 ipvlan 模块。`;
+  }
+  if (stage === 'pull') {
+    const tried = (Array.isArray(e?.mirrorsTried) ? e.mirrorsTried : imageCandidates()).join('、');
+    advice =
+      `已按顺序尝试镜像源：${tried}。可在应用中心「设置 → 运行配置 → 镜像源」里增删或调整顺序（逗号分隔），保存后自动重启生效。` +
+      (advice ? ` ${advice}` : '');
   }
   if (!advice) advice = '点卡片上的「重试创建」再试一次；仍然失败请在「管理 → 系统」导出诊断包，附在 issue 里反馈。';
   const summary = reason ? `${STAGE_LABEL[stage]}（${reason}）` : STAGE_LABEL[stage];
@@ -1250,6 +1258,7 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
     try {
       // 删除前先把旧容器最后日志快照进持久日志，否则随容器删除就看不到"上次为何停/崩"。
       await snapshotContainerLog(inst, '容器重建（重启/升级/自愈），保留上一容器最后日志');
+      closeAgent(inst.id, '容器重建');
       await stopGracefully(existing);
       await existing.remove({ force: true });
     } catch {
@@ -1545,6 +1554,7 @@ async function stopGracefully(c: Docker.Container): Promise<void> {
 
 // 停止实例容器（保留容器与数据卷，可再启动）。
 export async function stopInstance(inst: Instance): Promise<void> {
+  closeAgent(inst.id, '实例停止');
   try {
     await docker.getContainer(inst.containerName).stop({ t: STOP_GRACE_SEC } as any);
     appendInstanceLog(inst.id, '容器已停止');
@@ -1554,6 +1564,7 @@ export async function stopInstance(inst: Instance): Promise<void> {
 }
 
 export async function removeInstance(inst: Instance, purgeVolume: boolean): Promise<void> {
+  closeAgent(inst.id, '实例删除');
   try {
     const c = docker.getContainer(inst.containerName);
     if (!purgeVolume) await stopGracefully(c); // 数据卷还要留着用：让应用把数据写完再走
@@ -1806,18 +1817,33 @@ export async function removeContainerById(idOrName: string): Promise<void> {
   await docker.getContainer(idOrName).remove({ force: true });
 }
 
-// 取实例容器的"working set"内存（MB）：等同 docker stats 显示值 = usage - inactive_file。
+// 取实例容器【不可回收】的内存（MB）= 匿名内存 + shmem（tmpfs / /dev/shm / 共享匿名映射）。
 // 用于 watchdog 检测 KasmVNC/Xvnc 长跑泄漏（21 小时可涨到 ~9 GiB），无法读取时返回 0（视为"暂未知"，
 // 不触发自愈，避免容器刚启动 stats 不可用就被误杀）。一次性 stats、不订阅 stream。
+//
+// 不用 docker stats 的口径（usage - inactive_file）：它把 active_file（微信长跑反复读聊天库、图片、视频
+// 留下的页缓存）也算进去，页缓存内核随时可回收，却让健康实例越跑越"胖"、被 soft 误判为泄漏而重建（#198）。
+// 泄漏是进程堆（anon）；shmem 无 swap 时同样回收不掉，一并计入。
+//   cgroup v2：memory.stat 的 anon + shmem
+//   cgroup v1：total_rss + total_shmem（缺 total_* 时退到 rss / shmem）
+// 两者都读不到（非 Linux 宿主等）才退回旧口径，保证 watchdog 不因字段缺失而失效。
 export async function instanceMemoryMB(inst: Instance): Promise<number> {
   try {
     const c = docker.getContainer(inst.containerName);
     const s: any = await c.stats({ stream: false } as any);
-    const usage = Number(s?.memory_stats?.usage) || 0;
-    const inactive = Number(
-      s?.memory_stats?.stats?.inactive_file ?? s?.memory_stats?.stats?.total_inactive_file,
-    ) || 0;
-    const bytes = Math.max(0, usage - inactive);
+    const st = s?.memory_stats?.stats || {};
+    const pick = (...keys: string[]): number | undefined => {
+      for (const k of keys) if (st[k] !== undefined) return Number(st[k]) || 0;
+      return undefined;
+    };
+    const anon = pick('anon', 'total_rss', 'rss');
+    let bytes: number;
+    if (anon !== undefined) {
+      bytes = anon + (pick('total_shmem', 'shmem') ?? 0);
+    } else {
+      const usage = Number(s?.memory_stats?.usage) || 0;
+      bytes = Math.max(0, usage - (pick('inactive_file', 'total_inactive_file') ?? 0));
+    }
     return Math.round(bytes / 1024 / 1024);
   } catch {
     return 0;
@@ -2152,6 +2178,70 @@ export async function wechatStatus(inst: Instance): Promise<WechatStatus> {
 // 并发合并：创建实例/单实例升级/一键升级可能同时触发拉取，同一时刻只跑一个（后来者共享结果；
 // 其 onProgress 不再接收进度——要看进度用 imagePullProgress()，它对所有调用方都有效）。
 let pullInFlight: Promise<void> | null = null;
+// ── 镜像源列表（WOC_IMAGE_MIRRORS）──────────────────────────────────────────────
+// 国内 NAS 直连 ghcr.io / docker.io 常超时，单一加速源也可能挂。这里按「当前镜像 + 各镜像源」
+// 依次尝试：任一源拉到就 retag 回标准 ref，容器/后续逻辑仍用 WECHAT_IMAGE 一个名字。
+// 源在应用中心「设置 → 运行配置」可改（逗号分隔，按顺序重试），改完保存即重启生效。
+export function imageMirrors(): string[] {
+  return String(process.env.WOC_IMAGE_MIRRORS || '')
+    .split(/[,，\s]+/)
+    .map((x) => x.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+function imageCandidates(): string[] {
+  const ref = parseImageRef(WECHAT_IMAGE);
+  const out: string[] = [WECHAT_IMAGE.split('@')[0]];
+  if (!ref) return out;
+  for (const mir of imageMirrors()) {
+    if (mir === ref.registry) continue;
+    const cand = `${mir}/${ref.repo}:${ref.tag}`;
+    if (!out.includes(cand)) out.push(cand);
+  }
+  return out;
+}
+
+async function retagAs(ref: string, target: string): Promise<void> {
+  const base = target.split('@')[0];
+  const m = base.match(/^(.*):([^/:]+)$/);
+  const repo = m ? m[1] : base;
+  const tag = m ? m[2] : 'latest';
+  await docker.getImage(ref).tag({ repo, tag });
+}
+
+async function doPullImage(onProgress?: (line: any) => void): Promise<void> {
+  const cands = imageCandidates();
+  let lastErr: any = null;
+  for (let i = 0; i < cands.length; i += 1) {
+    const ref = cands[i];
+    const more = i < cands.length - 1;
+    try {
+      await pullOneRef(ref, onProgress);
+      if (ref !== WECHAT_IMAGE) {
+        try {
+          await retagAs(ref, WECHAT_IMAGE);
+          appendPanelLog('INFO', `实例镜像已从 ${ref} 拉取，并标记为 ${WECHAT_IMAGE}`);
+        } catch (e: any) {
+          WECHAT_IMAGE = ref; // retag 失败也不阻塞：直接用镜像源上的名字建容器
+          appendPanelLog('WARN', `镜像 ${ref} 已拉取但 retag 失败（${e?.message || e}），本次直接用该名字建容器`);
+        }
+      }
+      return;
+    } catch (e: any) {
+      lastErr = e;
+      appendPanelLog(
+        more ? 'WARN' : 'ERROR',
+        `拉取失败 ${ref}：${e?.message || e}${more ? ' → 换下一个镜像源重试' : ''}`,
+      );
+    }
+  }
+  const tried = cands.join('、');
+  throw Object.assign(lastErr || new Error(`所有镜像源都拉取失败：${tried}`), {
+    mirrorsTried: cands,
+    mirrorsMessage: `已尝试 ${cands.length} 个镜像源（${tried}）。可在应用中心「设置 → 运行配置 → 镜像源」里换一个国内加速源。`,
+  });
+}
+
 export function pullImage(onProgress?: (line: any) => void): Promise<void> {
   if (pullInFlight) return pullInFlight;
   pullInFlight = doPullImage(onProgress).finally(() => {
@@ -2191,8 +2281,8 @@ function trackPullEvent(ev: any): void {
 // 让创建带清晰错误失败、用户可重试/删除。默认 5 分钟，WOC_PULL_STALL_MIN 可调（最少 2）。
 const PULL_STALL_MS = 1000 * 60 * Math.max(2, Number(process.env.WOC_PULL_STALL_MIN) || 5);
 
-async function doPullImage(onProgress?: (line: any) => void): Promise<void> {
-  pullState = { image: WECHAT_IMAGE, startedAt: Date.now(), layers: new Map() };
+async function pullOneRef(ref: string, onProgress?: (line: any) => void): Promise<void> {
+  pullState = { image: ref, startedAt: Date.now(), layers: new Map() };
   return await new Promise((resolve, reject) => {
     const ac = new AbortController();
     let stream: any = null;
@@ -2224,7 +2314,7 @@ async function doPullImage(onProgress?: (line: any) => void): Promise<void> {
     // 计时必须从发出请求就开始，而不是等 docker.pull 的回调：守护进程连上了镜像源、却迟迟拿不到镜像清单时，
     // 它一个字节都不回，回调根本不会来（#129 用不应答的假仓库实测：停滞超时设 2 分钟，旧版挂了 8 分钟仍无任何报错，创建请求一直悬着）。
     arm();
-    docker.pull(WECHAT_IMAGE, { abortSignal: ac.signal }, (err: any, s?: NodeJS.ReadableStream) => {
+    docker.pull(ref, { abortSignal: ac.signal }, (err: any, s?: NodeJS.ReadableStream) => {
       if (done) {
         (s as any)?.destroy?.();
         return;
@@ -2481,7 +2571,8 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
       c += ` · AppArmor=${info.AppArmorProfile || '无'} · 特权=${hc.Privileged ? '是' : '否'} · IPC=${hc.IpcMode || '?'}`;
       c += ` · 内存上限=${hc.Memory ? gib(hc.Memory) : '不限'} · pids上限=${hc.PidsLimit && hc.PidsLimit > 0 ? hc.PidsLimit : '不限'}\n`;
       const devs = (hc.Devices || []).map((d: any) => d.PathOnHost).filter(Boolean);
-      c += `设备: ${devs.join(', ') || '无'}${hc.CapAdd?.length ? ` · CapAdd=${hc.CapAdd.join(',')}` : ''}\n\n`;
+      c += `设备: ${devs.join(', ') || '无'}${hc.CapAdd?.length ? ` · CapAdd=${hc.CapAdd.join(',')}` : ''}\n`;
+      c += `输入代理（woc-agent）: ${agentStatus(inst.id)}\n\n`;
     } catch (e: any) {
       c += `===== 容器状态 =====\n无法读取（容器可能未创建/已删除）：${e?.message || e}\n\n`;
     }
@@ -2864,9 +2955,56 @@ function scheduleClipRestore(inst: Instance): void {
   clipTimers.set(inst.id, t);
 }
 
-// 通过 xdotool 在实例容器内输入文字（绕过 VNC keysym 限制，解决中文 IME 吞字问题）。
-// 用 base64 传递文本避免 shell 转义问题，xclip 写入剪贴板后 xdotool 模拟 Ctrl+V 粘贴；剪贴板打完归还（见上）。
-export async function typeInInstance(inst: Instance, text: string): Promise<void> {
+// ---------- 优先走实例内输入代理 woc-agent（见 agent.ts） ----------
+// 打字 / 按键 / 粘贴 / 取图先交给 agent：一条常驻的有序通道，没有每次 docker exec 的开销，剪贴板由它自己持有、
+// 正确处理分段传输（不再和 Xvnc 一起卡死）。agent 用不了（面板镜像里没有、拉不起来、X 出错）就退回下面的旧路径，
+// 行为与以前完全一样。「没有焦点」「剪贴板里没图」这类是给用户的结果，直接抛出，不退回旧路径重做。
+const agentFallbackLogged = new Map<string, number>();
+// 请求已经发给 agent、却等不到回应（连接中断 / 超时）：操作可能已经做完了，不能退回旧路径再做一遍
+// （那样字会打两遍、图会贴两张）。只读的操作（取图）照常退回。
+const AGENT_UNCERTAIN = '与实例内输入代理的连接中断，这次输入可能已经送达、也可能没有：请先看一眼应用里，再决定要不要重发';
+async function viaAgent(
+  inst: Instance,
+  op: string,
+  fields: Record<string, unknown>,
+  opts: { payload?: Buffer; timeoutMs?: number; readOnly?: boolean } = {},
+): Promise<AgentReply | undefined> {
+  if (!agentEnabled()) return undefined;
+  // 旧路径刚打过字、还没把用户的剪贴板还回去（1 秒内从旧路径切到 agent 才会有）：先还，再交给 agent，
+  // 否则旧路径的定时归还会在 agent 粘贴的半中间改掉剪贴板
+  if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
+  try {
+    return (await agentCall(inst, op, fields, opts.payload, opts.timeoutMs)) ?? undefined;
+  } catch (e: any) {
+    if (isUserFacing(e)) throw Object.assign(new Error(e.message), { code: e.code });
+    if (!opts.readOnly && (e?.code === 'lost' || e?.code === 'timeout')) {
+      appendInstanceLog(inst.id, `[agent] ${op} 没等到回应（${e?.message || e}），结果未知，不重做`);
+      throw Object.assign(new Error(AGENT_UNCERTAIN), { code: 'uncertain' });
+    }
+    const key = `${inst.id}|${op}`;
+    if (Date.now() - (agentFallbackLogged.get(key) || 0) > 60_000) {
+      agentFallbackLogged.set(key, Date.now());
+      appendInstanceLog(inst.id, `[agent] ${op} 失败（${e?.message || e}），改走旧路径`);
+    }
+    return undefined;
+  }
+}
+
+// 打字：把文字送进应用当前的输入框（绕过 VNC keysym 限制，解决中文 IME 吞字问题）。
+// requireFocus：应用窗口没有键盘焦点就不送、报 no_focus（转发输入条用，#201：文字不会凭空消失）。
+// 返回 consumed：应用有没有来取这段文字（agent 才知道；false = 焦点处没有能粘贴的地方，文字没进去）。
+// 旧路径：用 base64 传递文本避免 shell 转义问题，xclip 写入剪贴板后 xdotool 模拟 Ctrl+V 粘贴；剪贴板打完归还（见上）。
+export async function typeInInstance(inst: Instance, text: string, opts: { requireFocus?: boolean } = {}): Promise<{ consumed?: boolean }> {
+  // 转发输入条（requireFocus）多等一会儿应用来取：取走了立刻返回，只有真没人取才等满 2 秒；
+  // 免得应用一时卡顿、取得慢被误判成「没进去」（那样文字会留在输入条、不补回车）
+  const fields = { text, requireFocus: !!opts.requireFocus, ...(opts.requireFocus ? { waitMs: 2000 } : {}) };
+  const r = await viaAgent(inst, 'type', fields, { timeoutMs: 8000 });
+  if (r) return { consumed: typeof r.head.consumed === 'boolean' ? r.head.consumed : undefined };
+  await typeInInstanceLegacy(inst, text);
+  return {};
+}
+
+async function typeInInstanceLegacy(inst: Instance, text: string): Promise<void> {
   const b64 = Buffer.from(text, 'utf8').toString('base64');
   const cmd = [
     ...X_PRELUDE,
@@ -2891,6 +3029,7 @@ export async function typeInInstance(inst: Instance, text: string): Promise<void
 // 局域网 http 下浏览器不同步剪贴板）。与打字不同，这是用户有意换内容，贴完文字就留在容器剪贴板里。
 // 文字可能很长，经文件传入（单个命令行参数有 128KB 上限）。
 export async function pasteTextInInstance(inst: Instance, text: string): Promise<void> {
+  if (await viaAgent(inst, 'paste-text', { text }, { timeoutMs: 10_000 })) return;
   const name = `woc-paste-${Date.now()}.txt`;
   await withClipLock(inst.id, async () => {
     cancelClipRestore(inst.id);
@@ -2953,9 +3092,11 @@ export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> 
   }
 }
 
+// allowLargePng 只约束旧路径（xclip）：agent 各请求独立应答、分段传输不收完就放弃，大 PNG 不会把剪贴板卡死，任何实例都放行。
 export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false): Promise<void> {
   const ext = PASTE_IMAGE_TYPES[mime];
   if (!ext) throw new Error('不支持的图片类型');
+  if (await viaAgent(inst, 'paste-image', { mime }, { payload: content, timeoutMs: 20_000 })) return;
   if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX && !allowLargePng) throw new Error(PASTE_IMAGE_PNG_TOO_BIG);
   const name = `woc-paste-${Date.now()}.${ext}`;
   await withClipLock(inst.id, async () => {
@@ -2994,7 +3135,14 @@ export async function pasteImageInInstance(inst: Instance, mime: string, content
 // 只读、不按键。打字借用的剪贴板若还没归还，先归还再读，否则读到的是刚打的字而不是用户复制的图。
 // execCapture 按 utf8 收 stdout，二进制会被破坏，故在容器内 base64 后再传出。
 export const CLIPBOARD_IMAGE_MAX = 64 * 1024 * 1024;
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export async function readClipboardImage(inst: Instance): Promise<Buffer> {
+  const r = await viaAgent(inst, 'clipboard-image', { max: CLIPBOARD_IMAGE_MAX + 1 }, { timeoutMs: 20_000, readOnly: true });
+  if (r) {
+    if (r.payload.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB');
+    if (r.payload.length < 8 || !r.payload.subarray(0, 8).equals(PNG_SIG)) throw new Error('读取到的剪贴板图片无效');
+    return r.payload;
+  }
   return withClipLock(inst.id, async () => {
     if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
     const cmd = [
@@ -3004,7 +3152,6 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
     ].join('\n');
     const content = Buffer.from((await execCapture(inst, ['bash', '-c', cmd])).trim(), 'base64');
     if (content.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB');
-    const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     if (content.length < 8 || !content.subarray(0, 8).equals(PNG_SIG)) throw new Error('读取到的剪贴板图片无效');
     return content;
   });
@@ -3016,6 +3163,8 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
 // 只允许字母 / 下划线 / 固定修饰键名与 "+"，杜绝 shell 注入。
 export async function keyInInstance(inst: Instance, key: string): Promise<void> {
   if (!/^(?:(?:ctrl|shift|alt|super)\+){0,3}[A-Za-z_]{1,20}$/.test(key)) throw new Error('按键名不合法');
+  // agent 按 Ctrl+V 前也会先把打字借用的剪贴板还回去；键表里没有的键（unmapped_key）退回 xdotool，它会临时改键表
+  if (await viaAgent(inst, 'key', { key }, { timeoutMs: 4000 })) return;
   const cmd = [
     'set -e',
     'display="${DISPLAY:-}"',

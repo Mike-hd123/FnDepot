@@ -133,6 +133,7 @@ import {
 import { trimApiAvailable, getSharedAccessibleFolders, delSharedAccessibleFolder } from './trim-api.js';
 import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
+import { agentEnabled } from './agent.js';
 import { GiB, MiB, readBody, receiveFile, spoolUpload, cleanSpoolDir, type Spooled } from './upload.js';
 import { appendInstanceLog, readInstanceLog, appendPanelLog, readPanelLog, pruneOldLogs, filterSince, rangeToMs, DIAG_RANGES } from './logs.js';
 
@@ -1370,14 +1371,16 @@ app.post('/api/instances/:id/type', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  const { text } = (req.body as any) ?? {};
+  const { text, requireFocus } = (req.body as any) ?? {};
   if (!text || typeof text !== 'string' || text.length > 500) return reply.code(400).send({ error: '文字为空或过长' });
   const busy = claimControl(u, id, req);
   if (busy) return reply.code(409).send(busy);
   try {
-    await typeInInstance(findInstance(id)!, text);
-    return { ok: true };
+    // consumed：应用有没有来取这段文字（仅实例内输入代理能判断；false = 应用里没选中输入框，文字没进去，#201）
+    const { consumed } = await typeInInstance(findInstance(id)!, text, { requireFocus: requireFocus === true });
+    return { ok: true, consumed };
   } catch (e: any) {
+    if (e?.code === 'no_focus') return reply.code(422).send({ error: e.message, code: 'no_focus' });
     return reply.code(500).send({ error: e?.message || '输入失败' });
   }
 });
@@ -1397,16 +1400,19 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   const mime = String((req.query as any)?.type || '').toLowerCase();
   // PNG 超过 1MB 会卡死【旧】实例的容器剪贴板（见 docker.ts PASTE_IMAGE_PNG_MAX）。已修复的实例（新镜像）放行原图；
   // 旧实例照声明长度当场拒收（不必把整张图收进内存），并回 code=png_too_big，前端据此压缩后重试
+  // 实例内输入代理（woc-agent）能用时任何实例都放行原图（它不会卡死剪贴板）；万一临时退回旧路径而图又太大，
+  // pasteImageInInstance 照旧拒绝并回 png_too_big，前端压缩后重试
   const isPng = mime === 'image/png';
-  const largeOk = isPng && (await instanceAcceptsLargePng(inst));
+  const legacyLargeOk = isPng && (await instanceAcceptsLargePng(inst));
+  const largeOk = isPng && (legacyLargeOk || agentEnabled());
   const limit = isPng && !largeOk ? PASTE_IMAGE_PNG_MAX : 64 * MiB;
   try {
     const body = await readBody(req, limit);
     if (!body.length) return reply.code(400).send({ error: '空图片' });
-    await pasteImageInInstance(inst, mime, body, largeOk);
+    await pasteImageInInstance(inst, mime, body, legacyLargeOk);
     return { ok: true };
   } catch (e: any) {
-    if (isPng && !largeOk && (Number(e?.statusCode) === 413 || e?.message === PASTE_IMAGE_PNG_TOO_BIG)) {
+    if (isPng && ((!largeOk && Number(e?.statusCode) === 413) || e?.message === PASTE_IMAGE_PNG_TOO_BIG)) {
       return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big' });
     }
     // 粘贴前确认剪贴板读不出这张图（仍会卡住）：同样让前端压缩重试
@@ -2368,6 +2374,40 @@ function wsRejectThrottled(id: string, reason: string): boolean {
 
 await app.ready();
 
+// ⚠️ 监听必须尽早完成：下面的 Docker 启动步骤可能拉 3GB 实例镜像、耗时几分钟。
+// 2026-12-24 事故：升级到 1.8.0 后本地没有 1.8.0 实例镜像，启动时 await ensureRunning()
+// 触发拉取，listen 被拖到循环之后 → app.sock 一直不存在 → 网关连不上 → 整个应用打不开。
+// 顺序改为：路由就绪 → 立刻 listen → 其余全部后台。
+const SOCK_PATH = process.env.SOCK_PATH || '';
+const listeners = [];
+if (SOCK_PATH) {
+  const { unlinkSync, existsSync } = await import('node:fs');
+  const { createConnection } = await import('node:net');
+  // A5 启动自检「bind 失败必须死」：旧版无条件 unlink 再 bind → 与活体面板并发启动时
+  // 后起者抢走路径、先起者留僵尸 LISTEN inode（盘上同路径多 inode + 网关连到旧 inode）。
+  // 现在：sock 能 connect 上 = 已有活体面板 → 直接退出（fnOS keepalive 之后会拉起
+  // 干净实例，收敛比"带病共存"快）；connect 失败 = 陈旧 sock 文件 → unlink 重建。
+  const probeLive = await new Promise<boolean>((resolve) => {
+    if (!existsSync(SOCK_PATH)) return resolve(false);
+    const s = createConnection({ path: SOCK_PATH });
+    const done = (r: boolean) => { s.destroy(); resolve(r); };
+    s.setTimeout(1000);
+    s.on('connect', () => done(true));
+    s.on('error', () => done(false));
+    s.on('timeout', () => done(false));
+  });
+  if (probeLive) {
+    console.error(`[panel] ${SOCK_PATH} 已有活体面板在监听，拒绝双起，退出`);
+    appendPanelLog('ERROR', `启动自检：${SOCK_PATH} 已有活体面板监听 → 本进程退出（防僵尸 LISTEN inode）`);
+    process.exit(1);
+  }
+  if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH);
+  await app.listen({ path: SOCK_PATH });
+  console.log(`[panel] 监听 unix:${SOCK_PATH}`);
+  appendPanelLog('INFO', `面板启动 · 监听 unix:${SOCK_PATH}`);
+}
+
+
 app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
   // ⚠️ 这三道闸门此前一律「静默 socket.destroy()」，于是用户侧只看到桌面永远「重连中…」，
   // 而面板/实例日志里一个字都没有 —— issue #124 的诊断包就是这样：iframe 反复加载、
@@ -2493,33 +2533,36 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   });
 });
 
-// 下面的启动步骤都要连 Docker：socket-proxy 加固部署下代理可能比面板晚几秒就绪，先等它
-await waitForDocker();
-// 上次整卷恢复被面板重启打断的，先收尾再拉起实例
-await recoverInterruptedRestores(listInstances());
-// 版本兜底：若面板偏好的「同版本实例镜像 tag」不可达则回退 :latest（见 docker.ts）。
-// 须在实例检测/升级/启动之前解析好，否则升级指示器会因指向不存在的 tag 而恒空。
-await resolveInstanceImage().catch(() => {});
-// 探测面板网络 + 重启后把已登记实例的容器拉起来
-await ensureNetwork().catch(() => {});
-for (const pub of listInstances()) {
-  const inst = findInstance(pub.id)!;
-  // 上次创建没成功的实例不在这里自动重试：重试多半又要拉镜像，会把面板开始监听拖上好几分钟（期间整个面板打不开）。
-  // 卡片会显示「创建失败」，等管理员点重试；容器其实已经建好了（创建途中面板重启）就清掉标记照常拉起。
-  if (inst.createError) {
-    if ((await instanceRuntime(inst)) === 'missing') {
-      appendPanelLog('WARN', `实例「${inst.name}」(id=${inst.id}) 上次创建没成功（${inst.createError}），启动时不自动重试，等管理员在卡片上点「重试创建」`);
-      if (inst.createError === PENDING_CREATE.summary) appendInstanceLog(inst.id, `${PENDING_CREATE.summary}，等管理员点「重试创建」`);
-      continue;
+// 监听已在上面完成，这里全部后台执行：任何一步卡住（最典型是拉实例镜像）都不再影响面板可用性。
+void (async () => {
+  // 下面的启动步骤都要连 Docker：socket-proxy 加固部署下代理可能比面板晚几秒就绪，先等它
+  await waitForDocker();
+  // 上次整卷恢复被面板重启打断的，先收尾再拉起实例
+  await recoverInterruptedRestores(listInstances());
+  // 版本兜底：若面板偏好的「同版本实例镜像 tag」不可达则回退 :latest（见 docker.ts）。
+  // 须在实例检测/升级/启动之前解析好，否则升级指示器会因指向不存在的 tag 而恒空。
+  await resolveInstanceImage().catch(() => {});
+  // 探测面板网络 + 重启后把已登记实例的容器拉起来
+  await ensureNetwork().catch(() => {});
+  for (const pub of listInstances()) {
+    const inst = findInstance(pub.id)!;
+    // 上次创建没成功的实例不在这里自动重试：重试多半又要拉镜像，会把面板开始监听拖上好几分钟（期间整个面板打不开）。
+    // 卡片会显示「创建失败」，等管理员点重试；容器其实已经建好了（创建途中面板重启）就清掉标记照常拉起。
+    if (inst.createError) {
+      if ((await instanceRuntime(inst)) === 'missing') {
+        appendPanelLog('WARN', `实例「${inst.name}」(id=${inst.id}) 上次创建没成功（${inst.createError}），启动时不自动重试，等管理员在卡片上点「重试创建」`);
+        if (inst.createError === PENDING_CREATE.summary) appendInstanceLog(inst.id, `${PENDING_CREATE.summary}，等管理员点「重试创建」`);
+        continue;
+      }
+      setInstanceCreateError(inst.id, null);
     }
-    setInstanceCreateError(inst.id, null);
+    try {
+      await ensureRunning(inst);
+    } catch (e: any) {
+      app.log.warn(`[instance] 启动实例 ${pub.id} 失败: ${e?.message || e}`);
+    }
   }
-  try {
-    await ensureRunning(inst);
-  } catch (e: any) {
-    app.log.warn(`[instance] 启动实例 ${pub.id} 失败: ${e?.message || e}`);
-  }
-}
+})().catch((e: any) => app.log.warn(`[boot] 实例自启失败: ${e?.message || e}`));
 // 体检：和面板不在同一网络的实例（旧版探测失败时建到 bridge 的，#103）在面板日志里点名，只提示不动实例
 void checkInstanceNetworks(listInstances()).catch(() => {});
 watchInstanceNetwork();
@@ -2643,34 +2686,6 @@ if (WATCHDOG_ENABLED) {
   );
 }
 
-const SOCK_PATH = process.env.SOCK_PATH || '';
-const listeners = [];
-if (SOCK_PATH) {
-  const { unlinkSync, existsSync } = await import('node:fs');
-  const { createConnection } = await import('node:net');
-  // A5 启动自检「bind 失败必须死」：旧版无条件 unlink 再 bind → 与活体面板并发启动时
-  // 后起者抢走路径、先起者留僵尸 LISTEN inode（盘上同路径多 inode + 网关连到旧 inode）。
-  // 现在：sock 能 connect 上 = 已有活体面板 → 直接退出（fnOS keepalive 之后会拉起
-  // 干净实例，收敛比"带病共存"快）；connect 失败 = 陈旧 sock 文件 → unlink 重建。
-  const probeLive = await new Promise<boolean>((resolve) => {
-    if (!existsSync(SOCK_PATH)) return resolve(false);
-    const s = createConnection({ path: SOCK_PATH });
-    const done = (r: boolean) => { s.destroy(); resolve(r); };
-    s.setTimeout(1000);
-    s.on('connect', () => done(true));
-    s.on('error', () => done(false));
-    s.on('timeout', () => done(false));
-  });
-  if (probeLive) {
-    console.error(`[panel] ${SOCK_PATH} 已有活体面板在监听，拒绝双起，退出`);
-    appendPanelLog('ERROR', `启动自检：${SOCK_PATH} 已有活体面板监听 → 本进程退出（防僵尸 LISTEN inode）`);
-    process.exit(1);
-  }
-  if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH);
-  await app.listen({ path: SOCK_PATH });
-  console.log(`[panel] 监听 unix:${SOCK_PATH}`);
-  appendPanelLog('INFO', `面板启动 · 监听 unix:${SOCK_PATH}`);
-}
 // 方案 A 网关单入口：TCP 8080 直连转发器已移除。面板唯一监听面 = unix socket（app.sock），
 // 外部访问一律经飞牛统一网关（见 ui/config 的 gatewaySocket/gatewayPrefix）。不再暴露 TCP 端口，
 // 身份一律由网关注入的 X-Trim-* Header 提供（见 currentUser）。端口常量 PORT/HOST 保留仅作兼容，
