@@ -66,8 +66,8 @@
         <div class="panel-head"><h3>接收目录</h3><span class="hint">收到的文件保存在这里</span></div>
         <div id="receivedList" class="filelist">加载中…</div>
       </div>
-                <div class="panel">
-        <div class="panel-head"><h3>互传账号范围</h3><span class="hint">默认仅同账号</span></div>
+      <div class="panel">
+        <div class="panel-head"><h3>互传设置</h3><span class="hint">范围 · 接收目录</span></div>
         <label>可发现本机的设备范围
           <select id="accountScope">
             <option value="same">仅同小米账号设备（默认）</option>
@@ -75,11 +75,22 @@
             <option value="off">关闭互传</option>
           </select>
         </label>
+        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」会放宽到同网段任意设备。</p>
         <div class="actions">
           <button id="saveAccountScope" class="primary">保存</button>
         </div>
-        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」会放宽到同网段任意设备。</p>
-              </div>
+        <hr class="panel-sep">
+        <div id="authStatus" class="banner hidden" role="status"></div>
+        <label>文件共享存放目录（互传接收目录）
+          <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="actions">
+          <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
+          <button id="saveReceiveDir" class="primary">保存并重启</button>
+        </div>
+        <p class="note">点「飞牛目录选择并授权」会跳转到宿主目录选择器，选完自动回填并保存；若不在飞牛授权范围内，会提示先在应用设置里授权。</p>
+        <p class="note">必须是应用用户可读写的绝对路径。保存后自动创建、校验可写并重启服务；<b>旧目录中的数据不会自动迁移</b>，请自行确认是否需要搬运。</p>
+      </div>
     </section>
 
     <section id="mixplay" class="page">
@@ -171,19 +182,6 @@
         <div class="actions"><button id="saveDeleteMode" class="primary">保存</button></div>
         <p class="note">默认进 fnOS 系统回收站（文件管理器「回收站」可见、可还原）；选「直接删除」则不可找回。保存后立即生效，不用重启。</p>
       </div>
-      <div class="panel">
-        <div class="panel-head"><h3>文件共享存放目录</h3><span class="hint">互传接收目录</span></div>
-        <div id="authStatus" class="banner hidden" role="status"></div>
-        <label>文件共享存放目录（互传接收目录）
-          <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
-        </label>
-        <div class="actions">
-          <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
-          <button id="saveReceiveDir" class="primary">保存并重启</button>
-        </div>
-        <p class="note">点「飞牛目录选择并授权」会跳转到宿主目录选择器，选完自动回填并保存；若不在飞牛授权范围内，会提示先在应用设置里授权。</p>
-        <p class="note">必须是应用用户可读写的绝对路径。保存后自动创建、校验可写并重启服务；<b>旧目录中的数据不会自动迁移</b>，请自行确认是否需要搬运。</p>
-            </div>
     </section>
     <section id="backup" class="page">
       <div class="block-head"><span class="badge">05</span><h2>备份信息</h2><span class="hint">手机备份监控 · 批次查看与维护</span></div>

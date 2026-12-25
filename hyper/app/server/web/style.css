@@ -138,6 +138,7 @@ button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8
 .bkp-dl>div:last-child{border-bottom:0}
 #bkpRetentionInput{margin-top:0}
 .dir-fixed{display:block;margin-top:3px;font-size:11px;color:var(--muted)}
+.panel-sep{border:0;border-top:1px solid var(--line);margin:14px 0}
 .bkp-dl dt{color:var(--muted);margin:0}
 .bkp-dl dd{margin:0;color:var(--ink);word-break:break-all}
 .notice{display:flex;gap:8px;align-items:flex-start;margin:12px 0 0;padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.6;background:#f2f7f2;color:#2f5233;border:1px solid #cfe3cf}
