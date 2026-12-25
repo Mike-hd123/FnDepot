@@ -152,7 +152,7 @@
         <p class="note">手机「智能存储」里能否看到本机，取决于这条云端登记（deviceType=20）。注销后手机不再列出本机，可随时重新登记恢复。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>授权目录</h3>
+        <div class="panel-head"><h3>授权目录</h3><span class="hint" id="fsDirCount"></span>
           <div class="actions" style="margin:0"><button id="fsAddDir" class="ghost">＋ 选择并授权目录</button><button id="fsRefreshDirs" class="ghost">刷新</button></div>
         </div>
         <div id="fsDirList" class="filelist">
@@ -241,7 +241,7 @@
       <details class="bkp-adv">
         <summary>高级与维护 <span class="hint">接收状态 · 跨设备恢复 · 备份根目录 · 自动维护</span></summary>
       <div class="panel">
-        <div class="panel-head"><h3>接收状态</h3>
+        <div class="panel-head"><h3>接收状态</h3><span class="hint" id="bkpRecvCount"></span>
           <div class="actions" style="margin:0"><button id="bkpRecvRefresh" class="ghost">刷新</button></div>
         </div>
         <div id="bkpRecvBody" class="bkp-trash"><div class="empty">读取中…</div></div>

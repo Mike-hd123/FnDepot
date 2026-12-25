@@ -43,6 +43,7 @@ function esc(s) {
 function showPage(name) {
   if (!document.getElementById(name)) name = 'transfer';
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
+  document.querySelectorAll('.nav').forEach((x) => x.setAttribute('aria-current', x.dataset.page === name ? 'page' : 'false'));
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
   if (name !== 'settings') stopQr();
   if (name !== 'backup') stopBkpQr();
@@ -81,7 +82,16 @@ window.addEventListener('hashchange', () => { showPage((location.hash || '#trans
   box.addEventListener('click', (e) => { if (e.target === box) close(); });
   const ok = document.getElementById('aboutClose');
   if (ok) ok.addEventListener('click', close);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !box.hidden) close(); });
+  document.addEventListener('keydown', (e) => {
+    if (box.hidden) return;
+    if (e.key === 'Escape') { close(); return; }
+    if (e.key !== 'Tab') return;
+    const f = box.querySelectorAll('button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
 })();
 {
   const ga = document.getElementById('gotoAccount');
@@ -185,7 +195,7 @@ async function loadStatus() {
   const s = await api('/api/status');
   LAST_STATUS = s;
   renderChips();
-  $('#footVersion').textContent = 'v' + (s.version || '1.2.0-2');
+  $('#footVersion').textContent = 'v' + (s.version || '-');
   const aboutVer = document.getElementById('aboutVersion');
   if (aboutVer) aboutVer.textContent = 'v' + (s.version || '-');
   const m = s.mixplay || {};
@@ -559,6 +569,14 @@ $('#familySelect').addEventListener('change', () => {
   updateMultiHint(!!(miplayOutputsData && miplayOutputsData.multiOutputSupported));
 });
 
+function syncTransferSwitch(on) {
+  const el = $('#transferEnabled');
+  if (!el) return;
+  el.checked = !!on;
+  const lb = $('#transferEnabledLabel');
+  if (lb) lb.textContent = on ? '启用' : '停用';
+}
+
 async function loadConfig() {
   const c = await api('/api/config');
   // 授权回调已回填的路径优先，别被配置读取覆盖（尤其是保存失败时用户还要手填兜底）。
@@ -573,12 +591,7 @@ async function loadConfig() {
     $('#deviceName').placeholder = c.device_name_default || '';
     $('#deviceName').dataset.saved = $('#deviceName').value;
   }
-  if ($('#transferEnabled')) {
-    const on = (c.account_scope || 'same') !== 'off';
-    $('#transferEnabled').checked = on;
-    const lb = $('#transferEnabledLabel');
-    if (lb) lb.textContent = on ? '启用' : '停用';
-  }
+  syncTransferSwitch((c.account_scope || 'same') !== 'off');
   $('#configPanel').innerHTML =
     `<div><span>版本</span><b>${esc(c.version || '-')}</b></div>` +
     `<div><span>控制台监听</span><b>0.0.0.0:${esc(c.port || '-')}（单入口）</b></div>` +
@@ -764,6 +777,7 @@ async function saveAccountScope(scope) {
   toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
   // 开关/下拉改完必须刷新状态栏与设备列表，否则顶部 chip 和互传状态还是旧值
   if (r.ok) { await loadStatus(); await loadDevices(); }
+  if (r.ok) syncTransferSwitch(scope !== 'off');
   return !!r.ok;
 }
 $('#saveAccountScope').addEventListener('click', async () => {
@@ -1430,6 +1444,8 @@ function bkpCloseDrawer() {
   bkpLastFocus = null;
 }
 function bkpOpenDrawer(name, account="") {
+  // 打开任意一台设备都先清空选中批次，避免沿用上一台设备的批次去「移入回收站」
+  bkpSel = { name: '', batch: '', account: '' };
   bkCurrent = name;
   bkCurrentAccount = account;
   const backdrop = document.getElementById('bkpBackdrop');
@@ -1483,7 +1499,7 @@ async function loadBackupDevice(name, account="") {
   const row = (dt, dd) => '<div><dt>' + dt + '</dt><dd>' + dd + '</dd></div>';
   meta.innerHTML =
     row('在线状态', statusLabel) +
-    (account ? row('所属账号', esc(account)) : '') +
+    (account ? row('所属账号', '尾号 ' + esc(String(account).replace(/^小米账号-/, '').split('-')[0] || '----')) : '') +
     row('设备目录', esc(r.name)) +
     row('总占用', esc(r.size_human) + ' · ' + r.files + ' 个文件') +
     row('备份批次', rows.length + ' 份');
@@ -1591,6 +1607,8 @@ async function bkpLoadReception() {
     box.innerHTML = '<div class="empty">还没有接收记录</div>';
     return;
   }
+  const cnt = document.getElementById('bkpRecvCount');
+  if (cnt) cnt.textContent = '共 ' + (r.count != null ? r.count : items.length) + ' 条';
   const phaseText = { receiving: '接收中', completed: '已完成', partial: '不完整', failed: '已中断' };
   box.innerHTML = items.slice(0, 4).map((x) => {
     const cls = x.phase === 'completed' ? 'bkp-vok' : (x.phase === 'receiving' ? '' : 'bkp-vbad');
@@ -1599,10 +1617,13 @@ async function bkpLoadReception() {
       ? (pct !== null ? ' · ' + pct + '%' : '') + (x.idle_seconds != null ? ' · ' + x.idle_seconds + 's 前有写入' : '')
       : (x.finished_at ? ' · ' + new Date(x.finished_at * 1000).toLocaleString() : '');
     return '<div class="bkp-trash-row">' +
-      '<span class="bkp-trash-main"><b>' + esc(x.device) + '</b><time>' + esc(x.batch) + extra + '</time></span>' +
+      '<span class="bkp-trash-main"><b>' + esc(x.device) +
+        (x.account ? '<small class="bkp-recv-acct">尾号 ' + esc(String(x.account).replace(/^小米账号-/, '').split('-')[0] || '----') + '</small>' : '') +
+        '</b><time>' + esc(x.batch) + extra + '</time></span>' +
       '<span class="bkp-rec-stat">' + esc(x.bytes_human) + ' · ' + x.files + ' 个文件</span>' +
       '<span class="' + cls + '">' + esc(phaseText[x.phase] || x.phase) + '</span></div>';
-  }).join('');
+  }).join('') +
+    (items.length > 4 ? '<div class="empty">仅显示最近 4 条，共 ' + items.length + ' 条</div>' : '');
 }
 
 async function bkpLoadRecords() {
