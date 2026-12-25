@@ -1365,8 +1365,6 @@ def settings_view():
     return {
         "crossDeviceRestore": bool(st.get("crossDeviceRestore")),
         "retention": int(st.get("retention") or 0),
-        "autoCleanup": bool(st.get("autoCleanup", True)),
-        "autoVerify": bool(st.get("autoVerify", True)),
         "scheduleEnabled": bool(st.get("scheduleEnabled")),
         "scheduleTime": str(st.get("scheduleTime") or ""),
         "displayName": str(st.get("displayName") or ""),
@@ -1376,8 +1374,8 @@ def settings_view():
 
 def update_settings(patch):
     """允许改的字段白名单，其余忽略。"""
-    allowed = {"crossDeviceRestore": bool, "retention": int, "autoCleanup": bool,
-               "autoVerify": bool, "scheduleEnabled": bool, "scheduleTime": str,
+    allowed = {"crossDeviceRestore": bool, "retention": int,
+               "scheduleEnabled": bool, "scheduleTime": str,
                "displayName": str}
     cfg = _read_json(OWN_STATE_JSON) or {}
     st = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}

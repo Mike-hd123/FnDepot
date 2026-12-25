@@ -202,7 +202,7 @@
           <span class="hint" id="bkpDiskTotal">/ —</span>
         </div>
         <dl class="bkp-dl" style="margin-top:14px">
-          <div><dt>保留份数</dt><dd id="bkpRetention">—</dd></div>
+          <div><dt>保留份数</dt><dd><input type="number" id="bkpRetentionInput" min="0" max="99" step="1" style="width:72px;display:inline-block" aria-label="每台设备保留份数，0 为不自动清理"><button id="bkpSaveRetention" class="ghost" style="margin-left:6px">保存</button></dd></div>
           <div><dt>接收服务</dt><dd id="bkpReceiver">—</dd></div>
           <div><dt>定时备份</dt><dd id="bkpSchedule">—</dd></div>
           <div><dt>备份目录</dt><dd id="bkpPath">—</dd></div>

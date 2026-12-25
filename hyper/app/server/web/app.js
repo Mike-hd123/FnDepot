@@ -1340,7 +1340,9 @@ async function loadBackupInfo() {
   set('bkpTotalSize', r.total_size_human || '0 B');
   set('bkpDevCount', ((r.devices || []).filter((d) => d.has_backup).length) + ' 台设备有备份');
   set('bkpPath', r.path || '—');
-  set('bkpRetention', r.retention == null ? '—' : r.retention + ' 份');
+  // 保留份数改成可编辑：用户正在输入时别被定时刷新覆盖
+  const retIn = document.getElementById('bkpRetentionInput');
+  if (retIn && document.activeElement !== retIn) retIn.value = (r.retention == null ? 0 : r.retention);
   set('bkpSchedule', r.schedule_enabled ? ('已开启' + (r.schedule_time ? ' · ' + r.schedule_time : '')) : '未开启');
   set('bkpReceiver', r.receiver_enabled === null ? '—' : (r.receiver_enabled ? (r.receiver_paused ? '已暂停' : '运行中') : '已停用'));
   bkpPaintCapacity(r);
@@ -1730,12 +1732,14 @@ async function bkpLoadBatchDetail(name, batchId, account="") {
   const approx = r.truncated ? '<p class="note">大目录扫描超时，带 ≈ 的数值为下限。</p>' : '';
   const verified = r.verified === true ? '<span class="bkp-badge-ok">校验通过</span>'
     : r.verified === false ? '<span class="bkp-badge-warn">未通过校验</span>' : '';
+  const recheck = '<button type="button" class="ghost bkp-recheck" data-name="' + esc(name) +
+    '" data-batch="' + esc(batchId) + '" data-acct="' + esc(account || '') + '">重新校验</button>';
   const cats = r.content_categories || [];
   const totalBytes = cats.reduce((n, c) => n + (c.bytes || 0), 0);
   let html = '<div class="bkp-detail-summary"><span>' + r.apps_count + ' 个应用 · ' +
     esc(r.apps_bytes_human) + '</span><span>' + (r.categories || []).length + ' 个数据目录 · ' +
     esc(r.data_bytes_human) + '</span><span>合计 ' + esc(bytesLabel(totalBytes)) + '</span>' + verified +
-    '</div>' + approx;
+    recheck + '</div>' + approx;
   if (!cats.length) {
     detail.innerHTML = html + '<div class="empty">此批次没有扫到应用或数据目录</div>';
     return;
@@ -1811,6 +1815,42 @@ $('#bkpCleanup') && $('#bkpCleanup').addEventListener('click', async () => {
   await Promise.all([bkpLoadMaint(), bkpLoadTrash()]);
   loadBackupInfo().catch(() => {});
 });
+$('#bkpSaveRetention') && $('#bkpSaveRetention').addEventListener('click', async () => {
+  const inp = document.getElementById('bkpRetentionInput');
+  if (!inp) return;
+  const n = parseInt(inp.value, 10);
+  if (!Number.isFinite(n) || n < 0 || n > 99) {
+    toast('保留份数需为 0–99 的整数（0 = 不自动清理）', true);
+    return;
+  }
+  const r = await api('/api/backup/settings', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({retention: n})});
+  if (!r.ok) { toast(r.error || '保存失败', true); return; }
+  toast(n > 0 ? ('已保存：每台设备保留 ' + n + ' 份') : '已保存：不自动清理');
+  loadBackupInfo().catch(() => {});
+});
+
+// 批次详情的「重新校验」：详情区会被多次重绘，所以用事件委托绑定
+document.addEventListener('click', async (e) => {
+  const btn = (e.target && e.target.closest) ? e.target.closest('.bkp-recheck') : null;
+  if (!btn || btn.disabled) return;
+  e.preventDefault();
+  const nm = btn.dataset.name, bd = btn.dataset.batch, ac = btn.dataset.acct || '';
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '校验中…';
+  const r = await api('/api/backup/verify', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: nm, batch: bd, account: ac})});
+  btn.disabled = false;
+  btn.textContent = label;
+  if (!r.ok) { toast(r.error || '校验失败', true); return; }
+  const rec = r.record || {};
+  toast(rec.ok ? ('校验通过：' + (rec.files || 0) + ' 个文件 · ' + (rec.size_human || ''))
+               : ('校验异常：' + (rec.bad || 0) + ' 个文件不可读'), !rec.ok);
+  bkpLoadBatchDetail(nm, bd, ac).catch(() => {});
+});
+
 $('#bkpTrashBatch') && $('#bkpTrashBatch').addEventListener('click', async () => {
   const hint = document.getElementById('bkpTrashHint');
   if (!bkpSel.name || !bkpSel.batch) {
