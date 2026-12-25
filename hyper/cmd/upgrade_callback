@@ -57,8 +57,13 @@ done
 chmod -R a+rX "${TRIM_APPDEST}" 2>/dev/null || true
 
 # 升级后重启服务：幂等；不依赖 appcenter-cli。旧进程可能还跑着被替换的二进制。
-MAIN_SELF="${TRIM_APPDEST:-}/cmd/main"
-if [ -x "$MAIN_SELF" ]; then
+# ⚠️ TRIM_APPDEST 指向 /vol2/@appcenter/<app>，cmd/ 实际在运行目录 /var/apps/<app>。
+MAIN_SELF=""
+for _cand in "/var/apps/mike-hyper/cmd/main" "${TRIM_APPDEST:-}/cmd/main" \
+             "/vol2/@appcenter/mike-hyper/cmd/main"; do
+  if [ -x "$_cand" ]; then MAIN_SELF="$_cand"; break; fi
+done
+if [ -n "$MAIN_SELF" ]; then
   # 同 config_callback：回调有超时限制，而 main start 内部最多等端口 30s，
   # 同步重启会把回调拖到超时。这里后台重启，回调立即返回，结果照样记进 upgrade.log。
   setsid bash -c "\"$MAIN_SELF\" stop >> \"$LOG\" 2>&1; \"$MAIN_SELF\" start >> \"$LOG\" 2>&1" \

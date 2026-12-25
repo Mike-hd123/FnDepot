@@ -57,19 +57,43 @@ rm -f "$probe" 2>/dev/null || true
 echo "receive dir validated: ${NEW_RECEIVE_DIR}" >> "$LOG"
 
 env_set_or_del() {
-  local key="$1" val="$2" tmp
+  local key="$1" val="$2" tmp rc
   tmp="$(mktemp "${ENV_FILE}.XXXXXX")" || return 1
-  grep -v "^${key}=" "$ENV_FILE" 2>/dev/null > "$tmp" || true
+  if [ -f "$ENV_FILE" ]; then
+    # ⚠️ 读不到原 env 时绝不能继续：grep 失败会让 tmp 为空，
+    # 于是整个 env 被覆盖成只剩一个 key（实测把 PORT/MIPLAY_*/ACCOUNT_SCOPE 全丢了）。
+    # grep 退出码 1 = 没有匹配行（正常），>=2 才是真错误（读不了/参数错）。
+    grep -v "^${key}=" "$ENV_FILE" > "$tmp" 2>/dev/null
+    rc=$?
+    if [ "$rc" -gt 1 ]; then
+      rm -f "$tmp"
+      echo "FATAL: 无法读取 ${ENV_FILE}（rc=$rc），拒绝覆盖" >&2
+      return 1
+    fi
+  fi
   [ -n "$val" ] && printf '%s=%q\n' "$key" "$val" >> "$tmp"
-  chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  chmod 600 "$tmp"
+  # 保持原属主：回调若以 root 执行，别把 env 变成 root 拥有（否则应用用户读不到）
+  [ -f "$ENV_FILE" ] && chown --reference="$ENV_FILE" "$tmp" 2>/dev/null
+  mv "$tmp" "$ENV_FILE"; chmod 600 "$ENV_FILE"
 }
-env_set_or_del RECEIVE_DIR "$NEW_RECEIVE_DIR"
+if ! env_set_or_del RECEIVE_DIR "$NEW_RECEIVE_DIR"; then
+  echo "FATAL: 写入 ${ENV_FILE} 失败，未改动任何配置" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+  exit 1
+fi
 echo "env updated: ${ENV_FILE} (RECEIVE_DIR=${NEW_RECEIVE_DIR})" >> "$LOG"
 
-MAIN_SELF="${TRIM_APPDEST:-}/cmd/main"
-echo "restart: MAIN_SELF=${MAIN_SELF}" >> "$LOG"
-if [ ! -x "$MAIN_SELF" ]; then
-  echo "FATAL: 找不到可执行的 ${MAIN_SELF}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+# ⚠️ TRIM_APPDEST 指向 /vol2/@appcenter/<app>，那里只有 app/ 内容，没有 cmd/；
+# cmd/ 实际落在运行目录 /var/apps/<app>。所以按运行目录优先探测，别信 TRIM_APPDEST。
+MAIN_SELF=""
+for _cand in "/var/apps/mike-hyper/cmd/main" "${TRIM_APPDEST:-}/cmd/main" \
+             "/vol2/@appcenter/mike-hyper/cmd/main"; do
+  if [ -x "$_cand" ]; then MAIN_SELF="$_cand"; break; fi
+done
+echo "restart: MAIN_SELF=${MAIN_SELF:-<none>}" >> "$LOG"
+if [ -z "$MAIN_SELF" ]; then
+  echo "FATAL: 找不到可执行的 cmd/main（已试 /var/apps、TRIM_APPDEST、@appcenter）" \
+    > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
   exit 1
 fi
 # fnOS 对回调有超时限制（「添加数据访问权限」实测约 30s）。main start 内部要等端口就绪
