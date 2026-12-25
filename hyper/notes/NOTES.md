@@ -283,3 +283,55 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
 手机在共享内解析 `Hyper` → `/vol2/1000/Hyper/Hyper`（不存在）→ 空目录 + "没有读写权限"。
 修：共享根 `/vol2/1000/Hyper`，localRoot `/vol2/1000/Hyper/backups`（名字 backups），设备目录在其下。
 实测：共享根 → `backups`；`backups/` → `guicang-devices`；DFS 广告 `/XiaomiStorage/backups`。
+
+## 2026-12-26 多用户改造：设备级功能分权 + 文件/备份按 fnOS 用户隔离
+
+### 权限模型
+- **设备级功能（妙播/互传）只有一套**：一台 NAS 一副声卡、一个广播名，按人拆在物理上不成立。
+  所以做法是「共用 + 分权」：所有人能收发文件，**设置只有管理员能改**。
+- 身份只认网关注入的 `X-Trim-Userid / X-Trim-Username / X-Trim-Isadmin`，不信客户端自报。
+  直连 18081 / app.sock 没有这些头 → 视作本机运维通道（保持原有行为）。
+
+### 为什么不是「应用自己写 Samba 配置」
+`config/privilege` 的 `run-as=root` 会让应用**不能上架**（官方原文：配置 run-as=root 的应用不能上架），
+所以应用**只读** `/etc/samba/users/<uid>.share.conf`（644 可读，不需要 root），由管理员执行一次系统指令。
+应用生成指令、管理员粘贴 —— 这是保住上架资格的关键，不要改成应用去写。
+
+### fnOS 天生按用户分共享
+```
+/etc/samba/smb.conf:47  include = /etc/samba/users/%Y.share.conf   ← %Y = 连接账号的 uid
+```
+所以每个 fnOS 用户有自己的 `<uid>.share.conf` 时，SMB 层就天然隔离。SMB 密码走 `passdb = tdbsam`，
+跟系统登录密码是两套（`smbpasswd -a` 独立设）。
+
+### 映射表（`<VAR_DIR>/users-map.json`，0600）
+- 小米账号 ↔ fnOS 用户 ↔ 数据根 ↔ SMB 凭据，**应用自己维护，不预设**。
+- 首次登录自动绑定；同账号放行；**换账号拒绝**（提示管理员先解绑）。
+- 凭据只搬运不下发到前端：`/api/whoami` 只回 `smbReady` 布尔值，绝不回显 password。
+
+### 目录去掉小米账号那一级
+`accountFolder: ""` 就是正确形态（`managed_storage` 里 folder 为空 → `root = 容器`，
+`devices_root = root/'device'`），DFS 虚拟根仍是 `/XiaomiStorage/backups`，**手机侧路径不变**。
+实测迁移：`/vol2/1000/hyper/小米账号-3853-bc378280/device` → `/vol2/1000/hyper/device`（5.5G，同卷 rename 秒级）。
+`小米账号-1002-938b7661` 未动（空目录，副账号保留）。
+
+### 系统侧一次性动作（管理员做，应用不碰）
+`mike(uid 1000)` 的 `1000.share.conf` 原来只有 `[backup]`，没有 `[XiaomiStorage]`
+→ 这就是"所有手机只能用 mike-hyper 凭据"的根因。已追加与 887 一致的完整段
+（`valid users = mike`、`force user = mike-hyper`，vfs/recycle/veto 齐全），备份 `1000.share.conf.bak_20261226_mh`。
+**实测 `share-management` 不会冲掉手工追加的段**（跑一次后 md5 与 mtime 均未变）。
+
+### 已实测（模拟网关 header）
+| 用例 | 结果 |
+|---|---|
+| 普通用户改日志等级 | 403「仅管理员可执行此操作」 |
+| 管理员改日志等级 | 放行 |
+| 普通用户发文件 | 放行（白名单） |
+| 本机直连改设置 | 放行（运维通道） |
+| 普通用户要登录二维码 | 403 |
+| 普通用户读/写用户映射 | 403 |
+| 首绑 / 同账号 / 换账号 | 成功 / 放行 / 拒绝 |
+| 前端非管理员 | 登录、备份设置、日志、授权目录、映射面板全部隐藏，开关禁用 |
+
+### 升级兼容
+没绑定过的小米账号（如 1002）`find_by_xiaomi` 返回空 → 继续走原来的账号目录布局，行为不变。

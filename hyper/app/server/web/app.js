@@ -3,7 +3,14 @@ import { TrimApp } from './trim-sdk.js';
 
 const $ = (s) => document.querySelector(s);
 const API_BASE = location.pathname.startsWith('/app/mike-hyper') ? '/app/mike-hyper' : '';
+// 普通用户也能做的写操作，跟后端 Handler._POST_USER_ALLOWED 保持一致
+const USER_POST_ALLOWED = ['/api/send', '/api/refresh', '/api/ping', '/api/backup/verify'];
 const api = async (p, opt) => {
+  const method = String((opt && opt.method) || 'GET').toUpperCase();
+  if (method !== 'GET' && me.loaded && !me.admin &&
+      !USER_POST_ALLOWED.some((x) => p.split('?')[0] === x)) {
+    return { ok: false, error: '仅管理员可执行此操作' };
+  }
   try { const r = await fetch(API_BASE + p, opt); return await r.json(); }
   catch (e) { return {ok: false, error: String(e)}; }
 };
@@ -11,6 +18,7 @@ let devices = [];
 let sendTargets = new Set();   // 选中的设备 id：点卡片=单选，勾选框=多选
 let audioDevices = [];
 let audioSelected = [];
+let me = { uid: '', name: '', admin: false, viaGateway: false, smbReady: false, loaded: false };
 let trimApp = null;
 let trimAppPromise = null;
 let qrTimer = null;
@@ -1471,7 +1479,7 @@ async function loadFileShare() {
     : '';
   dirHtml += others.map((d) =>
     '<div class="dir-row"><span class="dir-path">▤ ' + esc(d) + '</span>' +
-    '<button class="ghost dir-del" data-path="' + esc(d) + '" style="padding:4px 10px;font-size:12px">取消授权</button></div>').join('');
+    '<button class="ghost dir-del admin-only" data-path="' + esc(d) + '" style="padding:4px 10px;font-size:12px">取消授权</button></div>').join('');
   list.innerHTML = dirHtml;
   list.querySelectorAll('.dir-del').forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('取消对该目录的授权？手机将无法再浏览它。\n' + b.dataset.path)) return;
@@ -1881,9 +1889,9 @@ async function bkpLoadTrash() {
     '<time>' + esc(x.batch_id) + ' · ' + esc(x.deleted_at_human) + '</time></span>' +
     '<span class="bkp-rec-stat">' + esc(x.size_human) + ' · ' + x.files + ' 个文件</span>' +
     '<span class="actions" style="margin:0">' +
-    '<button class="ghost" type="button" data-restore="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) +
+    '<button class="ghost admin-only" type="button" data-restore="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) +
     '" data-acct="' + esc(x.account_folder || acct) + '">恢复</button>' +
-    '<button class="danger" type="button" data-purge="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) +
+    '<button class="danger admin-only" type="button" data-purge="' + esc(x.trash_id) + '" data-dev="' + esc(x.device) +
     '" data-acct="' + esc(x.account_folder || acct) + '">彻底删除</button>' +
     '</span></div>').join('');
   box.querySelectorAll('[data-restore]').forEach((el) => el.addEventListener('click', async () => {
@@ -2104,12 +2112,260 @@ setInterval(() => {
   }
 }, 20000);
 
+
+/* ── 多用户：网关身份、权限显隐、用户映射 ─────────────────────────────
+   身份只认网关注入的 X-Trim-* 头（后端 _gateway_user 负责解析），
+   前端只按结果显隐；真正的拦截在后端，这里只是别让人点一圈才看到「仅管理员」。 */
+
+// 只有管理员能用的操作按钮：直接隐藏
+const ADMIN_HIDE = [
+  'accountLogin', 'accountLogout', 'cancelQr',
+  'pickReceiveDir', 'saveTransferSettings',
+  'pickBkRootDir', 'saveBkpSettings', 'bkpCleanup',
+  'saveDeviceName', 'resetDeviceName', 'saveLogging', 'dlLogs',
+  'saveMiplayOutputs', 'fsAddDir', 'saveDeleteMode',
+  'acctLogin', 'regPublish', 'regRetire',
+];
+// 开关类保留可见（要看得到当前状态），只禁操作
+const ADMIN_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast', 'remoteEnabled',
+                       'bkpSchedEnabled', 'bkpCrossToggle'];
+
+function applyPermissions() {
+  const admin = !!me.admin;
+  document.body.dataset.role = admin ? 'admin' : 'user';
+  ADMIN_HIDE.forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    // 用 body[data-role] + .admin-only 兜底：后续渲染里 classList.toggle('hidden')
+    // 会把 hidden 摘掉（例如扫码状态刷新），CSS 规则不受影响。
+    el.classList.add('admin-only');
+    el.classList.toggle('hidden', !admin);
+  });
+  ADMIN_DISABLE.forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.disabled = !admin;
+    const line = el.closest ? el.closest('.switch-line') : null;
+    if (line) line.classList.toggle('readonly', !admin);
+  });
+  const panel = document.getElementById('usersMapPanel');
+  if (panel) panel.classList.toggle('hidden', !admin);
+  const hint = document.getElementById('usersMapHint');
+  if (hint) hint.textContent = admin ? '仅管理员可见' : '';
+}
+
+async function loadWhoami() {
+  const r = await api('/api/whoami');
+  if (r && r.ok && r.user) {
+    me = { uid: r.user.uid || '', name: r.user.name || '', admin: !!r.user.admin,
+           viaGateway: !!r.user.viaGateway, smbReady: !!r.smbReady, loaded: true };
+  } else {
+    me.loaded = true;   // 读不到就当普通用户，宁可少给权限
+  }
+  applyPermissions();
+  return me;
+}
+
+/* ── 用户映射（管理员）────────────────────────────────────────── */
+let umEditing = '';
+let umAppUser = '';
+let umRows = [];
+
+async function loadUsersMap() {
+  const list = document.getElementById('usersMapList');
+  if (!list || !me.admin) return;
+  const r = await api('/api/users-map');
+  if (!r.ok) {
+    list.innerHTML = '<div class="empty">' + esc(r.error || '读取失败') + '</div>';
+    return;
+  }
+  const users = r.users || [];
+  umRows = users;
+  if (r.appUser) umAppUser = r.appUser;
+  if (!users.length) {
+    list.innerHTML = '<div class="empty">还没有映射。管理员用自己的 fnOS 账号扫码登录小米账号后会自动建立一条。</div>';
+    return;
+  }
+  list.innerHTML = users.map((u) => {
+    const share = (u.share && u.share.name)
+      ? ('共享 ' + u.share.name + ' → ' + (u.share.path || '?'))
+      : '⚠ 系统里还没有 ' + 'XiaomiStorage' + ' 共享';
+    const xiaomi = u.bound
+      ? ('小米账号尾号 ' + (u.xiaomiTail || '?') + ' · ' + (u.boundAt || ''))
+      : '未绑定小米账号';
+    const warn = u.smbReady ? '' : ' · ⚠ 未填 SMB 凭据';
+    return '<div class="dir-row">' +
+      '<span class="dir-path">▤ <b>' + esc(u.username || u.uid) + '</b>' +
+      '<small class="dir-fixed">uid ' + esc(u.uid) + ' · ' + esc(xiaomi) + ' · ' + esc(share) +
+      ' · ' + (u.dataRoot ? ('数据根 ' + esc(u.dataRoot)) : '未配数据根') + warn +
+      '</small></span>' +
+      '<span class="actions" style="margin:0">' +
+      '<button class="ghost dir-edit" type="button" data-uid="' + esc(u.uid) + '"' +
+      ' style="padding:4px 10px;font-size:12px">配置</button>' +
+      '<button class="ghost dir-snip" type="button" data-uid="' + esc(u.uid) + '"' +
+      ' style="padding:4px 10px;font-size:12px">系统指令</button></span></div>';
+  }).join('');
+  list.querySelectorAll('.dir-edit').forEach((b) => {
+    b.addEventListener('click', () => {
+      const u = users.find((x) => x.uid === b.dataset.uid);
+      if (u) editUsersMap(u);
+    });
+  });
+  list.querySelectorAll('.dir-snip').forEach((b) => {
+    b.addEventListener('click', () => {
+      const u = users.find((x) => x.uid === b.dataset.uid);
+      if (u) showUsersMapSnippet(u);
+    });
+  });
+}
+
+/* 给管理员的系统指令：应用不写 Samba 配置，只把要执行的命令拼出来让他复制。
+   这样 run-as 保持 package，上架资格不受影响。 */
+function umSnippet(u) {
+  const user = u.username || ('uid' + u.uid);
+  const path = u.dataRoot || '';
+  if (!path) return '# 先在上面的「数据根目录」里填好并保存，再来生成指令';
+  const force = umAppUser || 'mike-hyper';
+  return [
+    '# 为 ' + user + '（uid ' + u.uid + '）配置澎湃互联共享',
+    '# 只执行一次：若 ' + u.uid + '.share.conf 里已有 [XiaomiStorage]，先删掉旧段再粘，',
+    '# 否则同名 section 会冲突（samba 取第一个）。',
+    "sudo tee -a /etc/samba/users/" + u.uid + ".share.conf >/dev/null <<'EOF'",
+    '',
+    '[XiaomiStorage]',
+    '\tpath = ' + path,
+    '\tbrowseable = yes',
+    '\tavailable = yes',
+    '\twriteable = yes',
+    '\thide special files = yes',
+    '\thide unreadable = yes',
+    '\toplocks = yes',
+    '\tvalid users = ' + user,
+    '\tforce user = ' + force,
+    '\tcreate mask = 0660',
+    '\tdirectory mask = 0770',
+    '\tvfs objects = full_audit trim recycle',
+    '\trecycle:repository = .recycle/%U',
+    '\trecycle:keeptree = yes',
+    '\trecycle:versions = yes',
+    '\trecycle:touch = no',
+    '\trecycle:maxsize = 0',
+    '\trecycle:exclude = *.tmp,*.temp',
+    '\tveto files = /.pengpai-backup-managed/.guicang-managed/.guicang-restore/.guicang-trash/.recycle/',
+    'EOF',
+    '',
+    '# SMB 密码独立于系统登录密码（passdb = tdbsam），只在手机第一次连时输一次',
+    'sudo smbpasswd -a ' + user,
+    '',
+    '# 让 smbd 立刻重读配置，不用重启服务',
+    'sudo smbcontrol smbd reload-config',
+    '',
+    '# 验证：应能列出 XiaomiStorage',
+    'smbclient -L 127.0.0.1 -U ' + user,
+  ].join('\n');
+}
+
+function showUsersMapSnippet(u) {
+  const box = document.getElementById('umSnippet');
+  const pre = document.getElementById('umSnippetText');
+  if (!box || !pre) return;
+  pre.textContent = umSnippet(u);
+  box.classList.remove('hidden');
+  box.scrollIntoView({ block: 'nearest' });
+}
+
+document.getElementById('umSnippetClose') && document.getElementById('umSnippetClose').addEventListener('click', () => {
+  const box = document.getElementById('umSnippet');
+  if (box) box.classList.add('hidden');
+});
+document.getElementById('umSnippetCopy') && document.getElementById('umSnippetCopy').addEventListener('click', async () => {
+  const pre = document.getElementById('umSnippetText');
+  if (!pre) return;
+  const text = pre.textContent || '';
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('指令已复制，粘到 NAS 终端执行');
+  } catch (_) {
+    // 剪贴板被拒（非 HTTPS / 权限不足）时退回选中文本
+    const r = document.createRange();
+    r.selectNodeContents(pre);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    toast('已选中文本，按 Ctrl+C 复制');
+  }
+});
+
+function editUsersMap(u) {
+  umEditing = u.uid;
+  const box = document.getElementById('usersMapEdit');
+  if (!box) return;
+  document.getElementById('umUser').value = (u.username || u.uid) + '（uid ' + u.uid + '）';
+  document.getElementById('umRoot').value = u.dataRoot || '';
+  document.getElementById('umSmbUser').value = (u.share && u.share.validUsers)
+    ? u.share.validUsers.split(/\s+/)[0] : (u.username || '');
+  document.getElementById('umSmbPass').value = '';
+  document.getElementById('umMigrate').checked = false;
+  document.getElementById('umMigrateLabel').textContent = '不迁移';
+  const ub = document.getElementById('umUnbind');
+  if (ub) ub.classList.toggle('hidden', !u.bound);   // 没绑定就没什么可解
+  box.classList.remove('hidden');
+  box.scrollIntoView({ block: 'nearest' });
+}
+
+function closeUsersMapEdit() {
+  umEditing = '';
+  const box = document.getElementById('usersMapEdit');
+  if (box) box.classList.add('hidden');
+}
+
+document.getElementById('umMigrate') && document.getElementById('umMigrate').addEventListener('change', (e) => {
+  document.getElementById('umMigrateLabel').textContent = e.target.checked ? '迁移' : '不迁移';
+});
+document.getElementById('umCancel') && document.getElementById('umCancel').addEventListener('click', closeUsersMapEdit);
+document.getElementById('umUnbind') && document.getElementById('umUnbind').addEventListener('click', async () => {
+  if (!umEditing) return;
+  if (!confirm('解绑后该用户下次登录可以绑另一个小米账号。\n已备份的数据不受影响。继续？')) return;
+  const r = await api('/api/users-map', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uid: umEditing, unbind: true }),
+  });
+  toast(r.ok ? '已解绑，该用户下次登录会重新绑定' : (r.error || '解绑失败'), !r.ok);
+  if (r.ok) { closeUsersMapEdit(); await loadUsersMap(); }
+});
+document.getElementById('umSave') && document.getElementById('umSave').addEventListener('click', async () => {
+  if (!umEditing) return;
+  const body = {
+    uid: umEditing,
+    dataRoot: document.getElementById('umRoot').value.trim(),
+    smbUser: document.getElementById('umSmbUser').value.trim(),
+    migrate: document.getElementById('umMigrate').checked,
+  };
+  const pass = document.getElementById('umSmbPass').value;
+  if (pass) body.smbPassword = pass;   // 留空 = 不改
+  const r = await api('/api/users-map', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) { toast(r.error || '保存失败', true); return; }
+  toast(r.migrated ? ('已保存，' + r.migrated) : '已保存');
+  if (r.warning) toast('存储配置未跟上：' + r.warning, true);
+  closeUsersMapEdit();
+  await loadUsersMap();
+  loadFileShare().catch(() => {});
+});
+
+// 排障钩子：模块作用域的 me / applyPermissions / umSnippet 在控制台里直接取不到
+window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersMap };
+
 (async function init() {
   applySidebarState();
   showPage((location.hash || '#transfer').slice(1));
   await handleAuthCallback();
+  await loadWhoami();          // 先认人，再决定哪些按钮出现
   await loadStatus();
-  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadFileShare()]);
+  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadFileShare(), loadUsersMap()]);
+  applyPermissions();   // 上面几个 load 会重设按钮的 class，这里再压一次
   setInterval(loadStatus, 15000);
   setInterval(pollTransfer, 3000);
 })();

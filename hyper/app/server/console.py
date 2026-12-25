@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backup_info
 import backup_reception
 import trim_api
+import users_map
 
 
 def _smbd_running():
@@ -1221,7 +1222,7 @@ def account_start():
         return sid, s
 
 
-def account_poll(sid):
+def account_poll(sid, gw=None):
     with ACCOUNT_LOCK:
         s = ACCOUNT_SESSIONS.get(sid)
     if not s:
@@ -1253,6 +1254,28 @@ def account_poll(sid):
             pass
         with ACCOUNT_LOCK:
             ACCOUNT_SESSIONS.pop(sid, None)
+        # 账号 ↔ fnOS 用户绑定：首次登录自动建，已绑别的账号直接拒（防止一个系统用户串两个小米账号）
+        bind_error = ""
+        try:
+            key = _storage_account_key()
+            uid = str((gw or {}).get("uid") or "")
+            if key and uid:
+                ok, reason = users_map.bind(uid, (gw or {}).get("name", ""), key)
+                if not ok:
+                    bind_error = reason
+                else:
+                    # 升级场景：把现有 lyra-storage.json 的凭据搬进映射表，避免文件服务立刻失效
+                    users_map.import_legacy_storage(os.path.join(VAR_DIR, "lyra-storage.json"))
+        except Exception as exc:
+            bind_error = "绑定失败：%s" % exc
+        if bind_error:
+            return {
+                "state": "confirmed",
+                "userId": cred["userId"],
+                "displayName": cred.get("nickName") or cred["userId"],
+                "accepted": False,
+                "error": bind_error,
+            }
         return {
             "state": "confirmed",
             "userId": cred["userId"],
@@ -1454,6 +1477,82 @@ def storage_account_folder():
     return str(data.get("accountFolder") or "")
 
 
+def _storage_account_key():
+    """当前 lyra-storage.json 的 accountKey；读不到返回空。"""
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
+            return str(json.load(f).get("accountKey") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _app_user():
+    """本应用运行时落盘用的系统账号（share.conf 的 force user 要用它）。"""
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        return os.environ.get("TRIM_USERNAME", "mike-hyper")
+
+
+def migrate_account_data(uid):
+    """把「账号层目录」里的 device/ 挪到该用户的数据根下（去掉账号那一级）。
+
+    同卷是 rename，秒级；跨卷才会真搬。目标已有数据时拒绝，避免覆盖。
+    迁移完由调用方再跑 sync_storage_to_identity() 让配置跟上。
+    """
+    target_root = users_map.data_root(uid)
+    if not target_root:
+        return False, "该用户还没配数据根"
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return False, "读不到当前存储配置"
+    old_root = str(cfg.get("localRoot") or "")
+    old_folder = str(cfg.get("accountFolder") or "")
+    if not old_root:
+        return False, "读不到当前存储配置"
+    if not old_folder:
+        # 配置已经对齐成「无账号层」时，旧目录还留在原地（例如升级后先重启过）。
+        # 按 accountKey 前 8 位反查，唯一命中才继续，避免猜错目录。
+        suffix = str(cfg.get("accountKey") or "")[:8]
+        cands = []
+        if suffix:
+            try:
+                cands = [n for n in os.listdir(old_root)
+                         if n.startswith("小米账号-") and n.endswith("-" + suffix)
+                         and os.path.isdir(os.path.join(old_root, n))]
+            except OSError as e:
+                return False, "读不到旧数据根：%s" % e
+        if len(cands) != 1:
+            return True, "已经是无账号层布局，无需迁移"
+        old_folder = cands[0]
+    src = os.path.join(old_root, old_folder, "device")
+    dst = os.path.join(target_root, "device")
+    if os.path.realpath(src) == os.path.realpath(dst):
+        return True, "路径相同，无需迁移"
+    if not os.path.isdir(src):
+        return True, "旧目录不存在，无需迁移"
+    try:
+        os.makedirs(target_root, exist_ok=True)
+    except OSError as e:
+        return False, "建目标目录失败：%s" % e
+    if os.path.isdir(dst) and os.listdir(dst):
+        return False, "目标 %s 已有数据，为免覆盖已中止；请先人工确认" % dst
+    try:
+        if os.path.isdir(dst):
+            os.rmdir(dst)          # 空的 device 目录先让开
+        shutil.move(src, dst)
+    except OSError as e:
+        return False, "迁移失败：%s" % e
+    try:
+        os.rmdir(os.path.dirname(src))   # 顺手清掉空的账号层目录
+    except OSError:
+        pass
+    return True, "已把 %s 迁到 %s" % (src, dst)
+
+
 def sync_storage_to_identity():
     """把主实例存储配置对齐到**身份目录的 account_uid**（唯一权威）。
 
@@ -1473,22 +1572,40 @@ def sync_storage_to_identity():
         return False, "身份目录 account_uid 不合法"
     key = _backup_account_key(ident_uid)
     folder = _account_folder_name(ident_uid, key)
+    # 多用户改造：该小米账号一旦绑定了 fnOS 用户、且管理员给它配了数据根，
+    # 就走「每用户一个根、去掉账号层」的布局（DFS 根 /XiaomiStorage/backups，
+    # 落盘 <数据根>/device/）。没配数据根时保持原来的账号目录布局，升级零影响。
+    hit = users_map.find_by_xiaomi(key)
+    root = users_map.data_root(hit["uid"]) if hit else ""
+    smb_cfg = users_map.smb(hit["uid"]) if hit else None
+    target_root = root or HYPER_CONTAINER
+    target_folder = "" if root else folder
     path = os.path.join(VAR_DIR, "lyra-storage.json")
     try:
         data = json.load(open(path, encoding="utf-8"))
     except (OSError, ValueError):
         return False, "缺少 lyra-storage.json，请先完成小米账号登录"
-    if (data.get("accountKey") == key and data.get("accountFolder") == folder
-            and data.get("localRoot") == HYPER_CONTAINER):
+    want_user = (smb_cfg or {}).get("user") or data.get("user")
+    want_pass = (smb_cfg or {}).get("password") or data.get("password")
+    want_share = (smb_cfg or {}).get("share") or data.get("share") or "XiaomiStorage"
+    if (data.get("accountKey") == key and data.get("accountFolder") == target_folder
+            and data.get("localRoot") == target_root and data.get("user") == want_user
+            and data.get("password") == want_pass and data.get("share") == want_share):
         return True, ""      # 已经对齐
+    if not want_user or not want_pass:
+        return False, "该账号还没有 SMB 凭据：请管理员在「用户映射」里补齐"
     try:
-        os.makedirs(os.path.join(HYPER_CONTAINER, folder, "device"), exist_ok=True)
+        os.makedirs(os.path.join(target_root, target_folder, "device") if target_folder
+                    else os.path.join(target_root, "device"), exist_ok=True)
     except OSError as e:
         return False, "建账号目录失败：%s" % e
     data["accountKey"] = key
-    data["accountFolder"] = folder
-    data["localRoot"] = HYPER_CONTAINER
+    data["accountFolder"] = target_folder
+    data["localRoot"] = target_root
     data["directory"] = "backups"
+    data["user"] = want_user
+    data["password"] = want_pass
+    data["share"] = want_share
     tmp = path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -2778,6 +2895,23 @@ class Handler(BaseHTTPRequestHandler):
 
     _QUIET_API = ("/api/status", "/api/devices", "/api/audio", "/api/received", "/api/config")
 
+    def _gateway_user(self):
+        """网关（trim_http_cgi）注入的身份头。
+
+        只认这三个 header，不信客户端自己传的 uid（官方明确要求）。
+        直连 18081 / app.sock 没有这些头 → uid 为空、admin 为假，
+        写操作一律拒绝，避免本地进程绕过权限。
+        """
+        return {
+            "uid": str(self.headers.get("X-Trim-Userid") or ""),
+            "name": str(self.headers.get("X-Trim-Username") or ""),
+            "admin": str(self.headers.get("X-Trim-Isadmin") or "").lower() == "true",
+            "viaGateway": bool(self.headers.get("X-Trim-Userid")),
+        }
+
+    def _is_admin(self):
+        return bool(getattr(self, "gw", {}).get("admin"))
+
     def _log_api(self, obj, code):
         """每个 API 调用都记一条：状态轮询记 debug，其余记 info，出错记 error。"""
         try:
@@ -2914,10 +3048,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._t0 = time.monotonic()
+        self.gw = self._gateway_user()
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
         if self._dispatch_remote():
             return
+        if p in ("/api/account/qr", "/api/account/qr-image", "/api/account/qr-poll",
+                 "/api/account/logout", "/api/logs/download") and not self._is_admin():
+            if self.gw.get("viaGateway"):
+                return self._json({"ok": False,
+                                   "error": "仅管理员可操作小米账号与日志下载"}, 403)
+        if p == "/api/whoami":
+            # 前端用它决定显示哪些按钮；同时告诉管理员某用户还没配 SMB
+            gw = self.gw
+            uid = gw.get("uid") or ""
+            row = users_map.get(uid) if uid else None
+            # 绝不回显 smb 里的 password：只告诉前端「配好了没」
+            safe = ({k: v for k, v in row.items() if k != "smb"} if row else None)
+            return self._json({
+                "ok": True,
+                "user": gw,
+                "mapped": safe,
+                "smbReady": bool(users_map.smb(uid)) if uid else False,
+                "share": users_map.hyper_share(uid) if uid else None,
+            })
+        if p == "/api/users-map":
+            # 映射表只给管理员看：里面有小米账号标识
+            if not self._is_admin():
+                return self._json({"ok": False, "error": "仅管理员可查看用户映射"}, 403)
+            return self._json({"ok": True, "users": users_map.view(),
+                               "appUser": _app_user()})
         if p == "/api/status":
             data = service_status()
             data["remote"] = remote_status()
@@ -2980,7 +3140,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._bytes(body, "image/png")
         if p == "/api/account/qr-poll":
             sid = (urllib.parse.parse_qs(parsed.query).get("sid") or [""])[0]
-            return self._json(account_poll(sid))
+            return self._json(account_poll(sid, self.gw))
         if p == "/api/hcsettings":
             res = HC.call("interconnect.getFeatureSettings", {}, timeout=6)
             return self._json({"ok": "_error" not in res, "settings": res.get("settings", {}),
@@ -3086,9 +3246,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "unknown api"}, 404)
         return self._static(p)
 
+    # 普通用户也能做的写操作（互传发送、重新发现、校验）。其余一律管理员。
+    _POST_USER_ALLOWED = ("/api/send", "/api/refresh", "/api/ping", "/api/backup/verify")
+
     def do_POST(self):
         self._t0 = time.monotonic()
+        self.gw = self._gateway_user()
         p = urllib.parse.urlparse(self.path).path
+        # 分权：经网关来的非管理员，只放行白名单；本机直连（无网关 header）视作运维通道。
+        if p not in self._POST_USER_ALLOWED and self.gw.get("viaGateway") and not self.gw.get("admin"):
+            return self._json({
+                "ok": False,
+                "error": "仅管理员可执行此操作（当前身份：%s）" % (self.gw.get("name") or "未识别"),
+            }, 403)
         if self._dispatch_remote():
             return
         if p == "/api/remote/start":
@@ -3111,6 +3281,42 @@ class Handler(BaseHTTPRequestHandler):
                 str(data.get("account") or "")))
         if p == "/api/backup/reception":
             return self._json(backup_reception.scan())
+        if p == "/api/users-map":
+            # 非管理员在前面的白名单检查里已经被拦下；这里再兜一层
+            if not self._is_admin() and self.gw.get("viaGateway"):
+                return self._json({"ok": False, "error": "仅管理员可配置用户映射"}, 403)
+            d = self._body_json()
+            uid = str(d.get("uid") or "").strip()
+            if not uid:
+                return self._json({"ok": False, "error": "缺少 uid"}, 400)
+            if d.get("unbind"):
+                # 解绑后该用户下次登录会重新建立绑定（换小米账号的唯一出口）
+                if not users_map.unbind(uid):
+                    return self._json({"ok": False, "error": "该用户没有可解绑的记录"}, 400)
+                return self._json({"ok": True, "unbound": True, "users": users_map.view()})
+            ok, err = users_map.set_storage(
+                uid,
+                data_root=(d.get("dataRoot") or None),
+                user=d.get("smbUser"),
+                password=(d.get("smbPassword") or None),   # 留空=不改，不清空
+                share=d.get("share") or users_map.HYPER_SHARE,
+            )
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            moved = ""
+            if d.get("migrate"):
+                mok, mmsg = migrate_account_data(uid)
+                moved = mmsg
+                if not mok:
+                    return self._json({"ok": False, "error": mmsg,
+                                       "users": users_map.view()}, 400)
+            # 配完立刻让存储配置跟上（失败只回报，不回滚映射：映射是运维配置，不该被自动撤销）
+            try:
+                sync_storage_to_identity()
+            except Exception as exc:
+                err = str(exc)
+            return self._json({"ok": True, "migrated": moved, "warning": err,
+                               "users": users_map.view()})
         if p == "/api/backup/settings":
             return self._json(backup_info.update_settings(self._body_json()))
         if p == "/api/backup/restore-cross":

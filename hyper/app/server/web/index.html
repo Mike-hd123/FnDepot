@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261226f">
+<link rel="stylesheet" href="style.css?v=20261226i">
 </head>
 <body>
 <div class="app">
@@ -304,6 +304,34 @@
         </div>
         <p class="note">登录凭据只写入本应用数据目录；退出会清除 session 与证书。设备发现依赖同一个小米账号。</p>
       </div>
+      <div class="panel" id="usersMapPanel">
+        <div class="panel-head"><h3>用户映射</h3><span class="hint" id="usersMapHint">仅管理员可见</span></div>
+        <p class="note">每个 fnOS 用户对应一个小米账号和一套数据目录。SMB 共享与密码请在系统里配好后填到这里，应用只读不写。</p>
+        <div id="usersMapList" class="kv"><div class="empty">读取中…</div></div>
+        <div id="usersMapEdit" class="hidden">
+          <label>fnOS 用户 <input id="umUser" readonly></label>
+          <label>数据根目录（该用户的数据落在这里） <input id="umRoot" placeholder="/vol2/1000/hyper" autocomplete="off"></label>
+          <label>SMB 用户名 <input id="umSmbUser" placeholder="mike" autocomplete="off"></label>
+          <label>SMB 密码 <input id="umSmbPass" type="password" placeholder="留空表示不修改" autocomplete="new-password"></label>
+          <div class="switch-line">
+            <label class="switch"><input type="checkbox" id="umMigrate"><span></span><b id="umMigrateLabel">不迁移</b></label>
+            <span class="switch-tip">迁移 · 把现有账号层目录里的数据挪到新数据根（同卷秒级，目标非空会中止）</span>
+          </div>
+          <div class="actions">
+            <button id="umSave" class="primary">保存</button>
+            <button id="umUnbind" class="danger hidden">解绑小米账号</button>
+            <button id="umCancel" class="ghost">取消</button>
+          </div>
+        </div>
+        <div id="umSnippet" class="hidden">
+          <p class="note">把下面这段粘到 NAS 终端执行一次（需要 sudo）。应用自己不写系统 Samba 配置，只读它 —— 这样才保得住上架资格。</p>
+          <pre id="umSnippetText" class="status-pre" style="max-height:300px;overflow:auto"></pre>
+          <div class="actions">
+            <button id="umSnippetCopy" class="primary">复制指令</button>
+            <button id="umSnippetClose" class="ghost">关闭</button>
+          </div>
+        </div>
+      </div>
       <div class="panel">
         <div class="panel-head"><h3>广播名称与开关</h3><span class="hint">妙播与文件共享共用同一个名字</span></div>
         <label>设备名称（手机投音与文件管理器看到的是同一个）
@@ -382,6 +410,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261226f"></script>
+<script type="module" src="app.js?v=20261226i"></script>
 </body>
 </html>

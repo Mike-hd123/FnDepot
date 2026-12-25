@@ -302,3 +302,8 @@ details.bkp-adv>.panel{margin:16px 20px 20px;box-shadow:none}
 }
 
 .bkp-acct .bkp-acct-filter{align-self:flex-start;margin-top:2px;padding:5px 10px;font-size:12px}
+
+/* 多用户分权：普通用户看不到管理员专属控件（服务端仍会 403，这里只是少踩一脚） */
+body[data-role="user"] .admin-only { display: none !important; }
+.switch-line.readonly .switch { opacity: .55; }
+.switch-line.readonly .switch-tip::after { content: " · 仅管理员可改"; }
