@@ -1,6 +1,16 @@
 #!/bin/bash
 # install_callback — 安装后：share 骨架 + 端口落 env + audio 组授权 + MiPlay 配置初始化。接收目录留到控制台授权。
 set -u
+# 同上：回调环境未必带全 TRIM_* 变量，set -u 下裸引用会直接打断回调。
+if [ -z "${TRIM_PKGVAR:-}" ]; then
+  _etc="$(readlink -f /var/apps/mike-hyper/etc 2>/dev/null || true)"
+  if [ -n "${_etc}" ]; then
+    TRIM_PKGVAR="$(dirname "$(dirname "${_etc}")")/@appdata/mike-hyper"
+  else
+    TRIM_PKGVAR="/vol2/@appdata/mike-hyper"
+  fi
+fi
+: "${TRIM_APPDEST:=/var/apps/mike-hyper}"
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
 LOG="${TRIM_PKGVAR}/install.log"
 ENV_FILE="${TRIM_PKGVAR}/env"

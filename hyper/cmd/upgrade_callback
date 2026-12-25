@@ -5,6 +5,16 @@
 # 所以升级阶段的活是：把老版本遗留在 @appdata / @appcenter 的配置与数据搬进 share。
 # systemd 应用：升级后 systemctl daemon-reload && systemctl restart mike-hyper。
 set -u
+# 同上：回调环境未必带全 TRIM_* 变量，set -u 下裸引用会直接打断回调。
+if [ -z "${TRIM_PKGVAR:-}" ]; then
+  _etc="$(readlink -f /var/apps/mike-hyper/etc 2>/dev/null || true)"
+  if [ -n "${_etc}" ]; then
+    TRIM_PKGVAR="$(dirname "$(dirname "${_etc}")")/@appdata/mike-hyper"
+  else
+    TRIM_PKGVAR="/vol2/@appdata/mike-hyper"
+  fi
+fi
+: "${TRIM_APPDEST:=/var/apps/mike-hyper}"
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
 LOG="${TRIM_PKGVAR}/upgrade.log"
 echo "===== upgrade_callback $(date) ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?} =====" >> "$LOG"

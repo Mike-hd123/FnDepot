@@ -2,6 +2,18 @@
 # config_callback — 应用设置保存后：原子更新 env（含 RECEIVE_DIR），校验新目录，再重启生效。
 # 旧目录里的文件不自动搬迁（按需求：改目录只影响后续接收）。
 set -u
+# fnOS 在「应用设置 → 添加数据访问权限」回调时实测不传 TRIM_PKGVAR：
+# set -u 下下面的裸引用会直接 unbound variable 退出，应用中心就弹「回调脚本错误」。
+# 这里按 etc 软链反推安装卷，再兜底到默认路径。
+if [ -z "${TRIM_PKGVAR:-}" ]; then
+  _etc="$(readlink -f /var/apps/mike-hyper/etc 2>/dev/null || true)"
+  if [ -n "${_etc}" ]; then
+    TRIM_PKGVAR="$(dirname "$(dirname "${_etc}")")/@appdata/mike-hyper"
+  else
+    TRIM_PKGVAR="/vol2/@appdata/mike-hyper"
+  fi
+fi
+: "${TRIM_APPDEST:=/var/apps/mike-hyper}"
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
 LOG="${TRIM_PKGVAR}/config.log"
 ENV_FILE="${TRIM_PKGVAR}/env"
