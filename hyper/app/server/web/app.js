@@ -8,7 +8,7 @@ const api = async (p, opt) => {
   catch (e) { return {ok: false, error: String(e)}; }
 };
 let devices = [];
-let sendTarget = null;   // 点选中的设备（互传页不再用下拉框）
+let sendTargets = new Set();   // 选中的设备 id：点卡片=单选，勾选框=多选
 let audioDevices = [];
 let audioSelected = [];
 let trimApp = null;
@@ -200,17 +200,33 @@ async function getTrimApp() {
 let LAST_STATUS = null;      // 顶部状态条数据源
 let FS_CHIP_ON = false;      // 文件共享（文件管理 + 备份）开关状态
 
+// 四宫格用的图标：妙播 / 互传 / 控制 / 文件。stroke 跟随文字色，状态由格子底色表达。
+const SVC_ICONS = {
+  mix: '<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/>',
+  hc: '<path d="M7 4 3 8l4 4"/><path d="M3 8h13"/><path d="M17 20l4-4-4-4"/><path d="M21 16H8"/>',
+  remote: '<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+  fs: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+};
+
 function renderChips() {
   const s = LAST_STATUS; if (!s) return;
-  const chip = (label, on) => `<span class="chip"><span class="dot ${on?'on':''}"></span>${label} ${on?'运行中':'未运行'}</span>`;
   // 互传开关关掉时 HC 进程仍在跑（只是拒绝连接），状态要按 scope 显示，
   // 否则用户点了开关看不到任何变化。
   const hc = s.hyperconnect || {};
   const hcOn = !!hc.running && hc.scope !== 'off';
-  $('#serviceChips').innerHTML = chip('互传', hcOn) +
-    chip('妙播', s.mixplay && s.mixplay.running) +
-    chip('文件共享', FS_CHIP_ON) +
-    chip('设备控制', s.remote && s.remote.running);
+  const cell = (key, name, on) =>
+    `<div class="svc ${on ? 'on' : 'off'}">` +
+      `<span class="svc-ico"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" ` +
+      `stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${SVC_ICONS[key]}</svg></span>` +
+      `<span class="svc-name">${name}</span>` +
+      `<span class="svc-state">${on ? '运行中' : '未运行'}</span>` +
+    `</div>`;
+  // 顺序跟侧边栏一致：互传 → 妙播 → 文件 → 控制
+  $('#serviceChips').innerHTML =
+    cell('hc', '互传', hcOn) +
+    cell('mix', '妙播', !!(s.mixplay && s.mixplay.running)) +
+    cell('fs', '文件', FS_CHIP_ON) +
+    cell('remote', '控制', !!(s.remote && s.remote.running));
 }
 
 async function loadStatus() {
@@ -228,50 +244,87 @@ async function loadStatus() {
   $('#mixStatus').innerHTML =
     `<div><span>接收服务</span><b>${m.running ? '运行中' : '未运行'}</b></div>` +
     `<div><span>当前接收状态</span><b>${esc(m.receive_status || '未知')}</b></div>` +
-    `<div><span>当前声卡</span><b>${esc(m.device || 'default')}</b></div>` +
-    `<div><span>内部 Web</span><b>127.0.0.1:${esc(m.port || 18820)}（不对外）</b></div>` +
+    `<div><span>内部 Web</span><b>127.0.0.1:${esc(m.port || 18820)}</b></div>` +
     `<div><span>audio 组</span><b class="${a.group_ready ? 'ok' : 'warn'}">${a.group_ready ? '已加入' : '未加入（无法出声）'}</b></div>`;
   if (s.hyperconnect) $('#recvPathLabel').textContent = '接收目录：' + (s.hyperconnect.receive_dir || '-');
+}
+
+function deviceLabel(d) {
+  return d.name || d.marketName || d.modelName || d.id || '设备';
+}
+function pickedDevices() {
+  return devices.filter((d) => sendTargets.has(d.id));
+}
+// 发送区标题/副标题跟着选中数量走：1 台报名字，多台报台数并在 hint 里列出来
+function syncSendArea() {
+  const picked = pickedDevices();
+  const nm = document.getElementById('sendTargetName');
+  const hint = document.getElementById('sendTargetHint');
+  if (nm) nm.textContent = !picked.length ? '发送文件'
+    : (picked.length === 1 ? '发送到 ' + deviceLabel(picked[0])
+      : '发送到 ' + picked.length + ' 台设备');
+  if (hint) hint.textContent = picked.length < 2
+    ? '点选设备后可勾选多台，一次发给多台'
+    : picked.map(deviceLabel).join('、');
+  const area = document.getElementById('sendArea');
+  if (area) area.classList.toggle('hidden', picked.length === 0);
 }
 
 function renderDevices() {
   const box = $('#deviceCards');
   if (!devices.length) {
     box.innerHTML = '<div class="empty">未发现设备。请确认手机/电脑与 NAS 在同一局域网、同一小米账号，并已开启互联服务；可点「重新发现」。</div>';
+    sendTargets.clear();
+    syncSendArea();
     return;
   }
   box.innerHTML = devices.map((d, i) => {
-    const name = d.name || d.marketName || d.modelName || ('设备 ' + i);
+    const name = deviceLabel(d);
     const cap = d.capabilities || {};
-    const on = !!(sendTarget && sendTarget.id && sendTarget.id === d.id);
-    return `<div class="dev is-clickable${on ? ' is-active' : ''}" data-i="${i}"><div class="ico">▣</div><h4>${esc(name)}</h4>
-      <p>${esc(d.connectionState || '在线')} · ${esc(d.type || 'device')}</p>
-      <p class="tag">${cap.fileTransfer ? '可传文件' : '互联'}</p></div>`;
+    const on = sendTargets.has(d.id);
+    return `<div class="dev is-clickable${on ? ' is-active' : ''}" data-i="${i}">` +
+      `<span class="dev-pick" title="勾选可同时发给多台"><input type="checkbox" data-pick="${i}"` +
+      `${on ? ' checked' : ''} aria-label="选择 ${esc(name)}"><i></i></span>` +
+      `<div class="ico">▣</div><h4>${esc(name)}</h4>` +
+      `<p>${esc(d.connectionState || '在线')} · ${esc(d.type || 'device')}</p>` +
+      `<p class="tag">${cap.fileTransfer ? '可传文件' : '互联'}</p></div>`;
   }).join('');
-  // 点设备 = 选中它，同时把发送区露出来（不点就看不到发送表单）
+
+  // 勾选框：多选，只切换自己；stopPropagation 避免同时触发卡片的单选
+  box.querySelectorAll('.dev-pick input').forEach((cb) => {
+    cb.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const el = cb.closest('.dev');
+      const d = devices[+el.dataset.i] || {};
+      if (!d.id) return;
+      if (sendTargets.has(d.id)) sendTargets.delete(d.id); else sendTargets.add(d.id);
+      el.classList.toggle('is-active', sendTargets.has(d.id));
+      syncSendArea();
+    });
+  });
+
+  // 点卡片主体：沿用原来的单选逻辑，清掉其它只留这一台，勾选框跟着打勾
   box.querySelectorAll('.dev').forEach((el) => el.addEventListener('click', () => {
     const d = devices[+el.dataset.i] || {};
     if (!d.id) return;
-    sendTarget = d;
-    box.querySelectorAll('.dev').forEach((x) => x.classList.toggle('is-active', x === el));
-    const area = document.getElementById('sendArea');
-    if (area) area.classList.remove('hidden');
-    const nm = document.getElementById('sendTargetName');
-    if (nm) nm.textContent = '发送到 ' + (d.name || d.marketName || d.id);
+    sendTargets.clear();
+    sendTargets.add(d.id);
+    box.querySelectorAll('.dev').forEach((x) => {
+      const xd = devices[+x.dataset.i] || {};
+      const xOn = !!xd.id && sendTargets.has(xd.id);
+      x.classList.toggle('is-active', xOn);
+      const xcb = x.querySelector('.dev-pick input');
+      if (xcb) xcb.checked = xOn;
+    });
+    syncSendArea();
     const paths = document.getElementById('sendPaths');
     if (paths && paths.focus) paths.focus();
   }));
-  // 设备列表刷新后，若已选设备还在就保持发送区可见
-  if (sendTarget && devices.some((d) => d.id === sendTarget.id)) {
-    const area = document.getElementById('sendArea');
-    if (area) area.classList.remove('hidden');
-    const nm = document.getElementById('sendTargetName');
-    if (nm) nm.textContent = '发送到 ' + (sendTarget.name || sendTarget.marketName || sendTarget.id);
-  } else {
-    sendTarget = null;
-    const area = document.getElementById('sendArea');
-    if (area) area.classList.add('hidden');
-  }
+
+  // 设备列表刷新后，把已经消失的设备从选择里摘掉
+  const alive = new Set(devices.map((d) => d.id));
+  [...sendTargets].forEach((id) => { if (!alive.has(id)) sendTargets.delete(id); });
+  syncSendArea();
 }
 async function loadDevices() {
   const r = await api('/api/devices');
@@ -280,13 +333,17 @@ async function loadDevices() {
 }
 
 async function sendCurrent() {
-  const deviceId = sendTarget && sendTarget.id;
+  const ids = [...sendTargets];
   const filePaths = $('#sendPaths').value.split('\n').map((x) => x.trim()).filter(Boolean);
-  if (!deviceId) { toast('请先点选要发送的设备', true); return false; }
+  if (!ids.length) { toast('请先点选要发送的设备', true); return false; }
   if (!filePaths.length) { toast('请填写至少一个文件路径', true); return false; }
   const r = await api('/api/send', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({deviceId, filePaths})});
-  toast(r.ok ? '发送任务已提交' : ('发送失败：' + (r.error || JSON.stringify(r.result || ''))), !r.ok);
+    body: JSON.stringify({deviceIds: ids, filePaths})});
+  const total = r.total || ids.length;
+  const okN = typeof r.accepted === 'number' ? r.accepted : (r.ok ? total : 0);
+  if (r.ok) toast(total === 1 ? '发送任务已提交' : ('已提交 ' + okN + ' 台设备'), false);
+  else if (okN > 0) toast('部分成功：' + okN + '/' + total + ' 台已提交；' + (r.error || '其余失败'), true);
+  else toast('发送失败：' + (r.error || JSON.stringify(r.result || '')), true);
   pollTransfer();
   return !!r.ok;
 }
@@ -322,7 +379,7 @@ $('#pickSendFiles').addEventListener('click', async () => {
     if (resp && typeof resp.code === 'number' && resp.code !== 0) throw new Error(resp.msg || '选择失败');
     if (!paths.length) { toast('已取消或未选中文件'); return; }
     $('#sendPaths').value = paths.join('\n');
-    if (sendTarget && sendTarget.id) await sendCurrent();
+    if (sendTargets.size) await sendCurrent();
     else toast('已选好 ' + paths.length + ' 个文件，请先点选目标设备');
   } catch (e) {
     const msg = String((e && e.message) || e);
@@ -1073,7 +1130,7 @@ async function handleAuthCallback() {
     if (isFiles) {
       $('#sendPaths').value = cb.paths.join('\n');
       toast('已选择 ' + cb.paths.length + ' 个文件');
-      if (sendTarget && sendTarget.id) await sendCurrent();
+      if (sendTargets.size) await sendCurrent();
       else toast('已选好 ' + cb.paths.length + ' 个文件，请先点选目标设备');
     } else {
       await applyPickedDir(cb.paths[0]);
@@ -1480,32 +1537,26 @@ function bkpPaintCapacity(r) {
   }
 }
 
+// 定时维护的控件挂在「备份设置」里，跟保留份数/存放路径共用一个保存按钮，
+// 这里只负责回填当前值 + 渲染下次/上次执行时间，不自己提交。
 async function loadBackupSchedule() {
   const box = document.getElementById('bkpSchedEnabled');
   const time = document.getElementById('bkpSchedTime');
+  const label = document.getElementById('bkpSchedLabel');
   const meta = document.getElementById('bkpMaintMeta');
   let r = null;
   try { r = await api('/api/backup/schedule'); } catch (e) { r = null; }
   if (box) box.checked = !!(r && r.enabled);
   if (time && r && r.time) time.value = r.time;
+  if (label) label.textContent = (r && r.enabled) ? '已开启' : '已关闭';
   if (meta && r) {
+    const row = (dt, dd) => '<div><dt>' + dt + '</dt><dd>' + dd + '</dd></div>';
     meta.innerHTML =
-      '<div><dt>定时维护</dt><dd>' + (r.enabled ? '已开启' : '未开启') + (r.time ? ' · ' + esc(r.time) : '') + '</dd></div>' +
-      '<div><dt>下次执行</dt><dd>' + esc(r.next_run || '—') + '</dd></div>' +
-      '<div><dt>上次执行</dt><dd>' + esc(r.last_run_human || '—') + '</dd></div>' +
-      '<div><dt>上次结果</dt><dd>' + esc(r.last_result || '—') + '</dd></div>';
+      row('下次执行', r.enabled ? esc(r.next_run || '—') : '<span class="muted">—（未开启）</span>') +
+      row('上次执行', esc(r.last_run_human || '—')) +
+      row('上次结果', esc(r.last_result || '—'));
   }
 }
-const bkpSchedSave = document.getElementById('bkpSchedSave');
-if (bkpSchedSave) bkpSchedSave.addEventListener('click', async () => {
-  const enabled = !!(document.getElementById('bkpSchedEnabled') || {}).checked;
-  const when = (document.getElementById('bkpSchedTime') || {}).value || '03:00';
-  const r = await api('/api/backup/settings', {method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({scheduleEnabled: enabled, scheduleTime: when})});
-  toast(r.ok ? '定时维护设置已保存' : ('保存失败：' + (r.error || '未知错误')), !r.ok);
-  loadBackupSchedule();
-});
 
 async function loadBackupInfo() {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
@@ -1793,16 +1844,9 @@ async function bkpLoadRecords() {
 }
 
 async function bkpLoadMaint() {
-  const meta = document.getElementById('bkpMaintMeta');
   const box = document.getElementById('bkpLog');
-  if (!meta || !box) return;
-  const [sched, log] = await Promise.all([api('/api/backup/schedule'), api('/api/backup/log?limit=20')]);
-  const row = (dt, dd) => '<div><dt>' + dt + '</dt><dd>' + dd + '</dd></div>';
-  meta.innerHTML =
-    row('定时维护', sched.enabled ? esc(sched.time) + ' 每天' : '<span class="muted">未开启</span>') +
-    row('下次执行', esc(sched.next_run || '—')) +
-    row('上次执行', esc(sched.last_run_human || '—')) +
-    row('上次结果', esc(sched.last_result || '—'));
+  if (!box) return;
+  const log = await api('/api/backup/log?limit=20');
   const items = log.items || [];
   document.getElementById('bkpLogHint').textContent = items.length ? '最近 ' + items.length + ' 条' : '';
   box.innerHTML = items.length ? items.map((x) =>
@@ -1961,6 +2005,12 @@ $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e
   await bkpLoadSettings();
   bkpLoadMaint();
 });
+// 定时维护开关：点一下先把文字同步，真正落库走「保存」（跟保留份数/路径一起提交）
+const bkpSchedToggle = document.getElementById('bkpSchedEnabled');
+if (bkpSchedToggle) bkpSchedToggle.addEventListener('change', () => {
+  const lb = document.getElementById('bkpSchedLabel');
+  if (lb) lb.textContent = bkpSchedToggle.checked ? '已开启' : '已关闭';
+});
 $('#bkpMaintRefresh') && $('#bkpMaintRefresh').addEventListener('click', () => bkpLoadMaint());
 $('#bkpCleanup') && $('#bkpCleanup').addEventListener('click', async () => {
   if (!confirm('按「保留份数」把多出的批次移入回收站？')) return;
@@ -1982,15 +2032,21 @@ $('#saveBkpSettings') && $('#saveBkpSettings').addEventListener('click', async (
   }
   const path = root ? root.value.trim() : '';
   if (path && !path.startsWith('/')) { toast('备份存放路径必须是绝对路径', true); return; }
+  // 保留份数 + 定时维护一次写完；存放路径走另一条接口（要授权 + 迁移）
+  const schedOn = !!(document.getElementById('bkpSchedEnabled') || {}).checked;
+  const schedAt = (document.getElementById('bkpSchedTime') || {}).value || '03:00';
   const r1 = await api('/api/backup/settings', {method: 'POST',
-    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({retention: n})});
-  if (!r1.ok) { toast('保留份数保存失败：' + (r1.error || '未知错误'), true); return; }
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({retention: n, scheduleEnabled: schedOn, scheduleTime: schedAt})});
+  if (!r1.ok) { toast('设置保存失败：' + (r1.error || '未知错误'), true); return; }
   if (path) {
     const r2 = await api('/api/settings/backup-root', {method: 'POST',
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify({path: path})});
     if (!r2.ok) { toast('存放路径保存失败：' + (r2.error || '未知错误'), true); return; }
   }
-  toast(n > 0 ? ('已保存：每台设备保留 ' + n + ' 份') : '已保存：不自动清理');
+  const keepText = n > 0 ? ('每台设备保留 ' + n + ' 份') : '不自动清理';
+  const schedText = schedOn ? (' · 每天 ' + schedAt + ' 定时维护') : ' · 定时维护关闭';
+  toast('已保存：' + keepText + schedText);
   loadBackupInfo().catch(() => {});
   bkpLoadMaint();
 });

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261225u">
+<link rel="stylesheet" href="style.css?v=20261226f">
 </head>
 <body>
 <div class="app">
@@ -41,7 +41,7 @@
         <div id="deviceCards" class="devices"><div class="empty">正在扫描设备…</div></div>
         <div id="sendArea" class="hidden">
           <hr class="panel-sep">
-          <div class="panel-head sub"><h3 id="sendTargetName">发送文件</h3><span class="hint">选中的设备，选完文件直接发送</span></div>
+          <div class="panel-head sub"><h3 id="sendTargetName">发送文件</h3><span class="hint" id="sendTargetHint">点选设备后可勾选多台，一次发给多台</span></div>
           <form id="sendForm">
             <label>文件路径（每行一个，NAS 上的绝对路径）<textarea id="sendPaths" rows="3" placeholder="/vol2/1000/照片/test.jpg"></textarea></label>
             <div class="actions">
@@ -226,9 +226,12 @@
         <p class="note">只显示当前备份账号的回收站，位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
       </div>
       <details class="bkp-adv">
-        <summary>高级与维护 <span class="hint">备份设置 · 自动维护</span></summary>
+        <summary>高级与维护 <span class="hint">备份设置 · 日志</span></summary>
       <div class="panel">
-        <div class="panel-head"><h3>备份设置</h3><span class="hint">保留份数 · 存放路径 · 跨设备恢复</span></div>
+        <div class="panel-head"><h3>备份设置</h3><span class="hint">定时维护 · 保留份数 · 存放路径 · 跨设备恢复</span></div>
+        <label>定时维护时间
+          <input type="time" id="bkpSchedTime" value="03:00" aria-label="定时维护时间">
+        </label>
         <label>每台设备保留份数（0 = 不自动清理）
           <input type="number" id="bkpRetentionInput" min="0" max="99" step="1" aria-label="每台设备保留份数，0 为不自动清理">
         </label>
@@ -239,7 +242,12 @@
           <button id="pickBkRootDir" class="ghost">飞牛目录选择并授权</button>
           <button id="saveBkpSettings" class="primary">保存</button>
         </div>
-        <p class="note">须为应用用户可读写的绝对路径。到点按保留份数清理，多出的进回收站；0 表示不自动清理。</p>
+        <p class="note">路径须为应用用户可读写的绝对路径。定时维护到点按保留份数清理，多出的进回收站；0 表示不自动清理。</p>
+        <hr class="panel-sep">
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="bkpSchedEnabled"><span></span><b id="bkpSchedLabel">已关闭</b></label>
+          <span class="switch-tip">定时维护 · 开启后每天在设定时间执行一次（时间见上方）</span>
+        </div>
         <hr class="panel-sep">
         <div class="switch-line">
           <label class="switch"><input type="checkbox" id="bkpCrossToggle"><span></span><b id="bkpCrossLabel">已关闭</b></label>
@@ -247,18 +255,12 @@
         </div>
       </div>
 <div class="panel">
-        <div class="panel-head"><h3>自动维护</h3>
+        <div class="panel-head"><h3>日志</h3><span class="hint" id="bkpLogHint"></span>
           <div class="actions" style="margin:0"><button id="bkpCleanup" class="ghost">立即清理</button><button id="bkpMaintRefresh" class="ghost">刷新</button></div>
         </div>
-        <div class="bkp-sched">
-          <label>定时维护开关 <input type="checkbox" id="bkpSchedEnabled"></label>
-          <input type="time" id="bkpSchedTime" value="03:00" aria-label="定时维护时间">
-          <button id="bkpSchedSave" class="primary" type="button">保存</button>
-        </div>
         <dl class="bkp-dl" id="bkpMaintMeta"></dl>
-        <h4 class="bkp-sub">操作日志 <span class="hint" id="bkpLogHint"></span></h4>
         <div id="bkpLog" class="bkp-log"><div class="empty">读取中…</div></div>
-        <p class="note">到点执行本地维护：按「保留份数」把多出的批次移入回收站、清理过期回收站条目。完整性校验在接收完成后自动进行。</p>
+        <p class="note">「立即清理」按保留份数把多出的批次移入回收站、清理过期回收站条目。完整性校验在接收完成后自动进行。</p>
       </div>
       </details>
     </section>
@@ -312,12 +314,12 @@
           <button id="saveDeviceName" class="primary">保存并重启妙播</button>
         </div>
         <div class="switch-line">
-          <label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label>
-          <span class="switch-tip">妙播广播 · 手机投音时显示的名字</span>
-        </div>
-        <div class="switch-line">
           <label class="switch"><input type="checkbox" id="transferEnabled"><span></span><b id="transferEnabledLabel">启用</b></label>
           <span class="switch-tip">文件投送 · 互传设备发现与收发（关闭即停止互传广播）</span>
+        </div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="mixEnabled"><span></span><b id="mixEnabledLabel">启用</b></label>
+          <span class="switch-tip">妙播广播 · 手机投音时显示的名字</span>
         </div>
         <div class="switch-line">
           <label class="switch"><input type="checkbox" id="fsBroadcast" checked><span></span><b id="fsBroadcastLabel">启用</b></label>
@@ -380,6 +382,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261225u"></script>
+<script type="module" src="app.js?v=20261226f"></script>
 </body>
 </html>

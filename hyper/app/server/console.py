@@ -2614,7 +2614,7 @@ def mixplay_receive_status(mix_pid):
         return "未运行"
     # 新旧两代引擎写不同文件：最小内核写 mixplay-core.log，旧 Python 引擎写
     # mixplay.log。只读「存在且更新」的那个，否则会一直读到早已停更的旧日志，
-    # UI 永远停在“待机（等待接收）”。
+    # UI 永远停在“等待接收”。
     var_dir = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
     log, log_mtime = None, -1.0
     for name in ("mixplay-core.log", "mixplay.log"):
@@ -2626,13 +2626,13 @@ def mixplay_receive_status(mix_pid):
         if mtime > log_mtime:
             log, log_mtime = path, mtime
     if log is None:
-        return "运行中 · 待机（等待接收）"
+        return "运行中 · 等待接收"
     try:
         with open(log, "r", encoding="utf-8", errors="replace") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - 20000))
             lines = f.read().splitlines()
     except Exception:
-        return "运行中 · 待机（等待接收）"
+        return "运行中 · 等待接收"
     tail = lines[-400:]
     # 最小内核的投流会打印 PCM connected / disconnected；取最后一次出现的
     # 那一个判断当下是否在接收，比匹配文案更可靠。
@@ -2647,7 +2647,7 @@ def mixplay_receive_status(mix_pid):
     for line in reversed(tail):
         if any(k in line for k in ("播放中", "开始播放", "接收中", "收到音频", "Session started")):
             return "正在接收/播放"
-    return "运行中 · 待机（等待接收）"
+    return "运行中 · 等待接收"
 
 
 def pid_of(name):
@@ -3145,9 +3145,17 @@ class Handler(BaseHTTPRequestHandler):
                 str(data.get("account") or "")))
         if p == "/api/send":
             data = self._body_json()
-            device_id = str(data.get("deviceId", "") or "")
+            # 多设备：deviceIds 数组。单个 deviceId 继续支持，脚本和老调用方还在用。
+            ids = []
+            for x in (data.get("deviceIds") or []):
+                x = str(x or "").strip()
+                if x and x not in ids:
+                    ids.append(x)
+            single = str(data.get("deviceId", "") or "").strip()
+            if single:
+                ids = [single]
             paths = data.get("filePaths") or []
-            if device_id and isinstance(data.get("filePath"), str) and data["filePath"]:
+            if ids and isinstance(data.get("filePath"), str) and data["filePath"]:
                 paths = [data["filePath"]]
             if not isinstance(paths, list) or not paths:
                 return self._json({"ok": False, "error": "缺少 filePaths（至少一个文件路径）"}, 400)
@@ -3158,12 +3166,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False,
                                        "error": "文件路径必须是绝对路径（HyperConnect 进程侧可见）: %s" % x}, 400)
                 clean.append(x)
-            if not device_id:
-                return self._json({"ok": False, "error": "请选择目标设备 deviceId"}, 400)
-            res = HC.call("interconnect.sendFileTransfer",
-                          {"deviceId": device_id, "filePaths": clean}, timeout=10)
-            return self._json({"ok": "_error" not in res, "result": res,
-                               "error": res.get("_error", "")})
+            if not ids:
+                return self._json({"ok": False, "error": "请选择目标设备（deviceIds）"}, 400)
+            # 底层 sendFileTransfer 是单播，但 share_queue 是队列，多台会依次发出去。
+            # 逐台调用并收集结果：一台失败不拖垮整批。
+            results = []
+            for did in ids:
+                try:
+                    res = HC.call("interconnect.sendFileTransfer",
+                                  {"deviceId": did, "filePaths": clean}, timeout=10)
+                except Exception as exc:
+                    results.append({"deviceId": did, "ok": False, "error": str(exc)})
+                    continue
+                results.append({"deviceId": did, "ok": "_error" not in res,
+                                "operationId": res.get("operationId", ""),
+                                "error": res.get("_error", "")})
+            failed = [r for r in results if not r["ok"]]
+            return self._json({
+                "ok": not failed,
+                "total": len(results),
+                "accepted": len(results) - len(failed),
+                "results": results,
+                "result": results[0] if len(results) == 1 else None,
+                "error": "；".join("%s：%s" % (r["deviceId"], r["error"]) for r in failed),
+            })
         if p == "/api/refresh":
             res = HC.call("interconnect.refreshFileTransferDiscovery", {}, timeout=6)
             warning = res.get("_error", "")
