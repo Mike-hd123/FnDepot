@@ -1241,7 +1241,7 @@ async function loadFileShare() {
   }
   let dirHtml = recv
     ? '<div class="dir-row"><span class="dir-path">▤ ' + esc(recv) +
-      '<small class="dir-fixed">互传保存目录 · 不可取消，如需修改请改「设置 → 文件共享存放目录」</small></span></div>'
+      '<small class="dir-fixed">互传保存目录 · 不可取消，如需修改请在下方「文件共享存放目录」调整</small></span></div>'
     : '';
   dirHtml += others.map((d) =>
     '<div class="dir-row"><span class="dir-path">▤ ' + esc(d) + '</span>' +
