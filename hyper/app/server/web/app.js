@@ -1230,14 +1230,23 @@ async function loadFileShare() {
     return;
   }
   const dirs = r.folders || [];
-  set('fsDirCount', dirs.length + ' 个授权目录');
-  if (!dirs.length) {
+  // 互传保存目录常驻列表第一位：它是应用自己的接收目录，不能在这里取消授权
+  const recv = String(r.receive_dir || '').trim();
+  const others = dirs.filter((d) => d !== recv);
+  const total = (recv ? 1 : 0) + others.length;
+  set('fsDirCount', total + ' 个授权目录');
+  if (!total) {
     list.innerHTML = '<div class="empty">还没有授权目录，点上方「选择并授权目录」添加</div>';
     return;
   }
-  list.innerHTML = dirs.map((d, i) =>
+  let dirHtml = recv
+    ? '<div class="dir-row"><span class="dir-path">▤ ' + esc(recv) +
+      '<small class="dir-fixed">互传保存目录 · 不可取消，如需修改请改「设置 → 文件共享存放目录」</small></span></div>'
+    : '';
+  dirHtml += others.map((d) =>
     '<div class="dir-row"><span class="dir-path">▤ ' + esc(d) + '</span>' +
     '<button class="ghost dir-del" data-path="' + esc(d) + '" style="padding:4px 10px;font-size:12px">取消授权</button></div>').join('');
+  list.innerHTML = dirHtml;
   list.querySelectorAll('.dir-del').forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('取消对该目录的授权？手机将无法再浏览它。\n' + b.dataset.path)) return;
     const rr = await api('/api/fileshare/revoke', {

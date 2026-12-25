@@ -2934,6 +2934,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 out["folders"] = [f for f in trim_api.shared_folders()
                                   if not _is_backup_authorized_path(f)]
+                # 互传保存目录常驻展示：它是应用自己的接收目录，前端不允许取消授权
+                out["receive_dir"] = RECEIVE_DIR
                 out["available"] = True
             except Exception as e:
                 out["reason"] = str(e)
