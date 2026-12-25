@@ -102,7 +102,13 @@ def udp_listening(port: int) -> bool:
 
 
 def check(host: str, timeout: float) -> tuple[bool, list[str], dict]:
-    """按 kcp_port 分组校验：多账号时每个账号各有一组广播，组内必须自洽。"""
+    """按 kcp_port 分组校验。
+
+    多账号时每个账号各发一组广播（AppData 里带各自的账号摘要，手机按账号过滤，
+    不会互相顶掉）。所以只要求：
+      * 每组内部自洽（同一实例 ID、同一 state_version），且该端口真的有进程监听；
+      * 「妙播组」（带 MediumType=256 的那组）必须同时有 128 与 256。
+    """
     records = collect(host, timeout)
     if not records:
         return False, ["没有抓到任何 Lyra 广播"], records
@@ -112,7 +118,15 @@ def check(host: str, timeout: float) -> tuple[bool, list[str], dict]:
         groups.setdefault(info.get("kcp_port"), {})[info["medium"]] = info
 
     problems: list[str] = []
-    healthy = 0
+    primary_port = None
+    for port, group in groups.items():
+        if 256 in group:
+            primary_port = port
+            break
+    if primary_port is None:
+        # 没有 256 说明妙播那条根本没发出去，退而取最大的组作为主组
+        primary_port = max(groups, key=lambda p: len(groups[p]))
+
     for port, group in sorted(groups.items(), key=lambda item: (item[0] is None, item[0])):
         label = f"kcp_port={port}"
         ids = {info["device_short_id"] for info in group.values()}
@@ -125,17 +139,12 @@ def check(host: str, timeout: float) -> tuple[bool, list[str], dict]:
                 + ", ".join(str(v) for v in sorted(versions, key=lambda x: (x is None, x)))
             )
         if not udp_listening(port):
-            # 只有真有进程在听的组才算数；残留组（旧账号/旧进程）只提示不判失败
-            if 128 in group and 256 in group:
-                problems.append(f"{label} 有完整广播，但该 UDP 端口没有进程监听")
+            problems.append(f"{label} 广播了但没有 UDP 监听")
             continue
-        missing = [m for m in (128, 256) if m not in group]
-        if missing:
-            problems.append(f"{label} 缺少 MediumType=" + ", ".join(str(m) for m in missing))
-            continue
-        healthy += 1
-    if healthy == 0:
-        problems.append("没有任何一组广播同时具备 128 与 256 且端口在监听")
+        if port == primary_port:
+            missing = [m for m in (128, 256) if m not in group]
+            if missing:
+                problems.append(f"{label}（妙播组）缺少 MediumType=" + ", ".join(str(m) for m in missing))
     return (not problems), problems, records
 
 

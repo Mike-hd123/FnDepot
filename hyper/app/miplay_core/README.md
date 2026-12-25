@@ -64,9 +64,9 @@ JSON 文件路径由 `MIKE_MIPLAY_CONFIG` 或命令行 `--config` 指定。示�
   "ring_seconds": 2.0,
   "alsa_enabled": true,
   "alsa_device": "default",
-  "stream_bind_host": "0.0.0.0",
+  "stream_bind_host": "",            // 留空 = 自动探测本机 LAN 地址，不要写 0.0.0.0
   "stream_bind_port": 18821,
-  "stream_advertise_host": "192.168.5.2",
+  "stream_advertise_host": "<LAN_IP>",
   "targets": [
     {"did": "<miotDID>", "device_id": "<deviceID>", "name": "客厅小爱", "enabled": true}
   ]

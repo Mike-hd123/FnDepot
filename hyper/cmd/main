@@ -254,6 +254,7 @@ start_mixplay_core() {
   MIKE_MIPLAY_ADVERTISE_HOST="$advertise_host" \
   MIKE_MIPLAY_BRIDGE_BIN="$bridge" \
   MIKE_MIPLAY_CONTROL_BIND="${MIKE_MIPLAY_CONTROL_BIND:-127.0.0.1}" \
+  MIKE_MIPLAY_STREAM_BIND_HOST="${MIKE_MIPLAY_STREAM_BIND_HOST:-$LAN_IP}" \
   MH_SPEAKER_BIND="${MH_SPEAKER_BIND:-$LAN_IP}" \
   MIKE_DEVICE_DATA_DIR="${HC_DATA}/hyperconnect-continuity" \
   MIKE_DEVICE_SESSION="${HC_DATA}/hyperconnect-continuity/session.json" \

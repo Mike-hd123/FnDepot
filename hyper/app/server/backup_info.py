@@ -824,7 +824,6 @@ def batch_detail(name, batch_id, account=""):
     - 应用：.AppBackup/<批次>/<包名>/ 或 .AppBackup/<包名>/<批次>/（两种布局都兼容）
     - 数据目录：.AllBackup/<批次>/<分类>/（DCIM/图片/下载…逐目录大小）
     深扫带 5 秒预算，超时行标 truncated，界面显示 ≈。
-    如何测试：本地见开发仓库 tools/preview_backup_page.py 的 mock（开发用，不随包分发）；
     真机验证：管理台备份页点设备 → 批次默认选中最新 → 应用/目录大小
     与 ls -la 对得上；点其它批次切换后数字跟着变。
     """
@@ -1055,6 +1054,8 @@ def _safe_token(value):
 
 
 def trash_batch(name, batch_id, account=""):
+    if not BATCH_ID.fullmatch(batch_id or ""):
+        return {"ok": False, "error": "批次号非法（应为 20261222_090000 / 20261222090000 这类目录名）"}
     dev = _device_dir_for(name, account)
     if not dev:
         return {"ok": False, "error": "找不到设备目录：%s" % name}
@@ -1230,6 +1231,8 @@ def enforce_retention(dry_run=False, account=""):
 
 def verify_batch(name, batch_id, budget=20.0, account=""):
     """批次校验：逐文件确认可读、统计大小，结果记进 records[]（澎湃备份的校验徽标）。"""
+    if not BATCH_ID.fullmatch(batch_id or ""):
+        return {"ok": False, "error": "批次号非法（应为 20261222_090000 / 20261222090000 这类目录名）"}
     dev = _device_dir_for(name, account)
     if not dev:
         return {"ok": False, "error": "找不到设备目录：%s" % name}
@@ -1260,11 +1263,12 @@ def verify_batch(name, batch_id, budget=20.0, account=""):
     ok = bad == 0 and files > 0
     cfg = _read_json(OWN_STATE_JSON) or {}
     recs = cfg.get("records") if isinstance(cfg.get("records"), list) else []
-    rec = {"device": name, "batch": batch_id, "ok": ok, "files": files,
+    rec = {"account": account, "device": name, "batch": batch_id, "ok": ok, "files": files,
            "size": total, "size_human": _human(total), "bad": bad,
            "verified_at": int(time.time()), "verified_at_human": _stamp(int(time.time())),
            "issues": issues}
     recs = [r for r in recs if not (isinstance(r, dict)
+                                    and str(r.get("account") or "") == str(account or "")
                                     and r.get("device") == name and r.get("batch") == batch_id)]
     recs.append(rec)
     cfg["records"] = recs[-500:]
@@ -1284,7 +1288,9 @@ def list_records(limit=200):
 def verify_records():
     cfg = _read_json(OWN_STATE_JSON) or {}
     recs = cfg.get("records") if isinstance(cfg.get("records"), list) else []
-    return {(r.get("device"), r.get("batch")): r for r in recs if isinstance(r, dict)}
+    # 键带 account：两个账号有同名设备+同名批次时不会互相覆盖（2026-12-25 复核）
+    return {(str(r.get("account") or ""), r.get("device"), r.get("batch")): r
+            for r in recs if isinstance(r, dict)}
 
 
 def schedule_status():
@@ -1310,7 +1316,7 @@ def schedule_status():
             "last_run_human": _stamp(int(sched.get("last_run") or 0)),
             "last_result": str(sched.get("last_result") or ""),
             "note": ("定时备份需要手机端主动上报；本应用到点会做本地维护"
-                     "（保留份数清理 + 回收站过期清理 + 最新批次校验）并记录。")}
+                     "（保留份数清理 + 回收站过期清理）并记录。")}
 
 
 def run_scheduled(force=False):
@@ -1442,6 +1448,8 @@ def restore_from_device(target, source, batch_id, account=""):
         return {"ok": False, "error": "不允许跨账号恢复数据（源与目标不在同一账号）"}
     if source == target:
         return {"ok": False, "error": "源设备与目标设备相同"}
+    if not BATCH_ID.fullmatch(batch_id or ""):
+        return {"ok": False, "error": "批次号非法（应为 20261222_090000 / 20261222090000 这类目录名）"}
     src = _batch_source(src_dev, batch_id)
     if not src:
         return {"ok": False, "error": "源批次不存在：%s" % batch_id}

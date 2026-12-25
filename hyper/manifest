@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.3.0-1：修复备份跨账号串目录、推流与子服务地址硬编码；账号筛选贯通批次/回收站/清理/校验；界面细节与无障碍优化
+changelog                  = 1.3.0-1：修复备份跨账号串目录、推流与子服务地址硬编码；账号口径贯通批次/回收站/清理/校验/接收状态；妙播广播收敛到统一入口并加启动自检、停止投送即时收流；DFS 基路径按账号下发、授权目录软链放行；补批次号校验与界面细节优化

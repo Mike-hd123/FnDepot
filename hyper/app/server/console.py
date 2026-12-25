@@ -3018,6 +3018,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "ok": all(r.get("ok") for r in rows),
                 "removed": sum(int(r.get("removed") or 0) for r in rows),
+                # keep 是「保留份数」设置值：前端在 removed=0 时用它提示
+                # 「当前保留 N 份」，缺这个字段会显示成 0 份（2026-12-25 复核）
+                "keep": max((int(r.get("keep") or 0) for r in rows), default=0),
                 "details": [d for r in rows for d in (r.get("details") or [])],
                 "accounts": folders,
             })

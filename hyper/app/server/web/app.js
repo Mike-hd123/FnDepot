@@ -1084,8 +1084,14 @@ async function loadBackupAccounts() {
   if (!box) return;
   let r = null;
   try { r = await api('/api/backup/accounts'); } catch (e) { r = null; }
+  const prevActive = bkActiveFolder;
   bkActiveFolder = (r && r.activeFolder) || "";
   const items = (r && r.accounts) || [];
+  // 首次 bkpLoadTrash() 在模块加载时就跑了，那时 bkActiveFolder 还没填上，
+  // 会拿到「无法判定当前生效账号」；这里补拉一次。
+  if (bkActiveFolder && bkActiveFolder !== prevActive && document.getElementById('bkpTrashList')) {
+    bkpLoadTrash().catch(() => {});
+  }
   if (!items.length) {
     box.innerHTML = '<div class="empty">还没有登记过账号' +
       (r && r.loggedIn ? '（当前已登录，可点「登记当前账号」）' : '') + '</div>';
@@ -1369,7 +1375,7 @@ function bkpRenderGrid() {
       bar.innerHTML = '<span>只看 <b>' + esc('尾号 ' + (bkFilterAccount.replace(/^小米账号-/, '').split('-')[0] || '----')) +
         '</b> · ' + n + ' 台设备</span><button type="button" class="ghost" id="bkpFilterClear">显示全部账号</button>';
       const c = document.getElementById('bkpFilterClear');
-      if (c) c.addEventListener('click', () => { bkFilterAccount = ""; bkpRenderGrid(); });
+      if (c) c.addEventListener('click', () => { bkFilterAccount = ""; bkpRenderGrid(); bkpLoadTrash(); });
     } else {
       bar.hidden = true;
       bar.innerHTML = '';
@@ -1489,7 +1495,7 @@ async function loadBackupDevice(name, account="") {
   } else {
     const recMap = await bkpLoadRecords();
     batches.innerHTML = rows.map((b) => {
-      const rec = recMap[name + '|' + b.id];
+      const rec = recMap[(account || '') + '|' + name + '|' + b.id];
       const badge = rec
         ? (rec.ok ? '<span class="bkp-vok" title="已校验 ' + esc(rec.verified_at_human || '') + '">✓ 已校验</span>'
                   : '<span class="bkp-vbad" title="' + esc((rec.issues || []).join('；')) + '">⚠ 校验异常</span>')
@@ -1602,7 +1608,7 @@ async function bkpLoadReception() {
 async function bkpLoadRecords() {
   const map = {};
   const r = await api('/api/backup/records');
-  (r.items || []).forEach((x) => { map[x.device + '|' + x.batch] = x; });
+  (r.items || []).forEach((x) => { map[(x.account || '') + '|' + x.device + '|' + x.batch] = x; });
   return map;
 }
 
@@ -1627,11 +1633,15 @@ async function bkpLoadMaint() {
 async function bkpLoadTrash() {
   const box = document.getElementById('bkpTrashList');
   if (!box) return;
-  // 回收站严格按账号过滤：优先备份页选中的账号，其次当前生效账号。
-  const acct = bkFilterAccount || bkActiveFolder || '';
+  // 回收站严格按账号过滤：抽屉打开时以抽屉账号为准（否则从「未筛选」状态
+  // 打开非当前账号的设备、把批次移进回收站后，这里拉的是另一个账号 → 批次「不见了」），
+  // 其次是备份页选中的账号，最后才是当前生效账号。
+  const acct = bkCurrentAccount || bkFilterAccount || bkActiveFolder || '';
   const r = await api('/api/backup/trash' + (acct ? '?account=' + encodeURIComponent(acct) : ''));
   const scope = document.getElementById('bkpTrashScope');
-  if (scope) scope.textContent = r.account ? ('账号 ' + r.account) : '';
+  if (scope) scope.textContent = r.account
+    ? ('尾号 ' + (String(r.account).replace(/^小米账号-/, '').split('-')[0] || '----'))
+    : '';
   if (!r.available) {
     box.innerHTML = '<div class="empty">' + esc(r.reason || '备份目录不可读') + '</div>';
     return;

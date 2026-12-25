@@ -80,17 +80,31 @@ def _scan_batch(path, now):
 
 
 def scan():
-    """扫描所有设备的所有批次，把接收会话写进 backup-state.json 的 receptions[]。"""
-    _base, _acc, devdir = bi._find_backup_root()
-    if not devdir:
+    """扫描所有账号的所有设备批次，把接收会话写进 backup-state.json 的 receptions[]。
+
+    多账号时逐个账号目录扫（以前只看第一个账号，接收状态面板会漏账号）。
+    """
+    pairs = bi._account_device_dirs()
+    if not pairs:
+        _base, _acc, devdir = bi._find_backup_root()
+        pairs = [("", devdir)] if devdir else []
+    if not any(d for _f, d in pairs):
         return {"ok": False, "error": "备份目录不可读", "items": []}
     now = time.time()
     rows = []
-    try:
-        devices = [e for e in os.scandir(devdir) if e.is_dir(follow_symlinks=False)]
-    except OSError:
+    devices = []
+    for folder, devdir in pairs:
+        if not devdir:
+            continue
+        try:
+            for e in os.scandir(devdir):
+                if e.is_dir(follow_symlinks=False):
+                    devices.append((folder, e))
+        except OSError:
+            continue
+    if not devices:
         return {"ok": False, "error": "无法枚举设备目录", "items": []}
-    for dev in devices:
+    for folder, dev in devices:
         allb = os.path.join(dev.path, ".AllBackup")
         try:
             batches = [e for e in os.scandir(allb) if e.is_dir(follow_symlinks=False)]
@@ -100,6 +114,7 @@ def scan():
             info = _scan_batch(batch.path, now)
             desc = info["descriptor"]
             rows.append({
+                "account": folder,
                 "device": dev.name,
                 "batch": batch.name,
                 "phase": info["phase"],
@@ -116,11 +131,11 @@ def scan():
             })
     rows.sort(key=lambda r: (r["phase"] != "receiving", r["batch"]), reverse=True)
     cfg = bi._read_json(bi.OWN_STATE_JSON) or {}
-    prev = {(r.get("device"), r.get("batch")): r
+    prev = {(str(r.get("account") or ""), r.get("device"), r.get("batch")): r
             for r in (cfg.get("receptions") or []) if isinstance(r, dict)}
     merged = []
     for row in rows:
-        key = (row["device"], row["batch"])
+        key = (str(row.get("account") or ""), row["device"], row["batch"])
         old = prev.get(key) or {}
         row["first_seen"] = int(old.get("first_seen") or now)
         row["finished_at"] = int(old.get("finished_at") or 0)
@@ -136,11 +151,12 @@ def scan():
         if row["phase"] != "completed":
             continue
         recs = bi.verify_records()
-        if (row["device"], row["batch"]) in recs:
+        if (str(row.get("account") or ""), row["device"], row["batch"]) in recs:
             continue
         try:
             # 设备可能不在「当前生效账号」下：逐个账号试，命中即止
-            for folder in (bi.account_folders() or [""]):
+            tried = [row.get("account")] if row.get("account") else []
+            for folder in tried + [f for f in (bi.account_folders() or [""]) if f not in tried]:
                 if bi.verify_batch(row["device"], row["batch"], account=folder).get("ok"):
                     break
         except Exception:
