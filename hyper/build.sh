@@ -47,7 +47,7 @@ esac
 # ---- 0. 前置检查 ----
 for f in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init cmd/upgrade_callback \
          cmd/uninstall_init cmd/uninstall_callback cmd/config_init cmd/config_callback \
-         config/privilege config/resource manifest wizard/config \
+         config/privilege config/resource manifest wizard/config wizard/uninstall \
          ui/config; do
   [ -e "$f" ] || die "缺必需文件 $f"
 done

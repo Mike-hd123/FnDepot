@@ -649,7 +649,7 @@ def overview():
     """概览：服务状态、设备数、总占用、保留份数。
 
     状态文件（澎湃备份 state/application.json）读不到时**降级**而不是整体判无权限：
-    保留份数/接收状态/定时备份显示为未知，备份目录与设备照常展示
+    保留份数/接收状态/定时维护显示为未知，备份目录与设备照常展示
     （澎湃备份已停用或已退役时就是这种情形）。
     """
     state_ok = (os.access(OWN_STATE_JSON, os.R_OK)
@@ -1294,7 +1294,7 @@ def verify_records():
 
 
 def schedule_status():
-    """定时备份/自动维护状态：下次执行时间、上次执行结果。"""
+    """定时维护状态：下次执行时间、上次执行结果。"""
     cfg, st = _settings()
     sched = cfg.get("schedule") if isinstance(cfg.get("schedule"), dict) else {}
     now = time.time()
@@ -1315,8 +1315,8 @@ def schedule_status():
             "last_run": int(sched.get("last_run") or 0),
             "last_run_human": _stamp(int(sched.get("last_run") or 0)),
             "last_result": str(sched.get("last_result") or ""),
-            "note": ("定时备份需要手机端主动上报；本应用到点会做本地维护"
-                     "（保留份数清理 + 回收站过期清理）并记录。")}
+            "note": ("定时维护：到点按「保留份数」把多出的批次移入回收站、"
+                     "清理过期回收站条目。真正的备份由手机端发起，本机无法主动触发。")}
 
 
 def run_scheduled(force=False):
@@ -1326,7 +1326,7 @@ def run_scheduled(force=False):
     now = int(time.time())
     if not force:
         if not st.get("scheduleEnabled"):
-            return {"ok": True, "skipped": "定时备份未开启"}
+            return {"ok": True, "skipped": "定时维护未开启"}
         when = str(st.get("scheduleTime") or "")
         if not when:
             return {"ok": True, "skipped": "未设置时间"}

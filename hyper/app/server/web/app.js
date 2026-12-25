@@ -8,6 +8,7 @@ const api = async (p, opt) => {
   catch (e) { return {ok: false, error: String(e)}; }
 };
 let devices = [];
+let sendTarget = null;   // 点选中的设备（互传页不再用下拉框）
 let audioDevices = [];
 let audioSelected = [];
 let trimApp = null;
@@ -40,17 +41,38 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+// 侧边栏按功能开关显示；备份与文件管理同属文件共享服务，共用 fsBroadcast 开关
+const navState = { transfer: true, mixplay: true, fileshare: true, backup: true, remote: false };
+function applyNavVisibility() {
+  document.querySelectorAll('.nav').forEach((a) => {
+    const p = a.dataset.page;
+    if (p === 'settings') return;
+    a.hidden = !navState[p];
+  });
+}
+function ensureVisiblePage() {
+  const active = document.querySelector('.nav.active');
+  if (active && active.hidden) showPage('transfer');
+}
+
 function showPage(name) {
   if (!document.getElementById(name)) name = 'transfer';
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
   document.querySelectorAll('.nav').forEach((x) => x.setAttribute('aria-current', x.dataset.page === name ? 'page' : 'false'));
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
   if (name !== 'settings') stopQr();
-  if (name !== 'backup') stopBkpQr();
+  if (name !== 'fileshare') stopBkpQr();
   if (name === 'remote') ensureRemote();
-  if (name === 'fileshare') { loadFileShare(); loadCloudReg(); }
+  if (name === 'fileshare') {
+    loadFileShare();
+    // 先定下当前账号，云端注册那行才带得上「当前账号 尾号 xxxx」
+    loadAccountList().then(() => loadCloudReg()).catch(() => {});
+  }
   if (name === 'settings') { loadLogging(); loadAccount(); }
-  if (name === 'backup') { loadBackupInfo().catch(() => {}); }
+  if (name === 'backup') {
+    loadBackupInfo().catch(() => {});
+    loadBkpAccountFilter().catch(() => {});   // 备份页只留一个账号下拉框
+  }
 }
 document.querySelectorAll('.nav').forEach((a) => a.addEventListener('click', (e) => {
   e.preventDefault();
@@ -64,7 +86,7 @@ window.addEventListener('hashchange', () => { showPage((location.hash || '#trans
 (function bindAbout() {
   const box = document.getElementById('aboutModal');
   if (!box) return;
-  const triggers = ['aboutBtn', 'aboutBtnSettings'].map((id) => document.getElementById(id)).filter(Boolean);
+  const triggers = ['aboutBtnSettings'].map((id) => document.getElementById(id)).filter(Boolean);
   if (!triggers.length) return;
   let lastFocus = null;
   const open = () => {
@@ -195,13 +217,14 @@ async function loadStatus() {
   const s = await api('/api/status');
   LAST_STATUS = s;
   renderChips();
-  $('#footVersion').textContent = 'v' + (s.version || '-');
   const aboutVer = document.getElementById('aboutVersion');
   if (aboutVer) aboutVer.textContent = 'v' + (s.version || '-');
   const m = s.mixplay || {};
   const a = s.audio || {};
   $('#mixEnabled').checked = !!m.running;
   $('#mixEnabledLabel').textContent = m.running ? '启用' : '停用';
+  navState.mixplay = !!m.running;
+  applyNavVisibility();
   $('#mixStatus').innerHTML =
     `<div><span>接收服务</span><b>${m.running ? '运行中' : '未运行'}</b></div>` +
     `<div><span>当前接收状态</span><b>${esc(m.receive_status || '未知')}</b></div>` +
@@ -220,32 +243,47 @@ function renderDevices() {
   box.innerHTML = devices.map((d, i) => {
     const name = d.name || d.marketName || d.modelName || ('设备 ' + i);
     const cap = d.capabilities || {};
-    return `<div class="dev" data-i="${i}"><div class="ico">▣</div><h4>${esc(name)}</h4>
+    const on = !!(sendTarget && sendTarget.id && sendTarget.id === d.id);
+    return `<div class="dev is-clickable${on ? ' is-active' : ''}" data-i="${i}"><div class="ico">▣</div><h4>${esc(name)}</h4>
       <p>${esc(d.connectionState || '在线')} · ${esc(d.type || 'device')}</p>
       <p class="tag">${cap.fileTransfer ? '可传文件' : '互联'}</p></div>`;
   }).join('');
+  // 点设备 = 选中它，同时把发送区露出来（不点就看不到发送表单）
   box.querySelectorAll('.dev').forEach((el) => el.addEventListener('click', () => {
     const d = devices[+el.dataset.i] || {};
-    $('#sendDevice').value = d.id || '';
-    toast('已选择：' + (d.name || d.marketName || '设备'));
+    if (!d.id) return;
+    sendTarget = d;
+    box.querySelectorAll('.dev').forEach((x) => x.classList.toggle('is-active', x === el));
+    const area = document.getElementById('sendArea');
+    if (area) area.classList.remove('hidden');
+    const nm = document.getElementById('sendTargetName');
+    if (nm) nm.textContent = '发送到 ' + (d.name || d.marketName || d.id);
+    const paths = document.getElementById('sendPaths');
+    if (paths && paths.focus) paths.focus();
   }));
+  // 设备列表刷新后，若已选设备还在就保持发送区可见
+  if (sendTarget && devices.some((d) => d.id === sendTarget.id)) {
+    const area = document.getElementById('sendArea');
+    if (area) area.classList.remove('hidden');
+    const nm = document.getElementById('sendTargetName');
+    if (nm) nm.textContent = '发送到 ' + (sendTarget.name || sendTarget.marketName || sendTarget.id);
+  } else {
+    sendTarget = null;
+    const area = document.getElementById('sendArea');
+    if (area) area.classList.add('hidden');
+  }
 }
 async function loadDevices() {
   const r = await api('/api/devices');
   devices = r.devices || [];
   renderDevices();
-  const sel = $('#sendDevice');
-  const cur = sel.value;
-  sel.innerHTML = devices.length
-    ? devices.map((d) => `<option value="${esc(d.id||'')}">${esc(d.name||d.marketName||d.id||'设备')}</option>`).join('')
-    : '<option value="">（暂无设备，请先发现）</option>';
-  if (cur && devices.some((d) => d.id === cur)) sel.value = cur;
 }
 
 async function sendCurrent() {
-  const deviceId = $('#sendDevice').value;
+  const deviceId = sendTarget && sendTarget.id;
   const filePaths = $('#sendPaths').value.split('\n').map((x) => x.trim()).filter(Boolean);
-  if (!deviceId || !filePaths.length) { toast('请选择设备并填写至少一个文件路径', true); return false; }
+  if (!deviceId) { toast('请先点选要发送的设备', true); return false; }
+  if (!filePaths.length) { toast('请填写至少一个文件路径', true); return false; }
   const r = await api('/api/send', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({deviceId, filePaths})});
   toast(r.ok ? '发送任务已提交' : ('发送失败：' + (r.error || JSON.stringify(r.result || ''))), !r.ok);
@@ -284,8 +322,8 @@ $('#pickSendFiles').addEventListener('click', async () => {
     if (resp && typeof resp.code === 'number' && resp.code !== 0) throw new Error(resp.msg || '选择失败');
     if (!paths.length) { toast('已取消或未选中文件'); return; }
     $('#sendPaths').value = paths.join('\n');
-    if ($('#sendDevice').value) await sendCurrent();
-    else toast('已选择文件，请先选择目标设备再发送');
+    if (sendTarget && sendTarget.id) await sendCurrent();
+    else toast('已选好 ' + paths.length + ' 个文件，请先点选目标设备');
   } catch (e) {
     const msg = String((e && e.message) || e);
     if (!app || /超时|timeout|宿主桥|Host bridge|NotSupportedInExtensionHost|当前不是飞牛桌面宿主环境/i.test(msg)) {
@@ -428,6 +466,9 @@ if ($('#transferEnabled')) $('#transferEnabled').addEventListener('change', asyn
   const scope = on ? ((sel && sel.value && sel.value !== 'off') ? sel.value : 'same') : 'off';
   await saveAccountScope(scope);
   if (sel) sel.value = scope;
+  navState.transfer = on;
+  applyNavVisibility();
+  ensureVisiblePage();
 });
 
 // ---- 妙播多输出设备 ----
@@ -577,6 +618,19 @@ function syncTransferSwitch(on) {
   if (lb) lb.textContent = on ? '启用' : '停用';
 }
 
+$('#remoteEnabled') && $('#remoteEnabled').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  const r = await api('/api/settings/remote-enabled', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: want})});
+  if (!r.ok) { toast(r.error || '设置失败', true); e.target.checked = !want; return; }
+  toast(r.message || '已保存');
+  const lb = document.getElementById('remoteEnabledLabel');
+  if (lb) lb.textContent = want ? '启用' : '停用';
+  navState.remote = want;
+  applyNavVisibility();
+  ensureVisiblePage();
+});
+
 async function loadConfig() {
   const c = await api('/api/config');
   // 授权回调已回填的路径优先，别被配置读取覆盖（尤其是保存失败时用户还要手填兜底）。
@@ -592,11 +646,16 @@ async function loadConfig() {
     $('#deviceName').dataset.saved = $('#deviceName').value;
   }
   syncTransferSwitch((c.account_scope || 'same') !== 'off');
-  $('#configPanel').innerHTML =
-    `<div><span>版本</span><b>${esc(c.version || '-')}</b></div>` +
-    `<div><span>控制台监听</span><b>0.0.0.0:${esc(c.port || '-')}（单入口）</b></div>` +
-    `<div><span>妙播内部 Web</span><b>${esc(c.mixplay_bind || '127.0.0.1')}（不对外）</b></div>` +
-    `<div><span>文件互传</span><b>设备发现 · 发送文件 · 接收文件/目录</b></div>`;
+  const remCb = document.getElementById('remoteEnabled');
+  if (remCb) remCb.checked = !!c.remote_enabled;
+  const remLb = document.getElementById('remoteEnabledLabel');
+  if (remLb) remLb.textContent = c.remote_enabled ? '启用' : '停用';
+  navState.transfer = (c.account_scope || 'same') !== 'off';
+  navState.fileshare = !!c.fs_broadcast_enabled;
+  navState.backup = !!c.fs_broadcast_enabled;
+  navState.remote = !!c.remote_enabled;
+  applyNavVisibility();
+
 }
 async function saveReceiveDir(v) {
   if (!v.startsWith('/')) { toast('接收目录必须是绝对路径', true); return false; }
@@ -606,7 +665,6 @@ async function saveReceiveDir(v) {
   if (r.ok) { await loadStatus(); await loadReceived(); }
   return !!r.ok;
 }
-$('#saveReceiveDir').addEventListener('click', async () => { await saveReceiveDir($('#receiveDir').value.trim()); });
 
 // ---- 应用日志设置 ----
 async function loadLogging() {
@@ -656,10 +714,10 @@ async function loadCloudReg() {
   if (!el) return;
   el.textContent = '读取中…';
   try {
-    const r = await api('/api/cloud-registration/status');
+    const r = await api('/api/cloud-registration/status' + regQs());
     if (r.ok) {
-      el.textContent = (r.registered ? '已登记在小米账号云端目录' : '尚未登记（手机不会列出本机）') +
-        ' · DID ' + String(r.did || '').slice(0, 12) + '… · 目录内 type20 共 ' + (r.type20_total || 0) + ' 台';
+      // 右上角只要一个数：该账号云端目录里登记了几台。DID/账号尾号这些细节不显示。
+      el.textContent = r.registered ? ((r.type20_total || 0) + ' 台') : '未登记';
     } else {
       el.textContent = '查询失败：' + (r.error || '未知错误');
     }
@@ -672,7 +730,7 @@ async function loadCloudRegList() {
   if (!box) return;
   box.innerHTML = '<div class="empty">读取云端目录…</div>';
   let r = null;
-  try { r = await api('/api/cloud-registration/devices'); } catch (e) { r = null; }
+  try { r = await api('/api/cloud-registration/devices' + regQs()); } catch (e) { r = null; }
   const list = (r && r.ok && Array.isArray(r.devices)) ? r.devices : null;
   if (!list) {
     box.innerHTML = '<div class="empty">云端目录读取失败' + (r && r.error ? '：' + esc(r.error) : '') + '</div>';
@@ -702,7 +760,8 @@ async function cloudRegAction(action) {
   if (action === 'retire' && !confirm('注销后手机文件管理器将不再列出本机，确定？')) return;
   if (el) el.textContent = action === 'retire' ? '正在注销…' : '正在登记…';
   const r = await api('/api/cloud-registration', {method: 'POST',
-    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: action})});
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action: action, accountKey: bkFilterAccountKey || ''})});
   toast(r.ok ? (action === 'retire' ? '已注销云端登记' : '已重新登记') : ('失败：' + (r.error || '未知错误')), !r.ok);
   await loadCloudReg();
 }
@@ -726,7 +785,11 @@ async function saveFsBroadcast(enabled) {
   if (cb) cb.addEventListener('change', async () => {
     const want = cb.checked;
     const ok = await saveFsBroadcast(want);
-    if (!ok) cb.checked = !want;
+    if (!ok) { cb.checked = !want; return; }
+    navState.fileshare = want;
+    navState.backup = want;
+    applyNavVisibility();
+    ensureVisiblePage();
   });
 }
 
@@ -739,8 +802,6 @@ async function saveBackupRoot(v) {
   if (r.ok) { await loadBackupInfo(); }
   return !!r.ok;
 }
-const _saveBk = document.getElementById('saveBkRootDir');
-if (_saveBk) _saveBk.addEventListener('click', async () => { await saveBackupRoot(document.getElementById('bkRootDir').value.trim()); });
 const _pickBk = document.getElementById('pickBkRootDir');
 if (_pickBk) _pickBk.addEventListener('click', async () => {
   try {
@@ -780,8 +841,23 @@ async function saveAccountScope(scope) {
   if (r.ok) syncTransferSwitch(scope !== 'off');
   return !!r.ok;
 }
-$('#saveAccountScope').addEventListener('click', async () => {
-  await saveAccountScope($('#accountScope').value);
+// 互传设置只有一个保存按钮：范围 + 接收目录一起提交
+$('#saveTransferSettings') && $('#saveTransferSettings').addEventListener('click', async () => {
+  const scope = $('#accountScope').value;
+  const dir = ($('#receiveDir').value || '').trim();
+  if (!dir || !dir.startsWith('/')) {
+    toast('接收目录必须是绝对路径', true);
+    return;
+  }
+  const r1 = await api('/api/settings/account-scope', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({account_scope: scope})});
+  if (!r1.ok) { toast('范围保存失败：' + (r1.error || '未知错误'), true); return; }
+  const r2 = await api('/api/settings/receive-dir', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({receive_dir: dir})});
+  if (!r2.ok) { toast('目录保存失败：' + (r2.error || '未知错误'), true); return; }
+  toast(r2.message || '已保存');
+  await loadStatus(); await loadDevices(); await loadReceived();
+  syncTransferSwitch(scope !== 'off');
 });
 
 // ---- 设备控制（HyperClix 远程控制）----
@@ -795,8 +871,6 @@ function renderRemote(r) {
   if (r.port) parts.push('127.0.0.1:' + r.port);
   if (!accounts.length) parts.push('无手机登录态');
   state.textContent = parts.join(' · ');
-  $('#remoteStart').disabled = !!r.running || !r.available || !accounts.length;
-  $('#remoteStop').disabled = !r.running;
   $('#remoteReload').disabled = !r.running;
   if (r.running && $('#remoteFrame').hidden) attachRemoteFrame();
   if (!r.running && !$('#remoteFrame').hidden) detachRemoteFrame();
@@ -814,25 +888,13 @@ function detachRemoteFrame() {
   frame.src = 'about:blank';
   const ph = $('#remotePlaceholder');
   ph.hidden = false;
-  ph.textContent = '服务已停止，点「启动」重新连接';
+  ph.textContent = '设备控制未运行，请到「设置」页开启开关';
 }
 async function ensureRemote() {
-  // 进入页面只读状态，不再自动拉起设备控制（要连点「启动」）
+  // 进入页面只读状态：启停由「设置」页的设备控制开关负责
   const st = await api('/api/remote/status');
   renderRemote(st);
 }
-$('#remoteStart').addEventListener('click', async () => {
-  $('#remoteStart').disabled = true;
-  $('#remoteState').textContent = '正在启动…';
-  const r = await api('/api/remote/start', {method: 'POST'});
-  renderRemote(r.remote || (await api('/api/remote/status')));
-  toast(r.ok ? '设备控制已启动' : ('启动失败：' + (r.error || '未知错误')), !r.ok);
-});
-$('#remoteStop').addEventListener('click', async () => {
-  const r = await api('/api/remote/stop', {method: 'POST'});
-  renderRemote(r.remote || (await api('/api/remote/status')));
-  toast(r.ok ? '设备控制已停止' : ('停止失败：' + (r.error || '未知错误')), !r.ok);
-});
 $('#remoteReload').addEventListener('click', () => { attachRemoteFrame(); toast('已重新加载画面'); });
 
 const AUTH_STATE_KEY = 'mh-app-auth-state';
@@ -1011,8 +1073,8 @@ async function handleAuthCallback() {
     if (isFiles) {
       $('#sendPaths').value = cb.paths.join('\n');
       toast('已选择 ' + cb.paths.length + ' 个文件');
-      if ($('#sendDevice').value) await sendCurrent();
-      else toast('已选择文件，请先选择目标设备再发送');
+      if (sendTarget && sendTarget.id) await sendCurrent();
+      else toast('已选好 ' + cb.paths.length + ' 个文件，请先点选目标设备');
     } else {
       await applyPickedDir(cb.paths[0]);
     }
@@ -1028,22 +1090,38 @@ async function handleAuthCallback() {
   toast((isFiles ? '文件授权失败：' : '目录授权失败：') + why, true);
 }
 
+// 登录区是 if/else：扫码中只显示二维码；已登录只显示账号信息；都没就提示点登录
+let qrActive = false;
+let lastAccount = {};
+function renderAccountUI(a) {
+  const logged = !!(a && a.loggedIn);
+  const scanning = qrActive;
+  $('#accountStatus').classList.toggle('hidden', !logged || scanning);
+  $('#qrPanel').classList.toggle('hidden', !scanning);
+  $('#qrIdle').classList.toggle('hidden', logged || scanning);
+  $('#accountLogin').classList.toggle('hidden', scanning);
+  $('#accountLogout').classList.toggle('hidden', !logged || scanning);
+  const hint = $('#accountHint');
+  if (hint) hint.textContent = scanning ? '扫码中' : (logged ? '已登录' : '未登录');
+}
+
 async function loadAccount() {
   const r = await api('/api/account/status');
   const a = r || {};
+  lastAccount = a;
   $('#accountStatus').innerHTML =
     `<div><span>登录状态</span><b class="${a.loggedIn ? 'ok' : 'warn'}">${a.loggedIn ? '已登录' : '未登录'}</b></div>` +
     `<div><span>账号</span><b>${esc(a.displayName || a.userId || '-')}</b></div>` +
     `<div><span>证书</span><b class="${a.tokenAvailable ? 'ok' : 'warn'}">${a.tokenAvailable ? '已就绪' : '生成中/未就绪'}</b></div>` +
     `<div><span>本地会话</span><b>${a.localSession ? '有' : '无'}</b></div>`;
-  $('#accountLogin').textContent = a.loggedIn ? '重新扫码' : '扫码登录';
-  $('#accountLogout').disabled = !a.loggedIn;
+  $('#accountLogin').textContent = a.loggedIn ? '重新登录' : '扫码登录';
   if (a.error) $('#accountStatus').innerHTML += `<div><span>错误</span><b class="warn">${esc(a.error)}</b></div>`;
+  renderAccountUI(a);
 }
 function stopQr() {
   if (qrTimer) { clearTimeout(qrTimer); qrTimer = null; }
-  $('#qrPanel').classList.add('hidden');
-  $('#qrIdle').classList.remove('hidden');
+  qrActive = false;
+  renderAccountUI(lastAccount);
 }
 async function pollQr(sid) {
   const r = await api('/api/account/qr-poll?sid=' + encodeURIComponent(sid));
@@ -1059,15 +1137,21 @@ async function pollQr(sid) {
   }
 }
 $('#accountLogin').addEventListener('click', async () => {
-  stopQr();
+  if (qrTimer) { clearTimeout(qrTimer); qrTimer = null; }
+  qrActive = true;
+  renderAccountUI(lastAccount);
   const r = await api('/api/account/qr', {method: 'POST'});
-  if (!r.ok) { toast('获取二维码失败：' + (r.error || '未知错误'), true); return; }
+  if (!r.ok) {
+    toast('获取二维码失败：' + (r.error || '未知错误'), true);
+    qrActive = false;
+    renderAccountUI(lastAccount);
+    return;
+  }
   // qr_url 是服务器根路径（/api/account/qr-image?...），经飞牛网关访问时页面
   // 实际在 /app/mike-hyper/ 下，必须补 API_BASE，否则 <img> 404 显示不出二维码。
   $('#accountQr').src = API_BASE + r.qr_url + '&t=' + Date.now();
   $('#qrHint').textContent = '用小米手机扫码并在手机上确认登录';
-  $('#qrPanel').classList.remove('hidden');
-  $('#qrIdle').classList.add('hidden');
+  renderAccountUI(lastAccount);
   qrTimer = setTimeout(() => pollQr(r.sid), 1200);
 });
 $('#cancelQr').addEventListener('click', stopQr);
@@ -1082,54 +1166,76 @@ $('#accountLogout').addEventListener('click', async () => {
 let bkpQrTimer = null;
 function stopBkpQr() {
   if (bkpQrTimer) { clearTimeout(bkpQrTimer); bkpQrTimer = null; }
-  const panel = document.getElementById('bkpQrPanel');
+  const panel = document.getElementById('acctQrPanel');
   if (panel) panel.classList.add('hidden');
 }
 // 账号卡上显示「这个账号下有几台设备有备份」
 function acctDeviceCount(folder) {
   const mine = (bkDevices || []).filter((d) => (d.account_folder || '') === (folder || ''));
   const backed = mine.filter((d) => d.has_backup).length;
-  if (!mine.length) return '这个账号下还没有备份设备';
-  return '这个账号下 ' + mine.length + ' 台设备' + (backed ? ' · ' + backed + ' 台有备份' : '');
+  if (!mine.length) return '暂无设备';
+  return mine.length + ' 台' + (backed ? ' · ' + backed + ' 有备份' : '');
 }
 
-async function loadBackupAccounts() {
-  const box = document.getElementById('bkpAccounts');
+// 文件管理页：账号列表（登录态 / 同时在线 / 删除）
+async function loadAccountList() {
+  const box = document.getElementById('acctList');
   if (!box) return;
   let r = null;
   try { r = await api('/api/backup/accounts'); } catch (e) { r = null; }
+  // 文件管理页不跑 loadBackupInfo，设备数得自己保证 bkDevices 有值
+  if (!(bkDevices || []).length) {
+    try { const bi = await api('/api/backup/info'); bkDevices = (bi && bi.devices) || []; } catch (e) { /* 忽略 */ }
+  }
   const prevActive = bkActiveFolder;
   bkActiveFolder = (r && r.activeFolder) || "";
   const items = (r && r.accounts) || [];
-  // 首次 bkpLoadTrash() 在模块加载时就跑了，那时 bkActiveFolder 还没填上，
-  // 会拿到「无法判定当前生效账号」；这里补拉一次。
   if (bkActiveFolder && bkActiveFolder !== prevActive && document.getElementById('bkpTrashList')) {
     bkpLoadTrash().catch(() => {});
   }
+  const tagOf = (x) => x.uidLast4 || (String(x.folder || '').replace(/^小米账号-/, '').split('-')[0] || '----');
   if (!items.length) {
     box.innerHTML = '<div class="empty">还没有登记过账号' +
       (r && r.loggedIn ? '（当前已登录，可点「登记当前账号」）' : '') + '</div>';
     return;
   }
-  box.innerHTML = items.map((x) =>
-    '<div class="bkp-acct is-clickable' + (bkFilterAccount && bkFilterAccount === x.folder ? ' is-active' : '') +
-    '" data-filter="' + esc(x.folder || '') + '" title="' + esc(x.folder || '') + '"><b>' + esc(x.displayName || ('尾号 ' + (x.uidLast4 || '----'))) + '</b>' +
-    '<span class="bkp-tag" title="' + esc(x.folder || '') + '">' + esc('尾号 ' + (x.uidLast4 || (String(x.folder || '').replace(/^小米账号-/, '').split('-')[0] || '----'))) + '</span>' +
-    (x.current ? '<span class="bkp-online">● 当前登录</span>' : '') +
-    '<p>首次 ' + esc(x.firstAt || '—') + ' · 最近 ' + esc(x.lastAt || '—') +
-    ' · 登录 ' + (x.count || 0) + ' 次</p>' +
-    '<span class="acct-count">' + acctDeviceCount(x.folder) + '</span>' +
-    '<button type="button" class="ghost bkp-acct-filter" data-filterbtn="' + esc(x.folder || '') + '" aria-pressed="' + (bkFilterAccount === x.folder ? 'true' : 'false') + '">' + (bkFilterAccount === x.folder ? '取消只看该账号' : '只看该账号设备') + '</button>' +
-    (x.active ? '<p class="ok">● 主账号（主实例，DFS 根 /XiaomiStorage/backups）</p>' : '') +
-    (x.multiEnabled && x.subservice ?
-      '<p class="' + (x.subservice.kcp && x.subservice.mdns ? 'ok' : 'warn') + '">' +
-        '● 同时在线' + (x.kcpPort ? '（端口 ' + x.kcpPort + '）' : '') +
-        ' · KCP ' + (x.subservice.kcp ? '运行中' : '未运行') +
-        ' · 广播 ' + (x.subservice.mdns ? '运行中' : '未运行') + '</p>' : '') +
-    (x.active ? '' :
-      '<button class="ghost" data-multi="' + esc(x.accountKey) + '" data-on="' + (x.multiEnabled ? '0' : '1') + '">' +
-        (x.multiEnabled ? '停用同时在线' : '启用同时在线') + '</button>') +
-    '<button class="ghost" data-rm="' + esc(x.accountKey) + '">删除记录</button></div>').join('');
+  bkAccountsCache = items;
+  // 没手动选过就默认落在当前生效账号，卡片与云端注册区都跟它走
+  if (!bkFilterAccount) bkFilterAccount = bkActiveFolder || (items[0] && items[0].folder) || '';
+  setActiveAccount(bkFilterAccount);
+  box.innerHTML = items.map((x) => {
+    const tag = tagOf(x);
+    const multi = x.multiEnabled && x.subservice;
+    const bad = multi && !(x.subservice.kcp && x.subservice.mdns);
+    // 三种状态要分清，别把「副账号同时在线」写成「未登录」：
+    //   current = 当前主账号登录的那个；multiEnabled = 开了同时在线的副账号；其余才是没启用
+    const state = x.current ? '<span class="bkp-online">● 当前登录</span>'
+      : (bad ? '<span class="warn">● 同时在线异常</span>'
+             : (multi ? '<span class="bkp-online">● 同时在线</span>'
+                      : '<span class="bkp-offline">● 未启用</span>'));
+    const tip = [x.folder || '', '首次 ' + (x.firstAt || '—'),
+      multi ? ('同时在线 · 端口 ' + (x.kcpPort || '—')) : ''].filter(Boolean).join('\n');
+    const picked = (x.folder || '') === bkFilterAccount;
+    return '<div class="bkp-acct is-clickable' + (picked ? ' is-active' : '') +
+      '" data-filter="' + esc(x.folder || '') + '" title="' + esc(tip) + '">' +
+      '<div class="bkp-acct-head"><b>' + esc(x.displayName || ('尾号 ' + tag)) + '</b>' +
+      '<span class="bkp-tag">尾号 ' + esc(tag) + '</span>' + state +
+      (x.active ? '<span class="bkp-tag">主账号</span>' : '') +
+      '<span class="acct-count">' + acctDeviceCount(x.folder) + '</span></div>' +
+      '<p>最近 ' + esc(x.lastAt || '—') + ' · 登录 ' + (x.count || 0) + ' 次' +
+      (bad ? ' · KCP ' + (x.subservice.kcp ? '运行中' : '未运行') +
+             ' · 广播 ' + (x.subservice.mdns ? '运行中' : '未运行') : '') + '</p>' +
+      '<div class="bkp-acct-actions">' +
+      (x.active ? '' :
+        '<button class="ghost" data-multi="' + esc(x.accountKey) + '" data-on="' + (x.multiEnabled ? '0' : '1') + '">' +
+          (x.multiEnabled ? '关闭同时在线' : '开启同时在线') + '</button>' +
+        '<button class="ghost" data-rm="' + esc(x.accountKey) + '">删除记录</button>') +
+      '</div></div>';
+  }).join('');
+  box.querySelectorAll('[data-filter]').forEach((el) => el.addEventListener('click', (ev) => {
+    if (ev.target.closest('button')) return;   // 卡里的按钮自己处理
+    acctSelect(el.dataset.filter || '');
+  }));
   box.querySelectorAll('[data-multi]').forEach((b) => b.addEventListener('click', async () => {
     const on = b.dataset.on === '1';
     b.disabled = true;
@@ -1137,7 +1243,9 @@ async function loadBackupAccounts() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({action: on ? 'enable_multi' : 'disable_multi', accountKey: b.dataset.multi})});
     toast(rr.ok ? (rr.message || '已处理') : ('失败：' + (rr.error || '未知错误')), !rr.ok);
-    loadBackupAccounts();
+    b.disabled = false;
+    loadAccountList();
+    loadBkpAccountFilter();
   }));
   box.querySelectorAll('[data-rm]').forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('删除这条账号记录？（不影响当前登录状态）')) return;
@@ -1145,31 +1253,75 @@ async function loadBackupAccounts() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({action: 'remove', accountKey: b.dataset.rm})});
     toast(rr.ok ? '已删除记录' : ('删除失败：' + (rr.error || '未知错误')), !rr.ok);
-    loadBackupAccounts();
-  }));
-  // 点账号卡 = 只看这个账号的设备（纯前端过滤，不切备份根、不动登录状态）
-  const applyFilter = (folder) => {
-    bkFilterAccount = (bkFilterAccount === folder) ? '' : folder;   // 再点一次取消
-    bkpRenderGrid();
-    loadBackupAccounts();
-    bkpLoadTrash();          // 回收站跟着账号走，不显示别的账号的条目
-    const grid = document.getElementById('bkpDeviceGrid');
-    if (grid && bkFilterAccount) grid.scrollIntoView({block: 'nearest'});
-  };
-  box.querySelectorAll('[data-filter]').forEach((el) => el.addEventListener('click', (ev) => {
-    if (ev.target.closest('button')) return;   // 卡里的按钮自己处理
-    applyFilter(el.dataset.filter || '');
-  }));
-  box.querySelectorAll('[data-filterbtn]').forEach((b) => b.addEventListener('click', () => {
-    applyFilter(b.dataset.filterbtn || '');
+    loadAccountList();
+    loadBkpAccountFilter();
   }));
 }
+
+// 云端注册接口的账号参数：空串表示主账号
+function regQs() {
+  return bkFilterAccountKey ? ('?accountKey=' + encodeURIComponent(bkFilterAccountKey)) : '';
+}
+
+// 记下当前选中账号的 accountKey（云端注册要靠它定位到该账号那份登记）
+function setActiveAccount(folder) {
+  bkFilterAccount = folder || '';
+  const hit = (bkAccountsCache || []).find((x) => (x.folder || '') === bkFilterAccount);
+  bkFilterAccountKey = hit ? String(hit.accountKey || '') : '';
+}
+
+// 点账号卡 = 切到该账号。云端登记本身是本机一条、对所有账号生效，
+// 所以这里至少把「当前账号」标出来，免得切完以为没反应。
+function acctSelect(folder) {
+  setActiveAccount(folder);
+  document.querySelectorAll('#acctList .bkp-acct').forEach((el) => {
+    el.classList.toggle('is-active', (el.dataset.filter || '') === bkFilterAccount);
+  });
+  loadCloudReg().catch(() => {});
+}
+
+// 备份页：只留一个单选下拉框，用来筛「已备份的设备」和回收站
+async function loadBkpAccountFilter() {
+  const sel = document.getElementById('bkpAccountSelect');
+  if (!sel) return;
+  let r = null;
+  try { r = await api('/api/backup/accounts'); } catch (e) { r = null; }
+  bkActiveFolder = (r && r.activeFolder) || "";
+  const items = (r && r.accounts) || [];
+  const tagOf = (x) => x.uidLast4 || (String(x.folder || '').replace(/^小米账号-/, '').split('-')[0] || '----');
+  if (!items.length) {
+    sel.innerHTML = '<option value="">还没有登记过账号</option>';
+    sel.disabled = true;
+    bkFilterAccount = '';
+    return;
+  }
+  sel.disabled = false;
+  // 不设「全部账号」这一项：下拉框始终锁定在某个具体账号上，默认落在当前生效账号。
+  sel.innerHTML = items.map((x) => '<option value="' + esc(x.folder || '') + '">' +
+    esc(x.displayName || ('尾号 ' + tagOf(x))) + (x.current ? '（当前登录）' : '') +
+    ' · ' + acctDeviceCount(x.folder) + '</option>').join('');
+  bkAccountsCache = items;
+  const want = bkFilterAccount || bkActiveFolder || (items[0].folder || '');
+  const hit = items.find((x) => (x.folder || '') === want) || items[0];
+  sel.value = hit.folder || '';
+  setActiveAccount(sel.value);
+}
+if (document.getElementById('bkpAccountSelect')) {
+  document.getElementById('bkpAccountSelect').addEventListener('change', (e) => {
+    setActiveAccount(e.target.value || '');
+    bkpRenderGrid();
+    bkpLoadTrash();
+    const grid = document.getElementById('bkpDeviceGrid');
+    if (grid && bkFilterAccount) grid.scrollIntoView({ block: 'nearest' });
+  });
+}
+
 async function syncBackupAccount() {
   const r = await api('/api/backup/accounts', {method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({action: 'sync'})});
   toast(r.ok ? (r.message || '已登记') : ('登记失败：' + (r.error || '未知错误')), !r.ok);
-  if (r.ok) loadBackupAccounts();
+  if (r.ok) { loadAccountList(); loadBkpAccountFilter(); }
 }
 async function pollBkpQr(sid) {
   const r = await api('/api/account/qr-poll?sid=' + encodeURIComponent(sid));
@@ -1186,21 +1338,38 @@ async function pollBkpQr(sid) {
     bkpQrTimer = setTimeout(() => pollBkpQr(sid), 1600);
   }
 }
-const bkpAccountLogin = document.getElementById('bkpAccountLogin');
-if (bkpAccountLogin) bkpAccountLogin.addEventListener('click', async () => {
+const acctLogin = document.getElementById('acctLogin');
+if (acctLogin) acctLogin.addEventListener('click', async () => {
   stopBkpQr();
   const r = await api('/api/account/qr', {method: 'POST'});
   if (!r.ok) { toast('获取二维码失败：' + (r.error || '未知错误'), true); return; }
-  const img = document.getElementById('bkpQrImg');
+  const img = document.getElementById('acctQrImg');
   if (img) img.src = API_BASE + r.qr_url + '&t=' + Date.now();
-  const panel = document.getElementById('bkpQrPanel');
+  const panel = document.getElementById('acctQrPanel');
   if (panel) panel.classList.remove('hidden');
   bkpQrTimer = setTimeout(() => pollBkpQr(r.sid), 1200);
 });
-const bkpAccountSync = document.getElementById('bkpAccountSync');
-if (bkpAccountSync) bkpAccountSync.addEventListener('click', syncBackupAccount);
-const bkpQrCancel = document.getElementById('bkpQrCancel');
-if (bkpQrCancel) bkpQrCancel.addEventListener('click', stopBkpQr);
+// 分裂按钮的右侧箭头：主按钮照常干活，箭头只负责把次一级操作展开
+function bindSplitCaret(caretId, boxId) {
+  const btn = document.getElementById(caretId);
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    const box = document.getElementById(boxId);
+    const open = btn.getAttribute('aria-expanded') === 'true';
+    btn.setAttribute('aria-expanded', String(!open));
+    if (box) box.classList.toggle('hidden', open);
+    // 展开时把外层圆角切成「上圆下方」，让次级按钮和主按钮拼成一整块
+    const wrap = btn.closest('.split-wrap');
+    if (wrap) wrap.classList.toggle('is-open', !open);
+  });
+}
+bindSplitCaret('acctMore', 'acctMoreBox');   // 用小米账号登录 → 登记当前账号
+bindSplitCaret('regMore', 'regMoreBox');     // 重新登记本机 → 注销云端登记
+bindSplitCaret('logsMore', 'logsMoreBox');   // 查看最近日志 → 下载日志
+const acctSync = document.getElementById('acctSync');
+if (acctSync) acctSync.addEventListener('click', syncBackupAccount);
+const acctQrCancel = document.getElementById('acctQrCancel');
+if (acctQrCancel) acctQrCancel.addEventListener('click', stopBkpQr);
 
 // ===== 文件管理（真实数据）=====
 async function loadFileShare() {
@@ -1321,7 +1490,7 @@ async function loadBackupSchedule() {
   if (time && r && r.time) time.value = r.time;
   if (meta && r) {
     meta.innerHTML =
-      '<div><dt>定时备份</dt><dd>' + (r.enabled ? '已开启' : '未开启') + (r.time ? ' · ' + esc(r.time) : '') + '</dd></div>' +
+      '<div><dt>定时维护</dt><dd>' + (r.enabled ? '已开启' : '未开启') + (r.time ? ' · ' + esc(r.time) : '') + '</dd></div>' +
       '<div><dt>下次执行</dt><dd>' + esc(r.next_run || '—') + '</dd></div>' +
       '<div><dt>上次执行</dt><dd>' + esc(r.last_run_human || '—') + '</dd></div>' +
       '<div><dt>上次结果</dt><dd>' + esc(r.last_result || '—') + '</dd></div>';
@@ -1334,7 +1503,7 @@ if (bkpSchedSave) bkpSchedSave.addEventListener('click', async () => {
   const r = await api('/api/backup/settings', {method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({scheduleEnabled: enabled, scheduleTime: when})});
-  toast(r.ok ? '定时备份设置已保存' : ('保存失败：' + (r.error || '未知错误')), !r.ok);
+  toast(r.ok ? '定时维护设置已保存' : ('保存失败：' + (r.error || '未知错误')), !r.ok);
   loadBackupSchedule();
 });
 
@@ -1343,17 +1512,15 @@ async function loadBackupInfo() {
   const r = await api('/api/backup/info');
   bkDevices = r.devices || [];
   // 账号卡里要列「这个账号下的设备」，设备列表晚到时补渲染一次
-  if (document.getElementById('bkpAccounts')) loadBackupAccounts();
+  if (document.getElementById('bkpAccountSelect')) loadBkpAccountFilter();
   set('bkpRecvHint', r.receiver_enabled === null ? '接收服务状态未知'
     : (r.receiver_enabled ? (r.receiver_paused ? '接收服务已暂停' : '接收服务运行中') : '接收服务已停用'));
   set('bkpTotalSize', r.total_size_human || '0 B');
   set('bkpDevCount', ((r.devices || []).filter((d) => d.has_backup).length) + ' 台设备有备份');
-  set('bkpPath', r.path || '—');
   // 保留份数改成可编辑：用户正在输入时别被定时刷新覆盖
   const retIn = document.getElementById('bkpRetentionInput');
   if (retIn && document.activeElement !== retIn) retIn.value = (r.retention == null ? 0 : r.retention);
   set('bkpSchedule', r.schedule_enabled ? ('已开启' + (r.schedule_time ? ' · ' + r.schedule_time : '')) : '未开启');
-  set('bkpReceiver', r.receiver_enabled === null ? '—' : (r.receiver_enabled ? (r.receiver_paused ? '已暂停' : '运行中') : '已停用'));
   bkpPaintCapacity(r);
   loadBackupSchedule().catch(() => {});
 
@@ -1363,7 +1530,7 @@ async function loadBackupInfo() {
     let text = '';
     if (!r.available) text = r.reason || '读不到备份数据';
     else if (r.state_available === false) {
-      text = '澎湃备份的状态文件读不到（应用可能已停用或退役），保留份数 / 接收状态 / 定时备份显示为未知，备份数据照常可看';
+      text = '澎湃备份的状态文件读不到（应用可能已停用或退役），保留份数 / 接收状态 / 定时维护显示为未知，备份数据照常可看';
     }
     if (r.legacy && r.legacy.path) {
       const lg = '当前备份根还没有备份数据；旧备份在 ' + r.legacy.path +
@@ -1386,26 +1553,16 @@ async function loadBackupInfo() {
 
 // 账号过滤：点上面的账号卡只筛下面的设备列表，不动备份根/存储配置。
 let bkFilterAccount = "";
+let bkFilterAccountKey = "";   // 云端注册按账号查，需要 accountKey
+let bkAccountsCache = [];
+let bkReception = [];
 function bkpRenderGrid() {
   const box = document.getElementById('bkpDeviceGrid');
   if (!box) return;
-  const bar = document.getElementById('bkpFilterBar');
+  // 筛选完全交给上方的账号下拉框，这里不再需要「只看 xxx / 显示全部」的横幅
   const list = bkFilterAccount
     ? bkDevices.filter((d) => (d.account_folder || '') === bkFilterAccount)
     : bkDevices;
-  if (bar) {
-    if (bkFilterAccount) {
-      const n = list.filter((d) => d.has_backup).length;
-      bar.hidden = false;
-      bar.innerHTML = '<span>只看 <b>' + esc('尾号 ' + (bkFilterAccount.replace(/^小米账号-/, '').split('-')[0] || '----')) +
-        '</b> · ' + n + ' 台设备</span><button type="button" class="ghost" id="bkpFilterClear">显示全部账号</button>';
-      const c = document.getElementById('bkpFilterClear');
-      if (c) c.addEventListener('click', () => { bkFilterAccount = ""; bkpRenderGrid(); bkpLoadTrash(); });
-    } else {
-      bar.hidden = true;
-      bar.innerHTML = '';
-    }
-  }
   if (!bkDevices.length) {
     box.innerHTML = '<div class="empty">还没有设备备份过</div>';
     return;
@@ -1418,9 +1575,18 @@ function bkpRenderGrid() {
     const parts = String(d.name).split('--');
     const model = parts[0] || d.name;
     const did = parts[1] || '';
-    const status = d.online
-      ? '<span class="bkp-online">● 已连接</span>'
-      : '<span class="bkp-offline">● 未连接' + (d.last_seen_human ? ' · 最后在线 ' + esc(d.last_seen_human) : '') + '</span>';
+    // 状态链：传输中 > 在线 > 离线；传输进度来自 /api/backup/reception
+    const rec = bkReception.find((r) => r.device === d.name && r.phase === 'receiving'
+      && (r.account || '') === (d.account_folder || ''));
+    let status;
+    if (rec) {
+      const pct = rec.expected_bytes ? Math.min(100, Math.round((rec.bytes || 0) * 100 / rec.expected_bytes)) : null;
+      status = '<span class="bkp-transfer">● 传输中' + (pct !== null ? ' ' + pct + '%' : '') + '</span>';
+    } else if (d.online) {
+      status = '<span class="bkp-online">● 已连接</span>';
+    } else {
+      status = '<span class="bkp-offline">● 未连接' + (d.last_seen_human ? ' · 最后在线 ' + esc(d.last_seen_human) : '') + '</span>';
+    }
     const usage = d.has_backup
       ? ('已备份 ' + esc(d.size_human) + ' · ' + d.files + ' 个文件' + (d.last_backup_human ? ' · 最近 ' + esc(d.last_backup_human) : ''))
       : (d.online ? '已连接，还没有备份数据' : '未连接，还没有备份数据');
@@ -1564,11 +1730,10 @@ async function bkpLoadSettings() {
   } catch (e) {
     bkpSettings = { crossDeviceRestore: false };
   }
-  const btn = document.getElementById('bkpCrossToggle');
-  if (btn) {
-    btn.textContent = bkpSettings.crossDeviceRestore ? '已开启' : '已关闭';
-    btn.setAttribute('aria-pressed', bkpSettings.crossDeviceRestore ? 'true' : 'false');
-  }
+  const cb = document.getElementById('bkpCrossToggle');
+  if (cb) cb.checked = !!bkpSettings.crossDeviceRestore;
+  const lb = document.getElementById('bkpCrossLabel');
+  if (lb) lb.textContent = bkpSettings.crossDeviceRestore ? '已开启' : '已关闭';
   return bkpSettings;
 }
 
@@ -1609,32 +1774,15 @@ async function bkpLoadCrossSources(name) {
   }));
 }
 
+// 接收状态不再单独成块：只取数据，交给设备卡显示「传输中」
 async function bkpLoadReception() {
-  const box = document.getElementById('bkpRecvBody');
-  if (!box) return;
-  const r = await api('/api/backup/reception');
-  const items = r.items || [];
-  if (!items.length) {
-    box.innerHTML = '<div class="empty">还没有接收记录</div>';
-    return;
+  try {
+    const r = await api('/api/backup/reception');
+    bkReception = r.items || [];
+  } catch (e) {
+    bkReception = [];
   }
-  const cnt = document.getElementById('bkpRecvCount');
-  if (cnt) cnt.textContent = '共 ' + (r.count != null ? r.count : items.length) + ' 条';
-  const phaseText = { receiving: '接收中', completed: '已完成', partial: '不完整', failed: '已中断' };
-  box.innerHTML = items.slice(0, 4).map((x) => {
-    const cls = x.phase === 'completed' ? 'bkp-vok' : (x.phase === 'receiving' ? '' : 'bkp-vbad');
-    const pct = x.expected_bytes ? Math.min(100, Math.round(x.bytes * 100 / x.expected_bytes)) : null;
-    const extra = x.phase === 'receiving'
-      ? (pct !== null ? ' · ' + pct + '%' : '') + (x.idle_seconds != null ? ' · ' + x.idle_seconds + 's 前有写入' : '')
-      : (x.finished_at ? ' · ' + new Date(x.finished_at * 1000).toLocaleString() : '');
-    return '<div class="bkp-trash-row">' +
-      '<span class="bkp-trash-main"><b>' + esc(x.device) +
-        (x.account ? '<small class="bkp-recv-acct">尾号 ' + esc(String(x.account).replace(/^小米账号-/, '').split('-')[0] || '----') + '</small>' : '') +
-        '</b><time>' + esc(x.batch) + extra + '</time></span>' +
-      '<span class="bkp-rec-stat">' + esc(x.bytes_human) + ' · ' + x.files + ' 个文件</span>' +
-      '<span class="' + cls + '">' + esc(phaseText[x.phase] || x.phase) + '</span></div>';
-  }).join('') +
-    (items.length > 4 ? '<div class="empty">仅显示最近 4 条，共 ' + items.length + ' 条</div>' : '');
+  bkpRenderGrid();
 }
 
 async function bkpLoadRecords() {
@@ -1651,7 +1799,7 @@ async function bkpLoadMaint() {
   const [sched, log] = await Promise.all([api('/api/backup/schedule'), api('/api/backup/log?limit=20')]);
   const row = (dt, dd) => '<div><dt>' + dt + '</dt><dd>' + dd + '</dd></div>';
   meta.innerHTML =
-    row('定时备份', sched.enabled ? esc(sched.time) + ' 每天' : '<span class="muted">未开启</span>') +
+    row('定时维护', sched.enabled ? esc(sched.time) + ' 每天' : '<span class="muted">未开启</span>') +
     row('下次执行', esc(sched.next_run || '—')) +
     row('上次执行', esc(sched.last_run_human || '—')) +
     row('上次结果', esc(sched.last_result || '—'));
@@ -1803,14 +1951,13 @@ bkpLoadSettings();
 loadDeleteMode();
 $('#saveDeleteMode') && $('#saveDeleteMode').addEventListener('click', saveDeleteMode);
 bkpLoadReception();
-$('#bkpRecvRefresh') && $('#bkpRecvRefresh').addEventListener('click', () => bkpLoadReception());
-$('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('click', async () => {
-  const next = !bkpSettings.crossDeviceRestore;
+$('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e) => {
+  const next = !!e.target.checked;
   const r = await api('/api/backup/settings', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ crossDeviceRestore: next }),
   });
-  if (!r.ok) toast(r.error || '设置失败', true);
+  if (!r.ok) { toast(r.error || '设置失败', true); e.target.checked = !next; return; }
   await bkpLoadSettings();
   bkpLoadMaint();
 });
@@ -1824,19 +1971,28 @@ $('#bkpCleanup') && $('#bkpCleanup').addEventListener('click', async () => {
   await Promise.all([bkpLoadMaint(), bkpLoadTrash()]);
   loadBackupInfo().catch(() => {});
 });
-$('#bkpSaveRetention') && $('#bkpSaveRetention').addEventListener('click', async () => {
+// 备份设置只有一个保存按钮：保留份数 + 存放路径（跨设备恢复是开关，自己生效）
+$('#saveBkpSettings') && $('#saveBkpSettings').addEventListener('click', async () => {
   const inp = document.getElementById('bkpRetentionInput');
-  if (!inp) return;
-  const n = parseInt(inp.value, 10);
+  const root = document.getElementById('bkRootDir');
+  const n = inp ? parseInt(inp.value, 10) : NaN;
   if (!Number.isFinite(n) || n < 0 || n > 99) {
     toast('保留份数需为 0–99 的整数（0 = 不自动清理）', true);
     return;
   }
-  const r = await api('/api/backup/settings', {method: 'POST',
+  const path = root ? root.value.trim() : '';
+  if (path && !path.startsWith('/')) { toast('备份存放路径必须是绝对路径', true); return; }
+  const r1 = await api('/api/backup/settings', {method: 'POST',
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify({retention: n})});
-  if (!r.ok) { toast(r.error || '保存失败', true); return; }
+  if (!r1.ok) { toast('保留份数保存失败：' + (r1.error || '未知错误'), true); return; }
+  if (path) {
+    const r2 = await api('/api/settings/backup-root', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({path: path})});
+    if (!r2.ok) { toast('存放路径保存失败：' + (r2.error || '未知错误'), true); return; }
+  }
   toast(n > 0 ? ('已保存：每台设备保留 ' + n + ' 份') : '已保存：不自动清理');
   loadBackupInfo().catch(() => {});
+  bkpLoadMaint();
 });
 
 // 批次详情的「重新校验」：详情区会被多次重绘，所以用事件委托绑定

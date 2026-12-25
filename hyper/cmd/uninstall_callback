@@ -1,9 +1,12 @@
 #!/bin/bash
 # uninstall_callback — 卸载清理。
 #
-# fnOS 卸载向导（wizard/uninstall）会弹一个 radio 让用户选择：
-#   保留数据（默认，value="false"） 或 清除数据（value="true"）
-# 用户选择通过环境变量 $wizard_delete_data 传入本脚本。
+# fnOS 卸载向导（wizard/uninstall）弹两个 radio，选择都通过环境变量传入本脚本：
+#   $wizard_delete_data      保留数据（默认，value="false"） 或 清除数据（value="true"）
+#   $wizard_account_action   保留登录态（默认，value="keep"） 或 注销登录并移除云端注册（value="purge"）
+#
+# 执行顺序：账号处理 → 停进程 → 处理数据。
+# 账号处理必须排在停进程之前：云端注销和退出登录都走本机 HTTP API，服务停了就没得调。
 #
 # systemd 应用还须清 systemd 单元（残留旧 unit 与新 app_id 冲突）：
 #   systemctl stop mike-hyper 2>/dev/null || true
@@ -16,8 +19,52 @@
 # 要在此处手动清，否则重装可能 10500 端口冲突。
 set -u
 
+# fnOS 卸载回调实测不一定传 TRIM_PKGVAR（config_callback 上踩过同一个坑）。
+# set -u 下裸引用会 unbound variable 直接退出，这里按 etc 软链反推安装卷，再兜底默认路径。
+if [ -z "${TRIM_PKGVAR:-}" ]; then
+  _etc="$(readlink -f /var/apps/mike-hyper/etc 2>/dev/null || true)"
+  if [ -n "${_etc}" ]; then
+    TRIM_PKGVAR="$(dirname "$(dirname "${_etc}")")/@appdata/mike-hyper"
+  else
+    TRIM_PKGVAR="/vol2/@appdata/mike-hyper"
+  fi
+fi
+: "${TRIM_APPDEST:=/var/apps/mike-hyper}"
+export TRIM_PKGVAR TRIM_APPDEST
+
 DATA="${wizard_delete_data:-false}"
+# 字段是否真的传进来要留痕：老版本 fnOS 若只认内置的 wizard_delete_data，
+# 这里就会是空，此时必须按「保留」处理（宁可留登录态，也不能悄悄注销掉）。
+ACCOUNT="${wizard_account_action:-}"
+if [ -z "$ACCOUNT" ]; then
+    echo "账号处理选项: <未传入>（按保留处理；若向导里选了「注销」却显示这句，说明系统没传该字段，请到应用设置页手动退出登录并注销云端登记）"
+    ACCOUNT="keep"
+else
+    echo "账号处理选项: ${ACCOUNT}"
+fi
 echo "数据删除选项: ${DATA:-<unset>}"
+
+# ---------- 账号处理（必须在停进程之前）----------
+# 「注销」做两件事：把本机从手机「智能存储」的云端目录里移除（deviceType=20），
+# 再退出小米账号登录（清 session 与证书）。顺序不能反——先退登录就拿不到 token 去注销了。
+if [ "$ACCOUNT" = "purge" ]; then
+    echo "注销小米账号登录态与云端注册设备…"
+    _post() {
+        curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' \
+             -d "$2" "http://127.0.0.1:18081$1" 2>/dev/null | head -c 300 || true
+    }
+    echo "  云端登记：$(_post /api/cloud-registration '{"action":"retire"}')"
+    echo "  登录态：$(_post /api/account/logout '{}')"
+    # 兜底：API 不通（服务已停、端口被改）时直接删登录凭据，否则重装会沿用旧会话
+    ACCT_DIR="${TRIM_PKGVAR}/hc-data/hyperconnect-continuity"
+    for fn in session.json lv2-cert.pem device-cert.pem; do
+        if [ -f "${ACCT_DIR}/${fn}" ]; then
+            rm -f "${ACCT_DIR}/${fn}" && echo "  已删除登录凭据 ${fn}"
+        fi
+    done
+else
+    echo "保留小米账号登录态与云端注册（重装后手机仍把本机当作同一台设备）"
+fi
 
 # 数据根目录：与 cmd/main 完全相同的解析规则（share 才是数据的家）。
 # 本脚本自带一份 resolve_share_root：卸载阶段 cmd/ 可能已被清，不能 source 别的文件。

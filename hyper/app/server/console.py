@@ -132,6 +132,8 @@ VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 ENV_FILE = os.path.join(VAR_DIR, "env")
 # 统一广播名：妙播与文件共享共用同一个值，默认取 NAS 设备名
 DEVICE_NAME_FILE = os.path.join(VAR_DIR, "device-name")
+# 设备控制（HyperClix）是否启用：决定侧边栏入口是否展示、服务是否允许启动
+REMOTE_ENABLED_FILE = os.path.join(VAR_DIR, "remote-enabled.json")
 MIXPLAY_CONF_DIR = os.environ.get("MIXPLAY_CONF_DIR") or \
     "/var/apps/mike-hyper/shares/mike-hyper/mixplay/config"
 MIXPLAY_CONFIG = os.path.join(MIXPLAY_CONF_DIR, "config.json")
@@ -285,7 +287,11 @@ def remote_start():
             "sleep 6",
             "exec " + shlex.quote(remote_bin("hyperclix-web"))
             + " --local-ip " + shlex.quote(remote_local_ip())
-            + " --port " + str(REMOTE_PORT),
+            + " --port " + str(REMOTE_PORT)
+            # 对手机宣告的设备名跟「设置 → 设备名称」一致，别再用上游硬编码的 fnOS
+            + " --name " + shlex.quote(read_device_name())
+            # stdout 以前被丢弃，启动行（含设备名）看不到，一并写进日志
+            + " >>" + shlex.quote(REMOTE_LOG) + " 2>&1",
         ])
         try:
             proc = subprocess.Popen(["dbus-run-session", "--", "bash", "-c", script], env=env,
@@ -696,11 +702,55 @@ def cloud_heartbeat_status():
     return out
 
 
-def cloud_registration(action):
-    """云端注册管理：status 只读查询 / publish 重新登记 / retire 注销（子进程，凭证不进日志）。"""
+def _cloud_account_paths(account_key=""):
+    """按账号取云端调用要用的 (session, identity, is_main)。
+
+    每个账号在 backup-accounts/<accountKey>/session.json 有自己的会话；
+    identity 目录：主账号是 lyra-identity，副账号是 accounts/<accountKey 前 8 位>/identity。
+    同一台设备在两个账号的云端目录里各有一条 deviceType=20 记录，所以查询/注销
+    都必须带上账号，否则永远只动到主账号那一份。
+    """
+    main_key = ""
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
+            main_key = str(json.load(f).get("accountKey") or "")
+    except Exception:
+        pass
+    if not account_key or account_key == main_key:
+        return (os.path.join(VAR_DIR, "hc-data/hyperconnect-continuity/session.json"),
+                os.path.join(VAR_DIR, "lyra-identity"), True)
+    if not re.fullmatch(r"[0-9a-f]{16,64}", account_key):
+        raise ValueError("账号标识不合法")
+    return (os.path.join(VAR_DIR, "backup-accounts", account_key, "session.json"),
+            os.path.join(VAR_DIR, "accounts", account_key[:8], "identity"), False)
+
+
+def _cloud_account_kcp_port(account_key=""):
+    """副账号自己的 KCP 端口（同时在线实例的），主账号用环境变量里的那个。"""
+    for x in load_backup_accounts():
+        if str(x.get("accountKey") or "") == account_key:
+            port = x.get("kcpPort")
+            if isinstance(port, int) and 1024 <= port <= 65535:
+                return port
+    return None
+
+
+def cloud_registration(action, account_key=""):
+    """云端注册管理：status 查询 / list 列设备 / publish 重新登记 / retire 注销。
+
+    account_key 为空或等于主账号时走主账号会话；指定副账号时用该账号自己的
+    session 与 identity，于是四个动作都只作用于这个账号的云端目录。
+    子进程执行，凭证不进日志。
+    """
     here = os.path.dirname(os.path.abspath(__file__))
-    session = os.path.join(VAR_DIR, "hc-data/hyperconnect-continuity/session.json")
-    identity = os.path.join(VAR_DIR, "lyra-identity")
+    try:
+        session, identity, is_main = _cloud_account_paths(account_key)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    if not os.path.isfile(session):
+        return {"ok": False, "error": "该账号没有云端会话（需先登录一次）"}
+    if not os.path.isdir(identity):
+        return {"ok": False, "error": "该账号缺少 identity 目录"}
     if action == "list":
         cmd = ["/usr/bin/python3", os.path.join(here, "miconnect_retire.py"),
                "--session", session, "--identity", identity, "--list"]
@@ -715,8 +765,13 @@ def cloud_registration(action):
         payload["ok"] = r.returncode == 0
         return payload
     if action == "publish":
+        port = os.environ.get("LYRA_KCP_PORT", "49520")
+        if not is_main:
+            own = _cloud_account_kcp_port(account_key)
+            if own:
+                port = str(own)
         cmd = ["/usr/bin/python3", os.path.join(here, "miconnect_publish.py"),
-               "--kcp-port", os.environ.get("LYRA_KCP_PORT", "49520")]
+               "--session", session, "--identity", identity, "--kcp-port", port]
         try:
             name = (load_lyra_settings().get("settings") or {}).get("displayName") or default_device_name()
             cmd += ["--name", str(name)]
@@ -843,6 +898,7 @@ RECEIVE_DIR_SETTING = "/api/settings/receive-dir"
 ACCOUNT_SCOPE_SETTING = "/api/settings/account-scope"
 BACKUP_ROOT_SETTING = "/api/settings/backup-root"
 FS_BROADCAST_SETTING = "/api/settings/fs-broadcast"
+REMOTE_ENABLED_SETTING = "/api/settings/remote-enabled"
 CLOUD_REG_SETTING = "/api/cloud-registration"
 LOGGING_SETTING = "/api/settings/logging"
 DELETE_MODE_SETTING = "/api/settings/delete-mode"
@@ -1742,22 +1798,65 @@ def fs_share_enabled():
 
 
 def _is_backup_authorized_path(path):
-    """授权目录里排除备份根及其祖先/子孙（防止投影循环、列表误导）。"""
+    """授权目录里排除备份根本身及其子孙（防止投影循环、列表误导）。
+
+    不再连根目录的父一起排除：容器布局下 localRoot 就是备份容器本身，
+    它的父往往是一整块卷（如 /vol2/1000），一起排除会把同卷下的合法授权目录
+    （例如 /vol2/1000/download）整片吞掉，列表看起来像授权全丢了。
+    """
     try:
         real = os.path.realpath(path)
         cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
         cfg = json.load(open(cfg_path, encoding="utf-8"))
         root = os.path.realpath(cfg.get("localRoot") or "")
-        parents = [root, os.path.dirname(root)]
     except Exception:
         return False
     if not root:
         return False
-    for base in parents:
-        if base and (real == base or real.startswith(base.rstrip("/") + "/")
-                     or base.startswith(real.rstrip("/") + "/")):
-            return True
-    return False
+    return real == root or real.startswith(root.rstrip("/") + "/")
+
+
+def read_remote_enabled():
+    """设备控制开关；缺文件按关闭处理。"""
+    try:
+        with open(REMOTE_ENABLED_FILE, encoding="utf-8") as f:
+            return bool(json.load(f).get("enabled", False))
+    except Exception:
+        return False
+
+
+def save_remote_enabled(enabled):
+    """设备控制的唯一启停入口：开=启动服务，关=停服务。
+
+    先动服务再落盘：启动失败就不写开关文件，避免「界面开着但服务起不来」。
+    """
+    if enabled:
+        ok, err = remote_start()
+        if not ok:
+            return False, err
+    else:
+        try:
+            remote_stop()
+        except Exception:
+            pass
+    try:
+        tmp = REMOTE_ENABLED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"enabled": bool(enabled)}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, REMOTE_ENABLED_FILE)
+    except Exception as e:
+        return False, "写入设备控制开关失败：%s" % e
+    return True, ("设备控制已开启" if enabled else "设备控制已关闭，侧边栏入口已隐藏")
+
+
+def read_fs_broadcast_enabled():
+    """文件共享广播开关；它同时决定「文件管理」与「备份信息」两个侧边栏入口。"""
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
+            return bool(json.load(f).get("enabled", False))
+    except Exception:
+        return False
 
 
 def save_fs_broadcast(enabled):
@@ -1801,25 +1900,26 @@ def save_backup_root(new_path):
     try:
         with open(cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
-        # 备份根是公共根（所有小米账号共用）；存储层 localRoot 落在该根下的账号目录
-        account_root = new_path
-        try:
-            for entry in sorted(os.scandir(new_path), key=lambda e: e.name):
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                if os.path.isdir(os.path.join(entry.path, "device")) or os.path.isdir(os.path.join(entry.path, "guicang-devices")):
-                    account_root = entry.path
-                    break
-            else:
-                uid_file = os.path.join(VAR_DIR, "lyra-identity", "account-uid.json")
-                uid = ""
-                if os.path.isfile(uid_file):
-                    uid = str(json.load(open(uid_file, encoding="utf-8")).get("account_uid") or "")[-4:]
-                account_root = os.path.join(new_path, "小米账号-" + (uid or "default"))
-                os.makedirs(os.path.join(account_root, "device"), exist_ok=True)
-        except OSError:
-            pass
-        cfg["localRoot"] = account_root
+        # 备份根是公共容器（所有小米账号共用），账号层由 accountFolder 表达。
+        # 旧实现按「扫到第一个含 device 的目录」推账号层：多账号并存时会误选旧账号，
+        # 并把 localRoot 写成账号目录本身 → ManagedStorage 拼出 <容器>/<账号>/<账号>
+        # 的嵌套空目录，DFS 根看着对、物理路径却是空的，手机打开什么都看不到。
+        # 改为按身份精确算，localRoot 永远留容器。
+        folder = storage_account_folder()
+        if not folder:
+            uid_file = os.path.join(VAR_DIR, "lyra-identity", "account-uid.json")
+            uid = ""
+            if os.path.isfile(uid_file):
+                uid = str(json.load(open(uid_file, encoding="utf-8")).get("account_uid") or "")
+            if uid.isdigit():
+                folder = _account_folder_name(uid, _backup_account_key(uid))
+        if folder:
+            try:
+                os.makedirs(os.path.join(new_path, folder, "device"), exist_ok=True)
+            except OSError:
+                pass
+            cfg["accountFolder"] = folder
+        cfg["localRoot"] = new_path
         cfg["directory"] = "backups"   # 虚拟 DFS 前缀，手机侧路径不变
         tmp = cfg_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -2862,7 +2962,9 @@ class Handler(BaseHTTPRequestHandler):
                                "mixplay_bind": "127.0.0.1", "web_bind": WEB_BIND,
                                "device_name": read_device_name(),
                                "device_name_default": default_device_name(),
-                               "mixplay_name": read_device_name()})
+                               "mixplay_name": read_device_name(),
+                               "remote_enabled": read_remote_enabled(),
+                               "fs_broadcast_enabled": read_fs_broadcast_enabled()})
         if p == "/api/device-name":
             return self._json({"ok": True, "name": read_device_name(),
                                "default": default_device_name()})
@@ -2921,14 +3023,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "level": level, "keep_days": days,
                                "levels": list(LOG_LEVELS), "keep_options": list(LOG_KEEP_DAYS)})
         if p == "/api/cloud-registration/status":
-            out = cloud_registration("status")
+            qs = urllib.parse.parse_qs(parsed.query)
+            out = cloud_registration("status", (qs.get("accountKey") or [""])[0])
             try:
                 out["heartbeat"] = cloud_heartbeat_status()
             except Exception:
                 pass
             return self._json(out)
         if p == "/api/cloud-registration/devices":
-            return self._json(cloud_registration("list"))
+            qs = urllib.parse.parse_qs(parsed.query)
+            return self._json(cloud_registration("list", (qs.get("accountKey") or [""])[0]))
         if p == "/api/fileshare/info":
             out = {"available": False, "folders": [], "reason": "", "broadcast": {}}
             try:
@@ -3178,11 +3282,18 @@ class Handler(BaseHTTPRequestHandler):
             action = str(data.get("action") or "")
             if action not in ("publish", "retire"):
                 return self._json({"ok": False, "error": "未知动作"}, 400)
-            res = cloud_registration(action)
+            # 带账号才动得到副账号那一份登记，不带就是主账号
+            res = cloud_registration(action, str(data.get("accountKey") or ""))
             return self._json(res, 200 if res.get("ok") else 400)
         if p == FS_BROADCAST_SETTING:
             data = self._body_json()
             ok, msg = save_fs_broadcast(bool(data.get("enabled")))
+            if not ok:
+                return self._json({"ok": False, "error": msg}, 400)
+            return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg})
+        if p == REMOTE_ENABLED_SETTING:
+            data = self._body_json()
+            ok, msg = save_remote_enabled(bool(data.get("enabled")))
             if not ok:
                 return self._json({"ok": False, "error": msg}, 400)
             return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg})
