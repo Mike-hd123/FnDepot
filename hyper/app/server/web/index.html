@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261226i">
+<link rel="stylesheet" href="style.css?v=20261226j">
 </head>
 <body>
 <div class="app">
@@ -156,10 +156,18 @@
         <p class="note">默认进 fnOS 系统回收站（文件管理器「回收站」可见、可还原）；选「直接删除」则不可找回。保存后立即生效，不用重启。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>账号与云端注册</h3><span class="hint" id="regStatus">—</span></div>
+        <div class="panel-head"><h3>当前小米账号与云端注册</h3><span class="hint" id="regStatus">—</span></div>
+        <!-- 2026-12-26 停用多账号切换：一个 fnOS 账号只对应一个小米账号，不需要在应用里切。
+             回滚：删掉下面这段注释符号，同时把 app.js 里 loadAcctCurrent 的调用去掉。 -->
+        <!--
         <div id="acctList" class="bkp-accounts"><div class="empty">读取中…</div></div>
+        -->
+        <div id="acctCurrent" class="kv">读取中…</div>
         <div id="regList"></div>
         <div class="actions">
+          <!-- 2026-12-26 停用：这里的登录入口与「设置 → 小米账号」重复，「登记当前账号」属于多账号逻辑。
+               登录/退出统一走设置页。回滚：删掉这段注释符号即可。 -->
+          <!--
           <div class="split-wrap">
             <div class="split">
               <button id="acctLogin" class="primary">用小米账号登录</button>
@@ -169,6 +177,7 @@
               <button id="acctSync" class="ghost">登记当前账号</button>
             </div>
           </div>
+          -->
           <div class="split-wrap">
             <div class="split">
               <button id="regPublish" class="ghost">重新登记本机</button>
@@ -179,11 +188,13 @@
             </div>
           </div>
         </div>
+        <!-- 2026-12-26 停用：扫码登录统一在「设置 → 小米账号」里做。
         <div id="acctQrPanel" class="qr-panel hidden">
           <img id="acctQrImg" alt="小米账号二维码" width="180" height="180">
           <p id="acctQrHint">用小米手机扫码并在手机上确认</p>
           <button id="acctQrCancel" class="ghost" type="button">取消扫码</button>
         </div>
+        -->
         <p class="note">云端登记决定手机「智能存储」能否列出本机（deviceType=20）；一条对本机所有账号生效。</p>
       </div>
     </section>
@@ -410,6 +421,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261226i"></script>
+<script type="module" src="app.js?v=20261226j"></script>
 </body>
 </html>

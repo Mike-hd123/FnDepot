@@ -355,6 +355,7 @@ def _linked_device_rows(devdir, snap_devs, live_devs, account_folder=""):
                     "size": size, "size_human": _human(size), "files": files,
                     "has_backup": bool(files) or size > 0,
                     "account_folder": account_folder,
+                    "from_dir": True,      # 真在磁盘上扫到的设备目录
                 })
         except OSError:
             pass
@@ -528,12 +529,18 @@ def _no_perm_hint():
 ACCOUNT_FOLDER_RE = re.compile(r"^小米账号-\d{4}-[0-9a-f]{8,64}$")
 
 
-def _account_device_dirs():
-    """返回公共容器下所有账号的 (账号目录名, <账号>/device 路径)。"""
+def _container_dir():
+    """公共容器（备份根）目录。"""
     cfg = _read_json(_state_path()) or {}
     container = str(((cfg.get("settings") or {}).get("path") or "")).strip().rstrip("/")
     if not container or not os.path.isdir(container):
         container = "/vol2/1000/hyper"
+    return container
+
+
+def _account_device_dirs():
+    """返回公共容器下所有账号的 (账号目录名, <账号>/device 路径)。"""
+    container = _container_dir()
     out = []
     try:
         for entry in sorted(os.scandir(container), key=lambda e: e.name):
@@ -615,6 +622,12 @@ def _devdir_for(account=""):
     if active:
         hit = [d for f, d in pairs if f == active]
         return hit[0] if hit else ""
+    # 多用户改造后的「无账号层」布局：accountFolder 为空时数据直接在 <容器>/device。
+    # 必须优先判这一条：否则 pairs 里只剩历史账号目录（例如已空的 1002），
+    # 会把备份页指到别人的空目录上，显示成「0 台设备有备份」。
+    flat = os.path.join(_container_dir(), "device")
+    if os.path.isdir(flat):
+        return flat
     if len(pairs) == 1:
         return pairs[0][1]
     return ""
@@ -665,6 +678,12 @@ def overview():
     snap_devs, live_devs = _snapshot_devices(), _live_devices()
     devices = []
     acc_pairs = _account_device_dirs()
+    # 无账号层布局（多用户改造后 accountFolder 为空）：数据直接在 <容器>/device。
+    # 也要扫一遍，否则 acc_pairs 里只剩历史账号目录（例如已清空的 1002），
+    # 备份页会被指到别人的空目录，显示成「0 台设备有备份」。
+    _flat = os.path.join(_container_dir(), "device")
+    if not _active_account_folder() and os.path.isdir(_flat) and _flat not in [d for _f, d in acc_pairs]:
+        acc_pairs = list(acc_pairs) + [("", _flat)]
     for folder, acc_devdir in acc_pairs:
         devices.extend(_linked_device_rows(acc_devdir, snap_devs, live_devs, folder))
     # 老布局兜底：账号目录一个都没有（升级前是 <root>/device 这种无账号层结构）时，
@@ -672,13 +691,15 @@ def overview():
     if not acc_pairs and devdir and os.path.isdir(devdir):
         devices.extend(_linked_device_rows(devdir, snap_devs, live_devs, ""))
     # 目录已经有的设备不再被"快照/在线并集"重复加一行；纯在线未备份设备标到当前生效账号
-    known_ids = {r["device_id"] for r in devices if r.get("account_folder")}
+    known_ids = {r["device_id"] for r in devices if r.get("from_dir")}
     try:
         active_folder = str(json.load(open(os.path.join(VAR_DIR, "lyra-storage.json"),
                                            encoding="utf-8")).get("accountFolder") or "")
     except (OSError, ValueError):
         active_folder = ""
-    devices = [r for r in devices if r.get("account_folder") or r["device_id"] not in known_ids]
+    devices = [r for r in devices if r.get("from_dir") or r["device_id"] not in known_ids]
+    for r in devices:
+        r.pop("from_dir", None)
     for r in devices:
         if not r.get("account_folder"):
             r["account_folder"] = active_folder

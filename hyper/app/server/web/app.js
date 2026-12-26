@@ -1242,10 +1242,38 @@ function acctDeviceCount(folder) {
   return mine.length + ' 台' + (backed ? ' · ' + backed + ' 有备份' : '');
 }
 
-// 文件管理页：账号列表（登录态 / 同时在线 / 删除）
-async function loadAccountList() {
-  const box = document.getElementById('acctList');
+// 2026-12-26：多账号切换停用后，这个面板只显示「当前 fnOS 账号绑定的那一个小米账号」。
+// 数据来源 = /api/whoami 的 mapped.xiaomi（映射表）+ /api/account/status（当前登录态）。
+async function loadAcctCurrent() {
+  const box = document.getElementById('acctCurrent');
   if (!box) return;
+  const [w, r] = await Promise.all([api('/api/whoami'), api('/api/account/status')]);
+  const a = r || {};
+  const xi = (w && w.mapped && w.mapped.xiaomi) || null;
+  const me = (w && w.user) || {};
+  const who = me.name ? (me.name + (me.uid ? '（uid ' + me.uid + '）' : '')) : '未识别（本机直连）';
+  let bound = '<b class="warn">未绑定小米账号</b>';
+  if (xi) {
+    let at = '';
+    if (xi.boundAt) {
+      const d = new Date(Number(xi.boundAt) * 1000);
+      at = isNaN(d.getTime()) ? '' : (' · ' + d.toLocaleString('zh-CN', {hour12: false}));
+    }
+    bound = '已绑定 · 尾号 <b>' + esc(xi.tail || '?') + '</b>' + esc(at);
+  }
+  box.innerHTML =
+    `<div><span>fnOS 账号</span><b>${esc(who)}</b></div>` +
+    `<div><span>绑定的小米账号</span>${bound}</div>` +
+    `<div><span>登录状态</span><b class="${a.loggedIn ? 'ok' : 'warn'}">${a.loggedIn ? '已登录' : '未登录'}</b></div>` +
+    `<div><span>当前会话</span><b>${esc(a.displayName || a.userId || '-')}</b></div>`;
+}
+
+// 文件管理页：账号列表（登录态 / 同时在线 / 删除）—— 已停用，保留代码供回滚
+async function loadAccountList() {
+  // 2026-12-26 多账号切换停用：index.html 里 #acctList 已注释掉。
+  // 但 bkActiveFolder / bkDevices 是备份页和回收站筛账号的依据，必须照样备好，
+  // 所以不能在这里直接 return —— 渲染那一步才判 box。
+  const box = document.getElementById('acctList');
   let r = null;
   try { r = await api('/api/backup/accounts'); } catch (e) { r = null; }
   // 文件管理页不跑 loadBackupInfo，设备数得自己保证 bkDevices 有值
@@ -1260,7 +1288,7 @@ async function loadAccountList() {
   }
   const tagOf = (x) => x.uidLast4 || (String(x.folder || '').replace(/^小米账号-/, '').split('-')[0] || '----');
   if (!items.length) {
-    box.innerHTML = '<div class="empty">还没有登记过账号' +
+    if (box) box.innerHTML = '<div class="empty">还没有登记过账号' +
       (r && r.loggedIn ? '（当前已登录，可点「登记当前账号」）' : '') + '</div>';
     return;
   }
@@ -1268,6 +1296,7 @@ async function loadAccountList() {
   // 没手动选过就默认落在当前生效账号，卡片与云端注册区都跟它走
   if (!bkFilterAccount) bkFilterAccount = bkActiveFolder || (items[0] && items[0].folder) || '';
   setActiveAccount(bkFilterAccount);
+  if (!box) return;      // 多账号卡片已停用，数据备好就走
   box.innerHTML = items.map((x) => {
     const tag = tagOf(x);
     const multi = x.multiEnabled && x.subservice;
@@ -2364,7 +2393,7 @@ window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersM
   await handleAuthCallback();
   await loadWhoami();          // 先认人，再决定哪些按钮出现
   await loadStatus();
-  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadFileShare(), loadUsersMap()]);
+  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadFileShare(), loadUsersMap(), loadAcctCurrent()]);
   applyPermissions();   // 上面几个 load 会重设按钮的 class，这里再压一次
   setInterval(loadStatus, 15000);
   setInterval(pollTransfer, 3000);
