@@ -60,8 +60,11 @@ class ManagedStorage:
             raise ValueError('Invalid dedicated SMB port')
         # directory 是 DFS 里的虚拟前缀（固定 'backups'），允许与磁盘 localRoot 名不同，
         # 这样磁盘上可以去掉一层 backups 目录、仍保持手机侧路径 /XiaomiStorage/backups 不变。
-        if (self.share != 'XiaomiStorage' or
-                not isinstance(self.directory, str) or
+        # 共享名必须是系统在 fnOS「共享设置」里维护的那个（[hyper]）。
+        # share_service 每次重建 <uid>.share.conf 都会生成它并保留，手工造的
+        # [XiaomiStorage] 每次都被抹掉（2026-12-26 11:17 实测 1→0），所以不能写死老名字；
+        # 保留 XiaomiStorage 只为兼容老配置，升级瞬间不至于起不来。
+        if (self.share not in ('hyper', 'XiaomiStorage') or
                 not re.fullmatch(r'[A-Za-z0-9_.-]+', self.directory)):
             raise ValueError('Invalid dedicated storage root')
         if not self.root.is_absolute() or not self.root.is_dir() or self.root.resolve() != self.root:
@@ -85,7 +88,12 @@ class ManagedStorage:
         # 共享根 = 公共容器，落盘在 <容器>/<账号目录>/device/…，所以账号布局下 DFS 根是
         # /XiaomiStorage/<账号目录>；没有账号层的老布局才用 /XiaomiStorage/backups。
         # 每个账号、每台设备由 getPathInfo 各自下发自己的基本路径（多账号互不干扰）。
-        self.dfs_root = '/' + self.share + '/' + (folder or self.directory)
+        # DFS 根必须等于「self.root 相对共享根的真实路径」：手机拿到 mAbsolutePath 后
+        # 直接拼成 SMB 路径去连 1445 的 XiaomiStorage，指错就报没权限/连不上。
+        #   账号布局 root=<容器>/<账号目录> → /XiaomiStorage/<账号目录>
+        #   无账号层 root=<容器>           → /XiaomiStorage（设备目录 device/ 在其下）
+        # 原实现无账号层时用 self.directory('backups')，磁盘上没有 backups/，手机必挂。
+        self.dfs_root = '/' + self.share + ('/' + folder if folder else '')
         # Read-only check against the same independent SMB endpoint advertised to
         # the phone. No administrator password or global SMB configuration is used.
         command = ['smbclient', '//127.0.0.1/' + self.share, '-p', str(self.port), '-m', 'SMB3',

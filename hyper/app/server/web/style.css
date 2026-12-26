@@ -1,4 +1,4 @@
-:root{--blue:#2563eb;--blue2:#60a5fa;--bg:#f5f7fb;--card:#fff;--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;--ok:#16a34a;--warn:#d97706;--shadow:0 6px 22px rgba(37,99,235,.08)}
+:root{--blue:#2563eb;--blue2:#60a5fa;--bg:#f5f7fb;--card:#fff;--ink:#1f2937;--muted:#4b5563;--line:#e5e7eb;--ok:#16a34a;--warn:#d97706;--shadow:0 6px 22px rgba(37,99,235,.08)}
 *{box-sizing:border-box}body{margin:0;height:100vh;overflow:hidden;font-family:-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
 .app{display:flex;height:100vh;overflow:hidden}.side{width:216px;height:100vh;flex-shrink:0;padding:20px 14px;background:linear-gradient(180deg,#fff,#f3f7ff);border-right:1px solid var(--line);display:flex;flex-direction:column;transition:width .18s ease}
 .brand{display:flex;align-items:center;gap:10px;padding:6px 8px 24px;font-size:19px}.brand .logo{display:block;width:36px;height:36px;border-radius:12px;object-fit:cover;background:#fff;box-shadow:0 4px 12px rgba(37,99,235,.3)}.side-toggle{margin-left:auto;width:30px;height:30px;padding:0;display:grid;place-items:center;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--blue);font-size:15px;line-height:1}.side-toggle:hover{border-color:var(--blue2);background:#eff6ff}
@@ -21,7 +21,7 @@ nav{display:flex;flex-direction:column;gap:6px}.nav{position:relative;padding:11
 .devices{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}.dev{position:relative;background:#f8faff;border:1px solid #dbeafe;border-radius:14px;padding:14px;cursor:pointer;transition:.15s}.dev:hover{transform:translateY(-2px);border-color:var(--blue2);box-shadow:0 8px 18px rgba(37,99,235,.12)}.dev.is-active{border-color:var(--blue);background:#eff6ff;box-shadow:0 0 0 2px rgba(37,99,235,.16)}
 .dev-pick{position:absolute;top:9px;right:9px;width:20px;height:20px;display:block;cursor:pointer;z-index:2}.dev-pick input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:2}.dev-pick i{position:absolute;inset:0;border-radius:6px;border:1.5px solid #bfdbfe;background:#fff;display:grid;place-items:center;transition:.15s}.dev-pick input:checked+i{background:var(--blue);border-color:var(--blue)}.dev-pick input:checked+i::after{content:"";width:8px;height:4px;border-left:2px solid #fff;border-bottom:2px solid #fff;transform:rotate(-45deg) translate(1px,-1px)}.dev-pick input:focus-visible+i{outline:2px solid var(--blue);outline-offset:2px}.dev h4{padding-right:22px}.dev .ico{width:42px;height:42px;border-radius:12px;background:#e0e7ff;color:var(--blue);display:grid;place-items:center;font-size:22px;margin-bottom:8px}.dev h4{margin:0 0 4px;font-size:14px}.dev p{margin:0;color:var(--muted);font-size:12px}.dev .tag{display:inline-block;margin-top:8px;font-size:11px;padding:2px 8px;border-radius:99px;background:#dbeafe;color:#1d4ed8}
 label{display:block;margin-bottom:12px;font-size:13px;color:#374151}select,textarea,input{width:100%;margin-top:6px;border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;font-size:13px;background:#fff;color:var(--ink)}textarea{resize:vertical}.actions{margin-top:14px;display:flex;gap:10px;flex-wrap:wrap}
-button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8px 14px;font:inherit;font-size:13px;cursor:pointer;color:var(--ink)}button:hover{border-color:var(--blue2);color:var(--blue)}button.primary{background:var(--blue);border-color:var(--blue);color:#fff}button.primary:hover{background:#1d4ed8;color:#fff}button.ghost{background:#eff6ff;border-color:#bfdbfe;color:var(--blue)}button:disabled{opacity:.45;cursor:not-allowed}
+button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8px 14px;font:inherit;font-size:13px;cursor:pointer;color:var(--ink);white-space:nowrap}button:hover{border-color:var(--blue2);color:var(--blue)}button.primary{background:var(--blue);border-color:var(--blue);color:#fff}button.primary:hover{background:#1d4ed8;color:#fff}button.ghost{background:#eff6ff;border-color:#bfdbfe;color:var(--blue)}button:disabled{opacity:.45;cursor:not-allowed}
 .status-pre{margin:0;background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:12px;color:#334155;white-space:pre-wrap;min-height:42px}
 .transfer-card{background:#f8fafc;border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-height:52px}
 .transfer-line{display:flex;align-items:center;gap:8px;font-size:13px;color:#0f172a}
@@ -53,7 +53,7 @@ button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8
   #remoteFrame{height:70vh;min-height:360px}
   body{height:auto;min-height:100vh;overflow-x:hidden;overflow-y:auto}
   body.nav-open{overflow:hidden}
-  .app{height:auto;min-height:100vh;width:100%;max-width:100%;overflow-x:hidden;overflow-y:visible;flex-direction:column}
+  .app{height:auto;min-height:100vh;width:100%;max-width:100%;overflow:visible;flex-direction:column}
   .side{position:sticky;top:0;z-index:20;width:100%;max-width:100%;height:auto;padding:8px 10px;flex-direction:column;align-items:stretch;overflow:visible;border-right:0;border-bottom:1px solid var(--line);box-shadow:0 2px 10px rgba(0,0,0,.06)}
   .app.sidebar-collapsed .side{width:100%;padding:8px 10px}
   .brand{padding:2px 4px 6px;font-size:15px}
@@ -307,3 +307,87 @@ details.bkp-adv>.panel{margin:16px 20px 20px;box-shadow:none}
 body[data-role="user"] .admin-only { display: none !important; }
 .switch-line.readonly .switch { opacity: .55; }
 .switch-line.readonly .switch-tip::after { content: " · 仅管理员可改"; }
+/* 妙播开关：只有 uid 1000 的管理员能改，别人只读 */
+.switch-line.owner-only .switch { opacity: .55; }
+.switch-line.owner-only .switch-tip::after { content: " · 仅本机所有者可改"; }
+.um-who{margin:0 0 10px;font-size:13px;opacity:.75}
+.um-who b{opacity:1;font-weight:600}
+/* 卡片里的窄按钮：不换行、不被挤扁 */
+.acc-unbind,.acc-bind,.dir-edit{flex:none;white-space:nowrap;min-width:64px}
+
+/* ═══════════ 2026-12-26 界面改造（对照主流应用设计）═══════════ */
+
+/* 顶部工具条：56px 高，替代原来的 150px 渐变横幅 */
+.topbar{display:flex;align-items:center;gap:12px;padding:4px 2px 14px;flex-shrink:0}
+.topbar-title h1{margin:0;font-size:17px;font-weight:700;letter-spacing:.2px}
+.topbar-right{margin-left:auto;display:flex;align-items:center;gap:10px;min-width:0}
+.chips{display:flex;align-items:center;gap:8px;min-width:0;overflow:auto;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.svc{display:flex;align-items:center;gap:7px;padding:6px 10px;border-radius:99px;background:#f8fafc;border:1px solid var(--line);text-decoration:none;color:var(--ink);transition:.15s;white-space:nowrap}
+.svc:hover{border-color:var(--blue2);background:#eff6ff}
+.svc-ico{display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#e5e7eb;color:#6b7280;flex:none}
+.svc.on .svc-ico{background:#dcfce7;color:#16a34a;box-shadow:none}
+.svc.off .svc-ico{background:#e5e7eb;color:#6b7280}
+.svc-name{font-size:12px;font-weight:600;line-height:1}
+.svc-state{font-size:11px;color:var(--muted);line-height:1}
+.svc.on .svc-state{color:var(--ok);opacity:1}
+
+/* 骨架屏：加载时别只给一句"读取中" */
+.skel-list{display:flex;flex-direction:column;gap:8px}
+.skel{display:block;height:44px;border-radius:10px;background:linear-gradient(90deg,#f1f5f9 25%,#e6edf7 37%,#f1f5f9 63%);background-size:400% 100%;animation:skel 1.2s ease infinite}
+@keyframes skel{0%{background-position:100% 0}100%{background-position:0 0}}
+
+/* 空状态：图标 + 人话 + 下一步 */
+.empty.rich{display:flex;flex-direction:column;align-items:center;gap:8px;padding:22px 18px;background:#f8fafc}
+.empty-ico{width:34px;height:34px;border-radius:12px;background:#eef2ff;color:var(--blue);display:grid;place-items:center;font-size:16px;line-height:1}
+.empty-t{color:var(--ink);font-size:13px;font-weight:600}
+.empty-s{color:var(--muted);font-size:12px;line-height:1.65;max-width:460px;text-align:center}
+.empty .actions{margin-top:6px;justify-content:center}
+a.ghost{display:inline-block;border:1px solid #bfdbfe;background:#eff6ff;color:var(--blue);border-radius:10px;padding:8px 14px;font-size:13px;text-decoration:none;white-space:nowrap}
+a.ghost:hover{border-color:var(--blue2)}
+
+/* 应用内确认弹窗：替代 10 处原生 confirm() */
+.confirm-backdrop{position:fixed;inset:0;z-index:210;background:rgba(15,23,42,.45);display:grid;place-items:center;padding:20px}
+.confirm-card{background:#fff;border-radius:16px;max-width:460px;width:100%;padding:20px 22px;box-shadow:0 24px 60px rgba(15,23,42,.28)}
+.confirm-card h3{margin:0 0 8px;font-size:16px}
+.confirm-card p{margin:0;color:#374151;font-size:13px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere}
+.confirm-card .actions{justify-content:flex-end;margin-top:16px}
+button.danger{background:#dc2626;border-color:#dc2626;color:#fff}
+button.danger:hover{background:#b91c1c;color:#fff}
+
+/* 页面内导航（用户管理 / 备份信息） */
+.subnav{display:flex;flex-direction:row;gap:8px;flex-wrap:wrap;margin:0 0 12px;position:sticky;top:0;z-index:5;background:var(--bg);padding:6px 0}
+.subnav a{font-size:12px;color:var(--muted);text-decoration:none;padding:5px 11px;border-radius:99px;border:1px solid var(--line);background:#fff;white-space:nowrap}
+.subnav a:hover{color:var(--blue);border-color:var(--blue2)}
+.panel[id],details[id]{scroll-margin-top:56px}
+
+/* 首次使用引导 */
+.onboard-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:8px}
+.onboard-item{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:12px;background:#f8fafc}
+.onboard-item.done{background:#f0fdf4}
+.onboard-ico{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:12px;background:#e5e7eb;color:#6b7280;flex:none;line-height:1}
+.onboard-item.done .onboard-ico{background:#dcfce7;color:#16a34a}
+.onboard-body{min-width:0;flex:1}
+.onboard-t{font-size:13px;font-weight:600;color:var(--ink)}
+.onboard-s{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.6}
+.onboard-body a{color:var(--blue);text-decoration:underline;font-size:12px}
+
+/* 可访问性：键盘焦点与动效偏好 */
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+body[data-owner="0"] .owner-nav{display:none}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}
+
+@media(max-width:860px){
+  .topbar{padding:2px 0 10px;gap:8px}
+  .topbar-title h1{font-size:15px}
+  .chips{gap:6px}
+  .svc{padding:5px 8px}
+  .svc-state{display:none}
+  .subnav{top:auto;position:static;padding:2px 0}
+  .confirm-card{padding:16px}
+}
+.bkp-dev-meta p{overflow-wrap:anywhere}
+/* 卡片本身是 <button>，继承全局 button{white-space:nowrap} 会把多行内容挤成一行 */
+.bkp-dev,.bkp-record{white-space:normal}

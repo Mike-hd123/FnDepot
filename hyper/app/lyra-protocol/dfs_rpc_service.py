@@ -397,8 +397,9 @@ class DfsRpcService:
                 try:
                     import os as _os, time as _time
                     _p = _os.environ.get('MH_DFS_RPC_LOG') or '/tmp/mh-dfs-rpc.log'
-                    _desc = '; '.join('%s(type=%s,subs=%d)' % (getattr(x, 'path', '?'),
-                                                              getattr(x, 'type', '?'),
+                    # 打 absolute_path：手机就是拿它拼 SMB 路径的，排障第一现场
+                    _desc = '; '.join('%s(type=%s,subs=%d)' % (getattr(x, 'absolute_path', '?'),
+                                                              getattr(x, 'kind', '?'),
                                                               len(getattr(x, 'sub_paths', ()) or ()))
                                       for x in paths)[:300]
                     with open(_p, 'a', encoding='utf-8') as f:

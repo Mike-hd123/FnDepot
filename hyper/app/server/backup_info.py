@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import shutil
 import time
 
@@ -508,6 +509,17 @@ def _find_backup_root():
     层级：<root>/<账号>/backups/device   （标准，账号层保留多账号扩展）
     兼容 <root>/<账号>/backups/guicang-devices 与旧布局；全程只读。
     """
+    uid = get_scope()
+    if uid:
+        # 多用户：只看该用户自己的容器，不扫全盘候选目录
+        base = _container_dir()
+        devdir = _devdir_under(base)
+        if devdir:
+            acc = os.path.dirname(os.path.dirname(devdir))
+            if acc == base:
+                acc = base
+            return base, acc, devdir
+        return base, base, None
     configured = ((_read_json(_state_path()) or {}).get("settings") or {}).get("path")
     candidates = [configured.rstrip("/")] if isinstance(configured, str) and configured.strip() and os.path.isdir(configured.strip()) else _backup_root_candidates()
     for base in candidates:
@@ -529,10 +541,57 @@ def _no_perm_hint():
 ACCOUNT_FOLDER_RE = re.compile(r"^小米账号-\d{4}-[0-9a-f]{8,64}$")
 
 
+# ── 请求级数据范围（2026-12-26 多用户）─────────────────────────────
+# 每个 fnOS 用户只能看自己的数据，管理员也一样。范围由 console.py 在每次请求
+# 开始时用网关头的 uid 设置；用 threading.local 避免并发请求互相串。
+_SCOPE = threading.local()
+
+
+def set_scope(uid=""):
+    """设置本次请求的数据范围（fnOS uid）。传空串 = 回到全局旧行为。"""
+    _SCOPE.uid = str(uid or "")
+
+
+def get_scope():
+    return getattr(_SCOPE, "uid", "")
+
+
+def user_volume(uid):
+    """该 fnOS 用户的存储空间：/vol<N>。优先 vol2（mike 的数据在这），
+    没有就取第一个存在的卷；都不存在时按 vol2 处理（首次使用、目录待建）。"""
+    uid = str(uid or "")
+    if not uid:
+        return "/vol2"
+    for vol in ("vol2", "vol1", "vol3", "vol4"):
+        if os.path.isdir("/%s/%s" % (vol, uid)):
+            return "/" + vol
+    return "/vol2"
+
+
+def user_container(uid):
+    """该 fnOS 用户的数据容器：/vol<N>/<uid>/hyper。
+    和 SMB 的 path = /vol<N>/%Y/hyper 保持同一个布局，所以不用迁数据。"""
+    return "%s/%s/hyper" % (user_volume(uid), str(uid or ""))
+
+
+def user_receive_dir(uid):
+    """该 fnOS 用户的互传接收目录：/vol<N>/<uid>/download（mike 原来就在这）。"""
+    return "%s/%s/download" % (user_volume(uid), str(uid or ""))
+
+
 def _container_dir():
     """公共容器（备份根）目录。"""
     cfg = _read_json(_state_path()) or {}
-    container = str(((cfg.get("settings") or {}).get("path") or "")).strip().rstrip("/")
+    configured = str(((cfg.get("settings") or {}).get("path") or "")).strip().rstrip("/")
+    uid = get_scope()
+    if uid:
+        # 多用户：容器固定是 /vol2/<uid>/hyper。若系统配置里的 path 正好属于这个
+        # 用户（形如 /vol2/<uid>/...）就沿用它，否则用该用户的标准位置——
+        # 绝不回落到别的用户目录，否则管理员也能看到别人的备份。
+        if configured and os.path.isdir(configured) and configured.startswith("/vol2/%s/" % uid):
+            return configured
+        return user_container(uid)
+    container = configured
     if not container or not os.path.isdir(container):
         container = "/vol2/1000/hyper"
     return container
@@ -560,7 +619,13 @@ def _resolve_device_dir(name, account=""):
     """按账号目录定位单台设备目录（account 为空时先找当前生效账号）。"""
     if not name or "/" in name or "\\" in name or name.startswith("."):
         return None
-    pairs = _account_device_dirs()
+    pairs = list(_account_device_dirs())
+    # 多用户改造后的「无账号层」布局：数据直接在 <容器>/device，
+    # 不补这一条的话设备详情/批次/恢复源全都报「设备不存在」。
+    # 放在最前面：account 为空时优先于历史账号目录。
+    _flat = os.path.join(_container_dir(), "device")
+    if os.path.isdir(_flat) and _flat not in [d for _f, d in pairs]:
+        pairs = [("", _flat)] + pairs
     if account:
         if not ACCOUNT_FOLDER_RE.fullmatch(str(account)):
             return None
@@ -1302,6 +1367,20 @@ def list_records(limit=200):
     cfg = _read_json(OWN_STATE_JSON) or {}
     recs = cfg.get("records") if isinstance(cfg.get("records"), list) else []
     out = [r for r in recs if isinstance(r, dict)]
+    # 校验记录是全局文件（所有账号/设备都写在同一份 records 里），
+    # 按「该设备在本用户容器里真实存在」过滤，否则 uid 1001 也能看到别人的记录。
+    if get_scope():
+        names = set()
+        dirs = [devdir for _f, devdir in _account_device_dirs()]
+        dirs.append(os.path.join(_container_dir(), "device"))
+        for d in dirs:
+            try:
+                for n in os.listdir(d):
+                    if os.path.isdir(os.path.join(d, n)):
+                        names.add(n)
+            except OSError:
+                pass
+        out = [r for r in out if str(r.get("device") or "") in names]
     out.sort(key=lambda r: int(r.get("verified_at") or 0), reverse=True)
     return {"items": out[:max(1, int(limit))]}
 
@@ -1389,7 +1468,9 @@ def settings_view():
         "scheduleEnabled": bool(st.get("scheduleEnabled")),
         "scheduleTime": str(st.get("scheduleTime") or ""),
         "displayName": str(st.get("displayName") or ""),
-        "path": str(st.get("path") or ""),
+        # path 是全局配置（往往就是 uid 1000 的容器）；有数据范围时只报本用户容器，
+        # 否则别的用户会从备份设置里读到 /vol2/1000/hyper 这种别人的路径。
+        "path": _container_dir() if get_scope() else str(st.get("path") or ""),
     }
 
 

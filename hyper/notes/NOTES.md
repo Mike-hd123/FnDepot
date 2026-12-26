@@ -319,7 +319,557 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
 `mike(uid 1000)` 的 `1000.share.conf` 原来只有 `[backup]`，没有 `[XiaomiStorage]`
 → 这就是"所有手机只能用 mike-hyper 凭据"的根因。已追加与 887 一致的完整段
 （`valid users = mike`、`force user = mike-hyper`，vfs/recycle/veto 齐全），备份 `1000.share.conf.bak_20261226_mh`。
-**实测 `share-management` 不会冲掉手工追加的段**（跑一次后 md5 与 mtime 均未变）。
+### ⚠️ 上面那句已被实测推翻（2026-12-26 11:17）：手工段**会被系统冲掉**
+
+```
+systemctl restart share_service
+  重启前：[hyper]=1  [XiaomiStorage]=1
+  重启后：[hyper]=1  [XiaomiStorage]=0     ← 手工段被抹掉
+```
+`share_service` 每次启动都 `Rebuild all shares for user <uid>`，按**它自己的共享列表**
+整份重写 `<uid>.share.conf`。不在列表里的段一律消失。所以「管理员 sudo tee 一次」
+这条路**不成立**：用户改一次 fnOS 共享设置，手机立刻连不上。
+
+### 正解：改用系统本来就在维护的 `[hyper]` 共享（11:20 已落地并验证）
+
+重建后系统自己生成了这一段（**系统格式**，带快照）：
+
+```ini
+[hyper]
+	path = /vol2/1000/hyper
+	browseable = yes / available = yes / writeable = yes
+	vfs objects = full_audit shadow_copy2 trim
+	shadow:format = UTC%z-%Y.%m.%d-%H.%M.%S
+	shadow:snapdir = /vol2/@snapshot/1000
+	veto files = /._*/.DS_Store/.@#local/
+```
+
+它是 fnOS「共享设置」里的既有共享（`Rebuild user sharing shares for 1000 on vol0
+done, count: 2` = backup + hyper）。**系统维护、重启保留、重装不丢**。
+
+关键差异（也是它比手工段更对的地方）：
+
+| | 手工 `[XiaomiStorage]` | 系统 `[hyper]` |
+|---|---|---|
+| 身份 | `force user = mike-hyper`，所有文件都成应用账号的 | 无 force，**就是连接账号本身** |
+| 实测写入属主 | `mike-hyper` | **`mike`**（正确的用户身份） |
+| 系统重建 | 被抹掉 | 保留 |
+| 维护方 | 手工 sudo | fnOS `share_service` |
+
+应用侧改动（已完成，工作区未提交）：
+- `users_map.HYPER_SHARE`：`XiaomiStorage` → **`hyper`**
+- `console.sync_storage_to_identity()`：`want_share` **强制** `HYPER_SHARE`，
+  不再继承映射表里的历史值（老值 `XiaomiStorage` 会被写回 `lyra-storage.json`，已踩过）
+- `users_map.set_storage/set_smb`：share 固定 `HYPER_SHARE`，不从 `cur` 继承
+- `managed_storage.py`：校验从写死 `== 'XiaomiStorage'` 改成 `in ('hyper','XiaomiStorage')`
+- `app.js`：列表状态改「未配共享（fnOS 共享设置里没开 hyper）」
+
+实测（重启 `share_service` 之后再测一遍，证明持久）：
+```
+ManagedStorage 初始化 ✅   share=hyper  dfs_root=/hyper  手机路径=/hyper/device
+web=1 hc=1   备份 available=True 2 台 5.4GB
+/api/my-smb?verify=1 → verified=True  share=hyper  user=mike
+smbclient //127.0.0.1/hyper -p 1445 -U mike → 能列 device/
+```
+
+### ✅ 正解（2026-12-26 11:30 实测）：段放 `smb.custom.conf`，共享名保持 `XiaomiStorage`
+
+`/etc/samba/smb.conf` 的 include 顺序：
+```
+46:  include = /etc/samba/smb.custom.conf        ← 先
+47:  include = /etc/samba/users/%Y.share.conf    ← 后
+48:  include = /etc/samba/users/%Y.timas.conf
+```
+samba 同名 section **取第一个**，所以 `smb.custom.conf` 里的段优先；而且
+**share_service 不会删它**（实测：往 custom.conf 追加 `[MHProbeDoNotUse]` →
+`systemctl restart share_service` → 段仍在，只有 `[global]` 被重写、md5 变）。
+
+所以把 `[XiaomiStorage]` 放进 `/etc/samba/smb.custom.conf`：
+- 手机端共享名仍是 `XiaomiStorage`（不用改手机）
+- 系统重建不会抹掉（重启 share_service 后 `verified: True` 仍成立）
+- `<uid>.share.conf` 里不用再手工补段
+
+配套：`users_map.smb_shares(uid)` 改成**同时读 custom.conf + <uid>.share.conf**，
+同名以 custom.conf 为准（与 include 顺序一致），并跳过 `[global]`。
+
+### 🔑 同一共享名按用户分流：`%U` 在 path 里生效（已实测）
+
+```ini
+[MHProbe]
+	path = /vol2/1000/hyper/probe/%U
+```
+用 `mike` 连 `//127.0.0.1/MHProbe` → 直接落在 `/vol2/1000/hyper/probe/mike/`，
+列出的就是该目录下的 `who.txt`。**一个 section 就能让不同用户看到不同目录。**
+
+落地形态（要按用户隔离时）：
+```ini
+[XiaomiStorage]
+	path = /vol2/1000/hyper/%U        ← %U = SMB 连接账号名
+	force user = mike-hyper           ← 文件属主统一，避免跨用户权限问题
+```
+- 手机端只认 `XiaomiStorage`，DFS 路径都是 `/XiaomiStorage/device`
+- 底层分别落 `/vol2/1000/hyper/mike/device`、`/vol2/1000/hyper/<其他用户>/device`
+- 前提：DFS 下发给每台手机的 SMB 凭据必须是**各自的账号**
+  （`users-map.json` 每个 uid 一条 `smb.user`，多账号各跑独立 `native_udp_server` 实例）
+- 目录由应用创建（`force user=mike-hyper`，应用有写权），无需 root
+
+注意：`%U` 取的是 **SMB 连接账号**，不是 fnOS 登录用户。如果所有手机都用同一个
+SMB 账号连（当前 `lyra-storage.json` 里 user 是全局单值），`%U` 就恒定，
+隔离不会发生。要做真隔离必须先让每个 fnOS 用户有自己的 SMB 凭据。
+
+### 🎯 最终方案（2026-12-26 11:41 落地并实测）：`smb.custom.conf` + `path = /vol2/%Y/hyper`
+
+用户定的三条硬约束（别再改）：
+1. **共享名必须 `XiaomiStorage`** —— 手机端只认这个名字
+2. **路径按 fnOS 用户 id 自动生成**（`/vol2/1000`、`/vol2/1001` 这种），不许管理员手填
+3. **每个用户要有自己的 SMB 账号**
+
+实现（`/etc/samba/smb.custom.conf`）：
+```ini
+[XiaomiStorage]
+	path = /vol2/%Y/hyper
+	force user = mike-hyper
+	...
+```
+
+关键点：**`%Y` = 连接账号的 uid**，是 fnOS 给 samba 打的扩展，和 `include = /etc/samba/users/%Y.share.conf` 里同一个变量。
+实测 `path = /vol2/%Y/probe` + `mike` 连接 → 直接落在 `/vol2/1000/probe/`。所以一个 section
+就能让每个 fnOS 用户自动落到自己的 `/vol<卷>/<uid>/hyper`，**路径零手配**。
+
+为什么放 `smb.custom.conf` 而不是 `<uid>.share.conf`：
+
+| | `<uid>.share.conf` | `smb.custom.conf` |
+|---|---|---|
+| 系统重建 | 整份重写，手工段必被抹（实测 1→0） | 自定义 section 保留（实测） |
+| 与 samba 的优先级 | 后 include，同名被覆盖 | 先 include，同名胜出 |
+
+`mike(uid 1000)` 实测：`verified: True`，`path` 显示 `/vol2/1000/hyper`，
+能看到 `device/`、写入成功，**数据零迁移**（因为它的数据本来就在 `/vol2/1000/hyper`）。
+
+### 这个方案还剩 3 个真缺口（审计结论，2026-12-26）
+
+1. **卷号写死 `/vol2`**。fnOS 的用户目录是 `/vol<存储空间号>/<uid>`，同一 uid 在 vol1/vol2 都可能有目录
+   （本机 `/vol1/1000` 是空的、`/vol2/1000` 有数据）。数据若在 vol1，`path = /vol2/%Y/hyper` 就指错。
+   缓解：应用检测 `localRoot` 的卷，与 custom.conf 的 path 比对不一致就告警。
+2. **新用户的 `<uid>/hyper` 目录没人创建**。应用是 uid 887，写不了 `/vol2/1001`（属主 1001）。
+   fnOS 建用户只建 `/vol<卷>/<uid>` 本身，不会建 `hyper` 子目录 → 该用户 SMB 连不上（目录不存在）。
+   可行解：管理员建一次；或走 fnOS「共享文件夹」让系统建目录并配 ACL；或安装时用 root 预建。
+3. **`custom.conf` 仍需手工写一次**。应用写不了 `/etc/samba/smb.custom.conf`（root 644）。
+   换台机器要重做。这是当前唯一无法自动化的步骤（除非安装阶段提权）。
+
+另外注意：**隔离只在「路径层」成立**，因为 `force user = mike-hyper` 让所有文件属主统一是应用账号。
+要让文件属主也变成真实用户，得去掉 `force user` 并解决目录 ACL —— 那是另一件事。
+
+### 🏁 最终架构（2026-12-26 11:55 落地）：安装回调写一次，之后应用自己维护
+
+用户的三条硬约束不变（共享名 `XiaomiStorage` / 路径按 uid 自动 / 每用户自己的 SMB 账号），
+实现方式从「手工 tee」升级成「安装时写一次」：
+
+```
+cmd/install_callback (root)  ──┐
+cmd/config_callback  (root)  ──┤ 调 smb_setup()
+                               │   ① /etc/samba/smb.custom.conf 里只写一行
+                               │      include = /vol2/@appdata/mike-hyper/smb-xiaomi.conf
+                               │      （幂等：已存在就不再追加）
+                               │   ② 写 smb-xiaomi.conf（属主 mike-hyper 600，应用自己也能改）
+                               │   ③ smbcontrol smbd reload-config
+                               ↓
+                       smb-xiaomi.conf 里的 [XiaomiStorage] path = <模板>
+```
+
+**为什么两个回调都有 root**：`mike-woc` 的 `install_callback` 里有
+`systemctl stop/disable`、`rm -f /etc/systemd/system/...`、`ip link del` —— 这些必须 root，
+实证安装回调以 root 执行。`config_callback` 同样（fnOS「添加数据访问权限」回调）。
+
+**path 模板怎么来**（不用人配、不用管卷号）：读 `lyra-storage.json` 的 `localRoot`，
+把路径里「目录名 == 该目录属主 uid」的那一段换成 `%Y`：
+```
+/vol2/1000/hyper  →  /vol2 (属主 root, 不是数字) → /vol2
+                  →  /vol2/1000 (属主 uid=1000 == 段名) → %Y
+                  →  /vol2/1000/hyper (属主 887, 段名非数字) → /hyper
+结果：/vol2/%Y/hyper
+```
+实测：`dataRoot=/vol2/1000/hyper template=/vol2/%Y/hyper`，`include` 幂等只有 1 行。
+
+**为什么改路径必须由回调做**：`smbcontrol smbd reload-config` 和 `SIGHUP smbd` 都要求 root
+（实测应用身份报 `Could not init messaging context, not root?`）。应用改了 include 文件
+但 samba 不会自动重载（实测不 reload 就 `NT_STATUS_BAD_NETWORK_NAME`），所以 reload 放回调里。
+
+**配套修的应用侧**：`users_map.smb_shares()` 现在会跟进 `include =` 链（深度 ≤3，防环），
+因为段已经不在 custom.conf 本身了。`path` 显示时把 `%Y` 替换成查询的 uid，`pathRaw` 保留原始值。
+
+### 👤 管理员「小米账号 ↔ fnOS 用户」绑定/解绑（2026-12-26 12:1x 落地）
+
+界面上「用户管理 → 小米账号绑定」列出**扫过码的账号**（数据来自 `backup-accounts.json`），
+未绑定的可以直接指定 fnOS 用户，已绑定的可以解绑。接口：
+
+```
+GET  /api/accounts-bind   仅管理员；返回 accounts（含 boundUid/boundUser/dataRoot/isCurrent）
+                          + users（可选的 fnOS 用户）+ mapped（现有的按用户视图）
+POST /api/accounts-bind   仅管理员；{accountKey, uid, username} 绑定
+                          {accountKey, unbind:true, confirm:true} 解绑（不带 confirm 返回 400）
+```
+
+映射表新增三个函数（都在 `users_map.py`）：`bind_account()`（账号→用户方向，两边都查冲突）、
+`unbind_account()`（按账号解绑，返回被解绑的 uid）、`account_bindings()`（账号→绑定信息）。
+
+**可选 fnOS 用户的判据**：`/vol1`、`/vol2` 是 `d--------- root:root`（700），应用身份
+**列不出目录**（实测 Permission denied），但 `/vol<N>/<uid>` 本身能 `stat`（`isdir` 为真）。
+所以 `fnos_users()` 遍历 `/etc/passwd` 再逐个 `isdir`。这个判据顺带把应用账号排掉：
+mike-hyper(887)、pengpai.yueqihe(893)、Harness(905)、wechat-on-cloud(919) 都没有
+`/vol<N>/<uid>`，真实用户 mike(1000) 有 vol1+vol2、hd123(1002) 有 vol2。
+
+实测：绑定副账号→hd123 成功；改绑已占用的用户被拒；账号已绑别人也被拒；
+解绑不带 confirm 返回 `needConfirm`；带 confirm 解绑后回到「未绑定」，主账号链路不受影响。
+
+### ⚠ 解绑为什么必须警告「备份数据要自己处理」
+
+解绑只解除「账号 ↔ 用户」关系，**不删任何备份**。而备份数据的归属只由目录决定
+（`<数据根>/device/` 或 `accountFolder` 那一层）。所以：
+
+- 解绑后把账号绑到**另一个** fnOS 用户 → 那台会拿到另一个用户目录
+- 或者同一个 fnOS 用户以后绑了**别的小米账号** → 新账号会继承旧数据目录里的备份
+
+**备份包本身不带小米账号标识**：`descript.xml` 里只有 `deviceName / nasBackupTime /
+deviceId / miuiVersion / size / packages`，没有 accountKey。所以「恢复时校验账号」
+在当前布局下**无法做数据级校验**，只能靠目录归属。界面弹窗把这两条都写进去了，
+并建议为恢复开启账号校验。
+
+补充：跨设备恢复那条路径已经禁止跨账号了 —— `backup_info.restore_from_device()` 里有
+`if os.path.dirname(src_dev) != os.path.dirname(dst_dev): 不允许跨账号恢复数据`。
+
+### 🔒 侧边栏权限审计（2026-12-26 12:2x）：补 13 项前端 + 4 个后端 GET
+
+**后端原本就是安全的**：`do_POST` 用白名单（`_POST_USER_ALLOWED` 只有 `/api/send`、
+`/api/refresh`、`/api/ping`、`/api/backup/verify`、`/api/my-smb`），白名单之外的 POST
+普通用户一律 403。实测 backup/settings、cleanup、purge、restore、settings/logging、
+device-name、miplay/name、miplay/outputs、fileshare/revoke、config 全部被挡。
+
+**漏的是 GET**（之前只拦了二维码/退出/日志下载/账号绑定）：
+
+| 接口 | 问题 |
+|---|---|
+| `/api/logs` | **普通用户能读到 12KB 日志正文**（内部 API 调用 + 报错），已拦 |
+| `/api/settings/logging` | 日志级别/保留天数设置，已拦 |
+| `/api/backup/log` | 备份操作日志，已拦 |
+
+保留给普通用户的只读接口：`/api/config`、`/api/backup/info`、`/api/backup/settings`
+（备份页要显示保留策略）、`/api/miplay/outputs`、`/api/my-smb`、`/api/whoami`。
+
+**前端补的 13 项**（`ADMIN_HIDE` 10 + `ADMIN_DISABLE` 3）：
+
+| 类型 | 控件 |
+|---|---|
+| 隐藏（设置类下拉/危险操作/日志入口） | `accountScope` `familySelect` `deleteMode` `regMore` `bkpAccountSelect` `bkpTrashBatch` `viewLogs` `logsMore` `logLevel` `logKeep` |
+| 只读（要显示当前值） | `receiveDir` `bkRootDir` `deviceName` |
+| 动态按钮补 `admin-only` | `data-multi`（启用多账号）`data-rm`（删账号记录）`data-cross`（跨设备恢复） |
+
+**动态渲染的按钮靠 `.admin-only` 类，不靠 `ADMIN_HIDE`**：CSS 里
+`body[data-role="user"] .admin-only{display:none}`，所以新加的按钮只要带这个类就自动跟随。
+实测（CDP 注入网关 header）：普通用户角色下动态造的 `admin-only` 按钮不可见、
+`regPublish` 不可见、两个管理面板隐藏；管理员角色下全部可见；两侧页面 0 报错。
+
+### 🧑‍🤝‍🧑 数据按 fnOS 用户隔离（2026-12-26 12:4x 落地）：管理员也只能看自己的
+
+需求：文件互传 / 文件管理 / 备份设置及其数据，每个账号只能看自己的，**管理员不例外**；
+选账号的控件注释掉；妙播只有 uid 1000 的管理员能设置，其他账号只看状态。
+
+**做法：请求级数据范围（scope）**。`console.py` 每次请求开头
+`backup_info.set_scope(self._scope_uid())`，scope 只认网关注入的 `X-Trim-Userid`；
+直连 18081 没有头时用 `MH_DEFAULT_UID`（默认 1000，本机运维通道）。
+`backup_info` 用 `threading.local()` 存，避免并发请求互相串。
+
+| 函数 | 作用 |
+|---|---|
+| `user_volume(uid)` | 该用户所在存储空间：优先 vol2，否则第一个存在的 `/vol<N>/<uid>` |
+| `user_container(uid)` | `/vol<N>/<uid>/hyper`（和 SMB 的 `path = /vol2/%Y/hyper` 同一布局，不用迁数据） |
+| `user_receive_dir(uid)` | `/vol<N>/<uid>/download` |
+
+`_container_dir()` / `_find_backup_root()` / `_resolve_device_dir()` / `_devdir_for()`
+全部跟着 scope 走。实测每用户读到的数据：
+
+| 接口 | uid 1000 | uid 1001 |
+|---|---|---|
+| `/api/received` | `/vol2/1000/download`，1 个文件 | `/vol1/1001/download`，0 |
+| `/api/fileshare/info` | `['/vol2/1000/download']` | `[]` |
+| `/api/backup/info` | `/vol2/1000/hyper`，2 台，5.4 GB | `/vol1/1001/hyper`，0 台 |
+| `/api/backup/records` | 4 条 | 0 条 |
+| `/api/backup/accounts` | 2 个账号 | 0 个 |
+| `/api/backup/settings` | path=`/vol2/1000/hyper` | path=`/vol1/1001/hyper` |
+| 别人的设备 `/api/backup/device?name=…` | ok=True，1 批 | `设备不存在或不属于当前账号` |
+
+**跨用户管理视图只给本机所有者**：`_is_owner()` = `admin && uid == 1000`
+（本机直连视作运维通道）。`/api/accounts-bind`、`/api/users-map` 的 GET/POST
+对别的管理员一律 403 —— 否则 1001 的管理员能在「文件管理」页看到 mike、hd123
+的共享路径和备份份数（实测确实泄露过，已修）。
+
+**妙播只给所有者**：`/api/miplay/outputs`、`/api/miplay/sync-devices`、
+`/api/miplay/name`、`/api/audio/device` 的 POST 走 `_is_owner()`；
+前端 `familySelect` / `saveMiplayOutputs` 隐藏，`mixEnabled` 禁用并加
+`.switch-line.owner-only`（提示「仅本机所有者可改」）。其他人照旧能看到状态
+（`refreshMiplayOutputs` 仍可见）。
+
+**注释掉的两个选账号控件**（HTML 注释保留，可回滚）：`#accountScope`（互传的可发现
+范围）、`#bkpAccountSelect`（备份页的账号下拉）。`app.js` 里读 `#accountScope`
+的地方改成防御式（`const scopeEl = $('#accountScope'); scope = scopeEl ? scopeEl.value : 'same'`）。
+
+**修掉的两个坑**：
+1. `_resolve_device_dir()` 只看账号目录，不看无账号层布局的 `<容器>/device`，
+   导致每台设备的详情/批次都报「设备不存在」。现在把 flat 目录补进候选列表最前面。
+2. `/api/fileshare/revoke` 接受任意绝对路径、不校验归属 —— 别的管理员能把 mike
+   的共享目录撤掉。现在要求路径在本用户 `/vol<N>/<uid>/` 下。
+
+**仍是设备级、不按用户分的**：保留份数、定时维护、跨设备恢复、删除模式、
+广播名与开关、日志设置。这些都是全机一份配置；数据本身已按用户隔离。
+
+**设备级配置仍是全机一份，写权限收紧到所有者（2026-12-26 12:5x，用户选 B 方案）**：
+保留份数、定时维护、跨设备恢复、删除模式、广播名与开关、日志设置、备份根目录、
+小米账号登录 —— 这些不按用户分，但**只有 uid 1000 的管理员能改**，其他管理员只看状态。
+
+后端：`_OWNER_WRITE` 元组 + 一条门禁（`do_POST` 里管理员白名单之后）：
+
+```python
+if p in self._OWNER_WRITE and not self._is_owner():
+    return 403 "这是设备级设置，仅本机所有者（uid 1000）的管理员可修改"
+```
+
+覆盖 19 个写接口：`/api/remote/{start,stop}`、`/api/backup/{settings,schedule,accounts}`、
+`/api/device-name`、`/api/settings/{receive-dir,account-scope,backup-root,fs-broadcast,
+remote-enabled,logging,delete-mode}`、`/api/cloud-registration`、`/api/account/{qr,logout}`、
+`/api/{accounts-bind,users-map}`、`/api/audio/device`、`/api/miplay/{outputs,sync-devices,name}`。
+实测 14 个写接口对 uid 1001 管理员全部 403，对 uid 1000 正常。
+
+**数据类写操作仍按管理员放行**（只作用于自己的容器）：`/api/backup/{trash,restore,
+restore-cross,cleanup,purge,verify}`、`/api/fileshare/revoke`（已加归属校验）。
+`/api/backup/reception` 虽是 POST 但只是重扫状态，不进 owner 门禁。
+
+前端三档：`body[data-role]` + `body[data-owner]`，
+`OWNER_HIDE`（25 项，直接隐藏）与 `OWNER_DISABLE`（6 个开关，保留可见但禁用，
+加 `.switch-line.owner-only` 提示「仅本机所有者可改」）。
+实测：所有者 25 项全可见、6 开关全可用；别的管理员与普通用户 25 项全隐藏、6 开关全禁用；页面 0 报错。
+
+**测过的一个空操作**：拿 `/api/fileshare/revoke` 打 `/vol1/1001/download` 返回 ok，
+但底层 `trim.file.getSharedAccessibleFolders` 只有 `/vol2/1000/hyper` 和
+`/vol2/1000/download` —— fnOS 的 del 对不存在的路径也返回成功，别被 `ok:true` 骗。
+
+### 🎨 界面改造（2026-12-26 16:0x，按设计审计 P0+P1+P2 落地，未做深色模式）
+
+审计结论见 `mh-audit/界面设计审计与改造方案.md`（9 维度打分 + 逐页清单）。
+用户拍板「不重构、瘦身工具条、全干、深色模式先不做」。改动只碰 `web/index.html`、
+`web/style.css`、`web/app.js` 三个文件，没有拆文件、没有引框架。
+
+**P0 六项（功能性）**
+
+| # | 改了什么 | 实测 |
+|---|---|---|
+| 1 | 移动端 sticky 失效：`.app` 的 `overflow-x:hidden` 让它变成滚动容器，sticky 子元素跟着内容滚走 | 390×844 滚 700px 后 header `top=0` |
+| 2 | 备份页空状态矛盾：`loadAccountList()` 把 `bkFilterAccount` 设成 `items[0].folder`，平铺布局设备 `account_folder=''` → 筛成 0 | 设备区恒显示 2 张卡 |
+| 3 | 删掉注释掉下拉后残留的「附近所有设备」说明 | 页面无该字样 |
+| 4 | badge 编号与侧边栏顺序对齐（users 05→06、remote 06→05） | 01..07 单调递增 |
+| 5 | 卡片窄按钮换行：全局 `button{white-space:nowrap}` + `.acc-unbind/.acc-bind/.dir-edit{flex:none;min-width:64px}` | 64×27 单行 |
+| 6 | 非所有者不再请求 `/api/accounts-bind`、`/api/users-map`（`isOwner()` 前置返回） | 首屏 24→21 个请求 |
+
+**P1 六项（结构）**
+
+- **顶部横幅 → 55px 工具条**：标题 + 4 个可点击状态胶囊（`<a href="#page">`）+ 全局刷新。
+  原来 150px 渐变横幅占首屏 1/6。
+- **空状态升级**：新增 `emptyState({icon,text,sub,cta,href})`，7 处列表改成图标 + 人话 + 下一步。
+- **原生 confirm → 应用内弹窗**：新增 `uiConfirm({title,body,ok,danger})`，10 处全部替换，
+  支持 Esc / 点遮罩关闭；实测「立即清理」弹窗标题与取消正常。
+- **文件管理页拆面板**：原来一个「文件服务设置」面板同时管授权目录 + 删除方式 + 一个保存按钮，
+  现在拆成「授权目录」和「删除文件方式」两个面板。
+- **骨架屏**：8 处加载占位换成 `.skel-list`（shimmer，`prefers-reduced-motion` 下关掉）。
+- **轮询感知可见性**：`document.hidden` 时跳过 `loadStatus`/`pollTransfer`，回到前台立刻补一次。
+
+**P2 三项（可选，深色模式没做）**
+
+- 首次使用引导：互传页顶部 `#onboardPanel`，3 步（登录小米账号 / 授权目录 / 手机连上），
+  全完成自动隐藏，可「不再提示」（`localStorage.mh-onboard-off`）。
+- 可访问性：全局 `:focus-visible`、`prefers-reduced-motion`、`--muted` 提亮到 `#4b5563`（AA 以上）。
+- 页面内导航：用户管理、备份信息加 sticky 子导航（`#subnav`），非所有者看不到跨用户那两项。
+
+**踩到的两个坑**
+
+1. 全局 `button{white-space:nowrap}` 会连带把 `.bkp-dev` / `.bkp-record` 这两个「button 当卡片用」
+   的块挤成一行（实测 `white-space` 继承自 button）。已给这两个类加 `white-space:normal`。
+2. `.subnav` 是 `<nav>`，被全局 `nav{flex-direction:column}` 顶成竖排一长条，
+   必须显式写 `flex-direction:row`。
+
+### 🔄 去掉「刷新」按钮 · 小米账号人人可登录 · 用户管理页对非管理员隐藏（2026-12-26 16:3x）
+
+**① 刷新按钮 → 自动刷新调度器**
+
+用户要求「不要刷新按钮，前端定时自动刷新」。删掉顶部的 `#refreshAll` 及其处理器，
+改成一张任务表 + 1 秒一跳的调度器（`app.js` 里 `AUTO_REFRESH` / `autoRefreshTick`）：
+
+| 任务 | 间隔 | 触发范围 |
+|---|---|---|
+| `pollTransfer` | 3s | 全局（传输进度） |
+| `loadStatus` | 5s | 全局（顶部状态胶囊） |
+| `loadDevices` / `loadReceived` | 5s | 仅互传页 |
+| `loadFileShare` | 10s | 仅文件管理页 |
+| `loadBackupInfo` | 10s | 仅备份信息页（**取代原来那个 20s 专用定时器**） |
+| `loadAccount` | 10s | 仅设置页（小米账号状态） |
+| `loadMySmb`（+`loadUsersMap` 仅所有者） | 20s | 仅用户管理页 |
+
+为什么不是「真·每秒全刷」：`/api/status` 每次都要去问 HC 子服务，1 秒一次是纯浪费；
+调度器 1 秒一跳、任务各自按间隔走，效果上就是「一直在自动更新」。
+
+三个刹车条件（少一个都会打扰人）：
+- `document.hidden` → 后台标签页完全不发请求；
+- 当前页不是任务所属页 → 跳过；
+- 焦点在 `INPUT/SELECT/TEXTAREA`，或确认弹窗 `.confirm-backdrop` 开着 → 跳过。
+
+`visibilitychange` 回前台时把所有任务的时间戳清零，立刻补一轮。
+实测（uid 1000，互传页静置）：12s 内 10 个请求（transfers 每 3s、status 每 5s）；
+把焦点放进「接收目录」输入框后 9s 内 **0 个请求**，失焦后 7s 内恢复 9 个。
+备份页实测 `/api/backup/info` + `/api/backup/schedule` 每 10s 一次。
+
+**② 小米账号登录对普通用户开放**
+
+原来 `accountLogin/accountLogout/cancelQr` 同时挂在 `ADMIN_HIDE` 和 `OWNER_HIDE` 上，
+普通用户看不到、非所有者管理员也看不到。现在两处都移出：
+
+- 后端 `_POST_USER_ALLOWED` 增加 `/api/account/qr`、`/api/account/logout`；
+- 后端 `_OWNER_WRITE` 去掉这两个；GET 侧敏感拦截里也去掉 `account/qr*` 与 `logout`；
+- 前端 `USER_POST_ALLOWED`（`api()` 的客户端闸）同样要加，否则请求根本发不出去。
+
+⚠️ **语义**：小米账号登录是**全机一份**（`hyperconnect-continuity/session.json` 只有一个）。
+谁登录，本机当前账号就切成谁的；各账号会话会留档（`backup-accounts.json`），可切回。
+设置页说明文案已写明这点。`users_map.bind()` 仍然保证「一个 fnOS 用户只串一个小米账号」。
+
+**③ 用户管理页对非管理员完全不可见**
+
+`showPage()` 里加门禁（`name === 'users' && me.loaded && !me.admin` → 回落 transfer），
+`applyPermissions()` 里把侧边栏 `.nav[data-page="users"]` 和 `#users` 一起 `hidden`。
+实测普通用户：nav `display:none`、`#users display:none`、`location.hash='#users'` 后
+当前页仍是 transfer；别的管理员（uid 1001 + admin）照旧能进。
+
+**踩到的坑：前端 `api()` 白名单会静默吞掉 POST。**
+`api()` 里有一道客户端闸：`me.loaded && !me.admin` 时，不在 `USER_POST_ALLOWED` 的写请求
+直接 `return {ok:false,error:'仅管理员可执行此操作'}` —— **不发网络请求、不报错、只在 toast 里闪 4 秒**。
+第一次测普通用户点「扫码登录」时页面毫无反应、Network 面板里连请求都没有，就是这里拦的。
+顺带发现 `/api/my-smb`（普通用户填自己的 Samba 密码）也一直被这道闸拦着，
+后端明明放行过（`_POST_USER_ALLOWED` 里早就加了），等于普通用户从来存不了自己的 SMB 密码。
+现在 `USER_POST_ALLOWED` = send / refresh / ping / backup-verify / account-qr / account-logout / my-smb。
+
+**前端版本戳**：`?v=20261227j`（本轮 j；上一轮 f）。
+
+### 🔑 「授权目录」为什么普通用户做不了 —— 是系统限制，但系统另有一条用户级通路（2026-12-26 19:0x 查实）
+
+结论：**`authorizeSharedFile` 这条是飞牛宿主的硬限制（要管理员）**，但宿主同时提供了一条
+**用户级**授权通路 `pickUserFile` / `authorizeUserFile`，那条**不查管理员**。我们之前用错了通路。
+
+证据来自宿主自己的前端包（不是猜测）：
+
+```
+/usr/trim/www/assets/index-ChoLSUiy.js
+  pickSharedFile:      if(!VZ.state?.isAdmin){ WE.error(t('common.adminOnlyOperation')); return }   ← 查管理员
+  authorizeSharedFile: if(!VZ.state?.isAdmin){ WE.error(t('common.adminOnlyOperation')); return }   ← 查管理员
+  authorizeUserFile:   return R7(await C(_6(e)))                                                    ← 不查
+  pickUserFile:        取路径 → C6({appName, paths}) → 返回（选择 + 授权一步完成）
+  /usr/trim/www/locales/zh-CN/os.json: common.adminOnlyOperation = 仅管理员可进行此操作
+```
+
+底层接口也是两套（`/usr/trim/www/assets/openapi-DODK_2Di.js`）：
+
+| 通路 | 接口 | 语义 | 管理员 |
+|---|---|---|---|
+| `authorizeSharedFile` / `pickSharedFile` | `POST /app-center/openapi/v1/app/authorization-paths/folder` | 应用级授权（整个应用可访问） | **要** |
+| `authorizeUserFile` / `pickUserFile` | `POST /app-center/openapi/v1/user/authorization-paths` | 用户级授权（该用户 + 该应用） | 不要 |
+
+**改法**：`pickAndAuthorizeSharedDir()` 按角色分流 —— 管理员沿用应用级（现有链路不动）；
+普通用户走 `pickUserFile`（宿主内部已完成授权，返回的路径即可用）。前端 `?v=20261227m`。
+
+**同时加了运行时校验**：`POST /api/fileshare/claim` 会用 `os.listdir()` 真读一次，
+读不进去就 403 并说清「这一项需要管理员用授权目录授权，或让管理员按同样属主权限建目录」，
+避免用户填完 SMB 密码才发现目录不可用。
+
+### 🔐 SMB 改成「每用户一个共享段」（方案 D，2026-12-26 17:3x，用户拍板）
+
+用户定调：**单活多用户**；自己的目录自己的配置；只有功能开关归管理员；没配置之前功能不可用。
+共享名**必须固定 `XiaomiStorage`**（小米生态按名字接入）。
+
+**系统本来就是按用户分的**（实测）：`smb.conf:47 include = /etc/samba/users/%Y.share.conf`；
+`1000.share.conf` 里有系统自己的 `[backup]`，`1002.share.conf` 是 0 字节，`893.share.conf` 里
+还留着旧澎湃备份的 `[XiaomiStorage]`。隔离实例实测：守护进程启动时 `%Y`→`0.conf`，
+**连接时**→`1000.conf`，所以 per-user 文件是每次连接重读的 → 改完立即生效，不需要 reload。
+
+**现在的链路（整条都在应用自己的目录里，运行时不需要 root）**
+```
+/etc/samba/smb.custom.conf        include = <VAR>/smb-xiaomi.conf      ← 安装回调写一次
+<VAR>/smb-xiaomi.conf             include = <VAR>/shares/%Y.conf       ← 应用自己写
+<VAR>/shares/<uid>.conf           [XiaomiStorage] path=… valid users=<用户名>  ← 应用按用户生成
+```
+- `users_map.sync_share(uid)`：有 `dataRoot` 才生成，没有就**删文件**（= 该用户没有这个共享）。
+- `sync_all_shares()` 启动对账；触发点 = `/api/users-map` 保存、`/api/my-smb` 保存、
+  `/api/fileshare/claim`、小米账号登录成功、应用启动。
+- 回调里新增：写 include 行、建 `shares/` 目录、**清掉 `/etc/samba/users/*.share.conf`
+  里历史遗留的 `[XiaomiStorage]`**（系统 include 在后，不清会盖住我们的）、`smbcontrol reload`。
+- 卸载回调新增 `smb_cleanup()`：摘掉 `smb.custom.conf` 里的 include 行并 reload。
+
+**实测（都是真连接）**
+| 场景 | 结果 |
+|---|---|
+| mike 连 `XiaomiStorage`（段来自 `shares/1000.conf`） | 进 `/vol2/1000/hyper`，看到 `device` 等目录 |
+| 临时把 `1000.conf` 挪走 | 共享列表里**没有** `XiaomiStorage`；访问 → `NT_STATUS_BAD_NETWORK_NAME` |
+| 恢复文件（不 reload） | 立刻又能进 —— 证明连接时重读 |
+| hd123（没配数据根） | 没有 `1002.conf` → 共享不存在；`/api/my-smb` 返回「还没填过 SMB 密码」 |
+| `smb_guard` | `ok:true, shares:["1000"], warnings:[]` |
+| `/api/fileshare/claim` 越界（`/vol9/1002/x`） | 403 且就地撤销授权 |
+| 应用账号 887/893 | 不再是「任何 samba 账号都能连」：没生成段就没有共享名；段内 `valid users=<用户名>` |
+
+**踩坑（重要）**：应用自己解析 samba 配置时会去 open `shares/%Y.conf` 这个字面路径 →
+读不到共享 → 「我的 SMB」误报「系统里还没有 XiaomiStorage 共享」。已在 `users_map._read()`
+里对 include 目标做 `%Y`/`%U` 替换。
+
+**同时修掉的 P0（审计里那三项）**
+1. 「我的 SMB 密码」面板从「用户管理」页**搬到「设置」页** —— 否则普通用户永远填不了密码。
+2. `fsAddDir` 移出 `ADMIN_HIDE`：普通用户也能授权自己的目录；授权后前端调
+   `/api/fileshare/claim` 回填（首次授权即定数据根，并立刻生成 SMB 段）。
+3. 四处「未配置即不可用」文案：文件管理「还没授权你的目录」、备份「还没配置备份目录 · 去授权」。
+4. 切号前 `uiConfirm`：写明「本机同一时间只服务一个小米账号，登录后当前账号会从 xxx 切成你的」。
+
+前端版本戳 `?v=20261227l`。
+
+### 🧹 清掉 hd123 落在 mike 容器里的空账号目录（2026-12-26 18:0x）
+
+`/vol2/1000/hyper/小米账号-1002-938b7661`（0 字节，只有一个空 `device`）是 hd123 登录时
+全局 `localRoot` 还是 mike 的产物。**光删目录会被重建** —— `backup-accounts.json` 里
+还留着该账号的记录，扫描时会照记录建目录。所以两步：
+
+1. `backup-accounts.json` 移除 uidLast4=1002 那条（备份 `.bak_20261226_1002`），保留
+   `backup-accounts/<key>` 会话存档（登录可恢复）；
+2. 再 `rm -rf` 目录。
+
+**踩坑（第二次同类）**：用 root 重写 `var/backup-accounts.json` 后属主变成 `root:root`，
+应用（mike-hyper）读不了 → `load_backup_accounts()` 吞掉 OSError 返回空 →
+`/api/backup/accounts` 显示「账号数 0」、备份页账号下拉变空。
+改完必须 `chown mike-hyper:mike-hyper` + `chmod 600`。以后动 var 下任何 JSON 都要顺手 chown。
+
+清理后实测：mike 备份 2 台 5.4 GB 正常、SMB 正常、`shares/1000.conf` 仍在、
+hd123 `my-smb` 仍返回「还没填过 SMB 密码」（未配置即不可用），目录不再重建。
+
+### 关于「run-as=root 能不能上架」（2026-12-26 核实）
+
+官方文档原文（`core-concepts/privilege`）：
+> 配置 `run-as=root`，或 Web 服务、后台监听进程**长期**以 root 运行的应用不能上架。
+> **安装准备确需特权时**，应将特权操作限制在必要范围，并在对外提供服务前降到包用户运行。
+
+即：长期 root 不行；**安装阶段一次性提权是允许的**。实测本机已装应用：
+
+```
+mike-woc(云微):  {"run-as":"package"}   groups=901(AppUsers),994(docker),934(TrimApiUsers)
+fnstream:        {"run-as":"root"}
+nodejs_v22/v24:  {"run-as":"root"}
+trim.media/photos/preview/text-editor: root（官方）
+```
+
+云微控制 Docker **不是靠 root**，是靠 `docker` 组（994）——`sudo -u wechat-on-cloud
+docker ps` 能列出容器，privilege 里仍是 `package`。
+
+但注意：**root 也解决不了上面那个问题**。写 `share.conf` 的障碍不是权限（root 当然能写），
+而是**系统会重写**。所以有 root 也只够「装一次」，用户改共享设置后照样没了。
 
 ### 已实测（模拟网关 header）
 | 用例 | 结果 |
@@ -361,3 +911,37 @@ Redmi K60 Pro / Xiaomi Pad 6S Pro 两台都 `online=true` 且带 `last_seen`；�
 2. 设备列表去重原先用 `account_folder` 真值判断，而新布局下它是空串（假值）→ 同一台设备出现两行
    （一行真实大小、一行 0 B）。修：磁盘扫出来的行打 `from_dir` 标记，按标记去重，返回前再摘掉。
    实测：备份页从「0 台设备有备份 / 0 B」恢复成「2 台设备有备份 / 5.4 GB」（1.8G + 3.7G）。
+
+## 2026-12-26 手机「进去无法连接 / 没权限」的真因：dfs_root 与磁盘路径不一致
+
+`managed_storage.py` 里 `dfs_root` 必须等于「`self.root` 相对共享根的真实路径」。
+手机拿到 `PathInfo.mAbsolutePath` 后**直接拼成 SMB 路径**去连 1445 的 `XiaomiStorage`，
+指错就是「连不上 / 没权限 / 路径没配好」，服务端日志却一片正常（RPC 全过、探测全过）。
+
+| 布局 | root | dfs_root（正确） |
+|---|---|---|
+| 账号层 | `<容器>/<账号目录>` | `/XiaomiStorage/<账号目录>` |
+| 无账号层 | `<容器>` | `/XiaomiStorage`（设备目录 `device/` 在其下） |
+
+原实现无账号层时写 `'/' + share + '/' + self.directory`（`backups`），而磁盘上没有 `backups/`
+→ 手机按 `/XiaomiStorage/backups/...` 连 SMB → 目录不存在。已改为 `'/' + share + ('/'+folder if folder else '')`。
+
+### 怎么定位的（可复用）
+`/tmp/mh-dfs-rpc.log`（`MH_DFS_RPC_LOG` 可覆盖）记录手机每次 RPC 与拒绝原因，
+里面能看到手机**实际在用哪个路径**。本次抓到的是迁移前的旧路径
+`/XiaomiStorage/小米账号-3853-bc378280/device/...`，顺藤查出 dfs_root 算错。
+`getPathInfo` 的 OUT 行原本打 `getattr(x,'path')` 恒为 `?`，已改成打 `absolute_path`。
+
+### 手机侧凭据从哪来
+不是手机存的：`distributedfile.init` 的回调里由服务端下发 SMB 描述符
+（`distributedfile_wire` 的 `mUserName / mPassword / mPort`），值取自 `lyra-storage.json`。
+所以换账号/换密码只要服务端配置对，手机端无需手填。
+
+### 互传能否区分是哪个账号发的
+- 协议层：DFS 只带对端 deviceId，**没有小米账号字段**。
+- 但账号维度是拿得到的：每个账号有**独立的** `native_udp_server` 实例
+  （`accounts/<key>/identity` + 独立端口，主账号 49520、副账号 49523）和独立的
+  `lyra-storage.json` / `events.jsonl`，所以「哪个实例收到的」= 「哪个账号」。
+- 现状缺口：接收目录是**全局单值** `RECEIVE_DIR`（`/vol2/1000/download`），没按账号分，
+  所以落到同一个目录后无法回溯归属。要做就按实例分流到 `<接收根>/<账号尾号>/`，
+  或在接收记录里写账号。

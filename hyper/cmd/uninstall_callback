@@ -100,6 +100,18 @@ case "$DATA" in
         else
             echo "share 数据目录不存在，无需清除"
         fi
+        # 卸载要把系统里的 include 行一起摘掉，否则 smbd 会一直去找一个不存在的文件
+        smb_cleanup() {
+            local conf="/etc/samba/smb.custom.conf"
+            [ -f "$conf" ] || return 0
+            grep -q "smb-xiaomi.conf" "$conf" 2>/dev/null || return 0
+            cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+            grep -v "smb-xiaomi.conf" "$conf" > "${conf}.new" \
+                && cat "${conf}.new" > "$conf" && rm -f "${conf}.new"
+            smbcontrol smbd reload-config 2>/dev/null || true
+            echo "已移除 smb.custom.conf 里的澎湃互联 include 行（SMB 共享随应用一并下线）"
+        }
+        smb_cleanup
         # 配置/日志/PID 属 @appdata，随应用一并清除（不可恢复）
         if [ -n "${TRIM_PKGVAR:-}" ] && [ -d "${TRIM_PKGVAR}" ]; then
             rm -rf "${TRIM_PKGVAR}"

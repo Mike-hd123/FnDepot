@@ -87,6 +87,83 @@ if [ ! -f "$MPY_CFG" ]; then
 fi
 echo "env written: ${ENV_FILE}" >> "$LOG"
 
+# ── SMB 共享 XiaomiStorage（2026-12-26）────────────────────────────────
+# 手机端只认共享名 XiaomiStorage，且要按 fnOS 用户隔离路径，所以：
+#   段本身 → ${TRIM_PKGVAR}/smb-xiaomi.conf（属主应用，应用自己也能改）
+#   只往 /etc/samba/smb.custom.conf 写一行 include（安装时一次，幂等）
+# 不能把段写进 /etc/samba/users/<uid>.share.conf —— share_service 每次重启都整份重写它。
+# path 用 %Y（fnOS 给 samba 的扩展 = 连接账号 uid），所以每个用户自动落到 /vol<N>/<uid>/...
+# 本脚本以 root 执行（安装/配置回调），负责写文件 + reload；运行时应用是 package，只读。
+smb_setup() {
+    local conf="/etc/samba/smb.custom.conf"
+    local ours="${TRIM_PKGVAR}/smb-xiaomi.conf"
+    local inc="include = ${ours}"
+    local root="" tpl="" out="" seg cur=""
+    [ -d "${TRIM_PKGVAR}" ] || return 0
+    # 数据根：优先 lyra-storage.json 的 localRoot（应用实际在用），退回 data-share
+    if [ -f "${TRIM_PKGVAR}/lyra-storage.json" ]; then
+        root="$(sed -n 's/.*"localRoot"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                "${TRIM_PKGVAR}/lyra-storage.json" 2>/dev/null | head -1)"
+    fi
+    [ -n "$root" ] || root="${SHARE_ROOT:-}"
+    # 模板：路径里「目录名 == 该目录属主 uid」的那一段换成 %Y
+    if [ -n "$root" ]; then
+        local IFS='/'
+        for seg in $root; do
+            [ -z "$seg" ] && continue
+            cur="${cur}/${seg}"
+            if [ "$(stat -c %u "$cur" 2>/dev/null)" = "$seg" ]; then
+                out="${out}/%Y"
+            else
+                out="${out}/${seg}"
+            fi
+        done
+        unset IFS
+        tpl="$out"
+    fi
+    [ -n "${tpl:-}" ] || tpl="/vol2/%Y/hyper"
+    echo "smb: dataRoot=${root:-?} template=${tpl}" >> "$LOG"
+
+    # ① custom.conf 里只留一行 include（已有就不动，避免重复堆叠）
+    if [ -f "$conf" ] && ! grep -qxF "$inc" "$conf" 2>/dev/null; then
+        cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+        printf '\n# 澎湃互联：SMB 共享由应用维护，这里只放一行 include（见 smb-xiaomi.conf）\n%s\n' "$inc" >> "$conf" \
+            || echo "WARN: 写 $conf 失败（SMB 隔离不生效）" >> "$LOG"
+    fi
+
+    # ② 写 include 链（应用可维护的那份）：smb-xiaomi.conf 只放一行 include，
+    #    真正的共享段由应用按用户生成在 shares/<uid>.conf（共享名固定 XiaomiStorage，
+    #    小米生态按名字接入）。这样运行时改共享不需要 root、也不用重跑本脚本。
+    mkdir -p "${TRIM_PKGVAR}/shares" 2>/dev/null || true
+    chown mike-hyper:mike-hyper "${TRIM_PKGVAR}/shares" 2>/dev/null || true
+    chmod 700 "${TRIM_PKGVAR}/shares" 2>/dev/null || true
+    {
+        echo "# 由 cmd/install_callback / config_callback 生成；属主 mike-hyper，应用可改。"
+        echo "# 每个 fnOS 用户一个共享段，放在 shares/<uid>.conf；%Y = 连接账号的 uid。"
+        echo "# samba 在每次连接时展开 %Y 并重读，所以应用改完立即生效、不需要 reload。"
+        printf 'include = %s/shares/%%Y.conf\n' "${TRIM_PKGVAR}"
+    } > "${ours}.tmp" && mv "${ours}.tmp" "$ours" \
+        && chown mike-hyper:mike-hyper "$ours" 2>/dev/null \
+        && chmod 600 "$ours"
+    echo "smb: include -> ${TRIM_PKGVAR}/shares/%Y.conf" >> "$LOG"
+
+    # ③ 清历史遗留：系统 <uid>.share.conf 里若还有 [XiaomiStorage]，会盖住我们按用户
+    #    生成的段（系统 include 排在后面）。只删这一段，文件其余内容原样保留。
+    for uf in /etc/samba/users/*.share.conf; do
+        [ -f "$uf" ] || continue
+        grep -q '^\[XiaomiStorage\]' "$uf" 2>/dev/null || continue
+        cp -a "$uf" "${uf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+        awk 'BEGIN{skip=0} /^\[/{skip=($0 ~ /^\[XiaomiStorage\]/)} !skip{print}' "$uf" > "${uf}.new" \
+            && cat "${uf}.new" > "$uf" && rm -f "${uf}.new"
+        echo "smb: 已清掉 ${uf} 里的旧 [XiaomiStorage] 段" >> "$LOG"
+    done
+
+    # ④ 让 smbd 重读（应用自己没权限做这件事，所以放在 root 回调里）
+    smbcontrol smbd reload-config 2>/dev/null || echo "WARN: smbcontrol reload 失败" >> "$LOG"
+    echo "smb: XiaomiStorage 段由应用按用户生成（${TRIM_PKGVAR}/shares/<uid>.conf）" >> "$LOG"
+}
+smb_setup
+
 chmod -R a+rX "${TRIM_APPDEST}" 2>/dev/null || true
 echo "===== done =====" >> "$LOG"
 exit 0

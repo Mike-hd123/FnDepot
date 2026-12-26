@@ -105,6 +105,31 @@ def smb_guard(fix=True):
         out["warnings"].append("读不到系统共享配置 %s" % ", ".join(SMB_CONF_SYSTEM))
     elif sys_missing:
         out["warnings"].append("系统共享缺少 %s（需 root 修，属主不是本应用）" % "/".join(sys_missing))
+    # 方案 D：每用户共享段。include 行 + 「有数据根就必须有段」两项都要在位，
+    # 否则手机端会看到「共享不存在」而不是「还没配置」。
+    try:
+        with open(users_map.INCLUDE_FILE, encoding="utf-8", errors="replace") as fh:
+            inc_text = fh.read()
+        if users_map.include_line() not in inc_text:
+            out["warnings"].append("%s 里没有 per-user include 行（应用启动时会补）"
+                                   % os.path.basename(users_map.INCLUDE_FILE))
+    except OSError:
+        out["warnings"].append("读不到 %s（应用启动时会重建）"
+                               % os.path.basename(users_map.INCLUDE_FILE))
+    try:
+        have = set()
+        for name in os.listdir(users_map.SHARES_DIR):
+            if name.endswith(".conf"):
+                have.add(name[:-5])
+        out["shares"] = sorted(have)
+        missing = [str(r.get("uid") or "") for r in users_map.view()
+                   if users_map.share_path(str(r.get("uid") or ""))
+                   and str(r.get("uid") or "") not in have]
+        if missing:
+            out["warnings"].append("这些用户有数据根但没有共享段：%s（重启应用或重新保存一次用户配置）"
+                                   % ",".join(missing))
+    except OSError:
+        out["shares"] = []
     out["ok"] = not out["warnings"]
     return out
 
@@ -1266,6 +1291,8 @@ def account_poll(sid, gw=None):
                 else:
                     # 升级场景：把现有 lyra-storage.json 的凭据搬进映射表，避免文件服务立刻失效
                     users_map.import_legacy_storage(os.path.join(VAR_DIR, "lyra-storage.json"))
+                    # 该用户的 [XiaomiStorage] 段按最新配置重写（没配数据根就不提供共享）
+                    users_map.sync_share(uid)
         except Exception as exc:
             bind_error = "绑定失败：%s" % exc
         if bind_error:
@@ -1486,6 +1513,48 @@ def _storage_account_key():
         return ""
 
 
+def _probe_smb(uid):
+    """用映射表里存下的凭据真连一次 SMB，判断手机到底能不能连上。
+
+    为什么需要：系统开了 unix password sync，用户一旦在 fnOS 里改登录密码，
+    Samba 密码会被同步成新密码，映射表里存的那份就悄悄失效了（面板还显示"已配置"）。
+    这里主动连一次，把 LOGON_FAILURE 之类翻译成人话。
+
+    不打印、不回显任何凭据；只返回 (ok, 原因)。
+    """
+    cfg = users_map.smb(uid) or {}
+    user, pw = cfg.get("user"), cfg.get("password")
+    if not user or not pw:
+        return False, "还没填过 SMB 密码"
+    share = users_map.hyper_share(uid)
+    if not share:
+        return False, "系统里还没有 %s 共享（fnOS 共享设置里没开）" % users_map.HYPER_SHARE
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
+            port = int(json.load(f).get("port") or 1445)
+    except (OSError, ValueError):
+        port = 1445
+    cmd = ["smbclient", "//127.0.0.1/" + share["name"], "-p", str(port), "-m", "SMB3",
+           "-U", str(user), "-c", "ls"]
+    try:
+        proc = subprocess.run(cmd, input=(str(pw) + "\n").encode(),
+                              capture_output=True, timeout=8)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, "探测失败：%s" % exc
+    blob = (proc.stderr or b"") + b"\n" + (proc.stdout or b"")
+    for status, reason in (
+            (b"NT_STATUS_LOGON_FAILURE", "密码不对（你可能在系统里改过登录密码，这里要重新填一次）"),
+            (b"NT_STATUS_ACCESS_DENIED", "被拒绝访问（该账号不在共享的 valid users 里）"),
+            (b"NT_STATUS_BAD_NETWORK_NAME", "共享不存在（fnOS 共享设置里还没开 %s）" % users_map.HYPER_SHARE),
+            (b"NT_STATUS_CONNECTION_REFUSED", "SMB 服务没在监听"),
+            (b"NT_STATUS_HOST_UNREACHABLE", "连不上 SMB 服务")):
+        if status in blob:
+            return False, reason
+    if proc.returncode:
+        return False, "SMB 连接失败（返回码 %d）" % proc.returncode
+    return True, ""
+
+
 def _app_user():
     """本应用运行时落盘用的系统账号（share.conf 的 force user 要用它）。"""
     try:
@@ -1587,7 +1656,10 @@ def sync_storage_to_identity():
         return False, "缺少 lyra-storage.json，请先完成小米账号登录"
     want_user = (smb_cfg or {}).get("user") or data.get("user")
     want_pass = (smb_cfg or {}).get("password") or data.get("password")
-    want_share = (smb_cfg or {}).get("share") or data.get("share") or "XiaomiStorage"
+    # 共享名由系统决定（fnOS 共享设置里的 [hyper] 段，share_service 每次重建都会
+    # 生成并保留），应用不能自己造——手工段每次重建都被抹掉（11:17 实测 1→0）。
+    # 所以强制用 HYPER_SHARE，绝不继承映射表里的历史值（老值是 XiaomiStorage）。
+    want_share = users_map.HYPER_SHARE
     if (data.get("accountKey") == key and data.get("accountFolder") == target_folder
             and data.get("localRoot") == target_root and data.get("user") == want_user
             and data.get("password") == want_pass and data.get("share") == want_share):
@@ -1646,6 +1718,24 @@ def backup_accounts_view():
     uid = str(st.get("userId") or "")
     key = _backup_account_key(uid) if uid.isdigit() else ""
     items = load_backup_accounts()
+    # 账号列表只给「属于自己的」：绑到本 fnOS 用户的，或数据已经落在本用户容器里的。
+    # 全局 backup-accounts.json 里带着每个账号的备份份数，不过滤会跨用户泄露。
+    scope = backup_info.get_scope()
+    if scope:
+        try:
+            owner_of = {k: v.get("uid") for k, v in users_map.account_bindings().items()}
+        except Exception:
+            owner_of = {}
+        cont = backup_info.user_container(scope)
+        keep = []
+        for x in items:
+            k = x.get("accountKey") or ""
+            folder = str(x.get("folder") or "")
+            mine = owner_of.get(k) == scope
+            has_data = bool(folder) and os.path.isdir(os.path.join(cont, folder))
+            if mine or has_data:
+                keep.append(x)
+        items = keep
     for x in items:
         x["current"] = bool(key) and x.get("accountKey") == key
         # 端口与子服务状态给 UI 用：能看到「启用同时在线的账号到底跑没跑起来」，
@@ -2859,9 +2949,10 @@ def service_status():
     }
 
 
-def list_received():
+def list_received(receive_dir=None):
+    """列出接收目录里的文件。不传就回到全局 RECEIVE_DIR（旧行为）。"""
     out = []
-    roots = [RECEIVE_DIR]
+    roots = [receive_dir or RECEIVE_DIR]
     seen = set()
     for root in roots:
         if not root or root in seen or not os.path.isdir(root):
@@ -2908,6 +2999,36 @@ class Handler(BaseHTTPRequestHandler):
             "admin": str(self.headers.get("X-Trim-Isadmin") or "").lower() == "true",
             "viaGateway": bool(self.headers.get("X-Trim-Userid")),
         }
+
+    def _scope_uid(self):
+        """本次请求的数据范围（fnOS uid）。
+
+        只认网关注入的 uid；直连 18081 / app.sock 没有头时用 MH_DEFAULT_UID
+        （默认 1000，本机运维通道）。**这里不判断 admin** —— 管理员也只能看
+        自己的数据，这是用户明确要求的（2026-12-26）。
+        """
+        uid = str(self.gw.get("uid") or "")
+        if uid:
+            return uid
+        return os.environ.get("MH_DEFAULT_UID", "1000")
+
+    def _is_owner(self):
+        """本机所有者：uid 1000 的管理员。
+
+        用于设备级/跨用户的功能 —— 妙播设置、小米账号绑定、用户映射。
+        其他管理员（例如家里的另一个 admin）只能管自己那份数据。
+        本机直连（没有网关 header）沿用 do_POST 的既有约定 —— 视作运维通道，
+        否则命令行调试会被自己挡住。
+        """
+        if not self.gw.get("viaGateway"):
+            return True
+        return bool(self.gw.get("admin")) and str(self.gw.get("uid") or "") == "1000"
+
+    def _scope_container(self):
+        return backup_info.user_container(self._scope_uid())
+
+    def _scope_receive_dir(self):
+        return backup_info.user_receive_dir(self._scope_uid())
 
     def _is_admin(self):
         return bool(getattr(self, "gw", {}).get("admin"))
@@ -3049,15 +3170,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._t0 = time.monotonic()
         self.gw = self._gateway_user()
+        backup_info.set_scope(self._scope_uid())
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
         if self._dispatch_remote():
             return
-        if p in ("/api/account/qr", "/api/account/qr-image", "/api/account/qr-poll",
-                 "/api/account/logout", "/api/logs/download") and not self._is_admin():
+        # 敏感 GET：小米账号操作、日志正文/下载、账号绑定视图、日志与备份设置。
+        # /api/logs 之前没拦，普通用户能读到 12KB 日志正文（含内部 API 调用与报错堆栈）。
+        # 跨用户管理视图（小米账号绑定、用户映射）只给本机所有者，
+        # 别的管理员也不该看到别人家的共享路径和备份份数。
+        if p in ("/api/accounts-bind", "/api/users-map") and not self._is_owner():
+            return self._json({"ok": False,
+                               "error": "跨用户管理仅本机所有者（uid 1000）的管理员可用"}, 403)
+        if p in ("/api/logs/download", "/api/logs", "/api/settings/logging",
+                 "/api/backup/log", "/api/accounts-bind") and not self._is_admin():
             if self.gw.get("viaGateway"):
                 return self._json({"ok": False,
-                                   "error": "仅管理员可操作小米账号与日志下载"}, 403)
+                                   "error": "仅管理员可查看日志与跨用户账号视图"}, 403)
         if p == "/api/whoami":
             # 前端用它决定显示哪些按钮；同时告诉管理员某用户还没配 SMB
             gw = self.gw
@@ -3072,6 +3201,49 @@ class Handler(BaseHTTPRequestHandler):
                 "smbReady": bool(users_map.smb(uid)) if uid else False,
                 "share": users_map.hyper_share(uid) if uid else None,
             })
+        if p == "/api/my-smb":
+            uid = str(self.gw.get("uid") or "")
+            if not uid:
+                return self._json({"ok": False,
+                                   "error": "需要在应用入口里访问（识别不到 fnOS 账号）"}, 403)
+            cfg = users_map.smb(uid) or {}
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            out = {"ok": True, "uid": uid, "name": self.gw.get("name", ""),
+                   "smbReady": bool(cfg.get("user")),
+                   "smbUser": cfg.get("user", ""),
+                   "share": users_map.hyper_share(uid)}
+            if (qs.get("verify") or [""])[0] in ("1", "true"):
+                ok_v, reason = _probe_smb(uid)
+                out["verified"] = ok_v
+                out["reason"] = reason
+            return self._json(out)
+        if p == "/api/accounts-bind":
+            # 小米账号 → fnOS 用户 的绑定视图（管理员）。数据来自 backup-accounts.json，
+            # 也就是「扫过码的账号」清单；未绑定的小米账号也要列出来，好让管理员给它指定用户。
+            bind = users_map.account_bindings()
+            cur_key = _storage_account_key()
+            rows = []
+            for x in load_backup_accounts():
+                key = str(x.get("accountKey") or "")
+                b = bind.get(key) or {}
+                rows.append({
+                    "accountKey": key,
+                    "tail": key[:8],
+                    "displayName": str(x.get("displayName") or ""),
+                    "uidLast4": str(x.get("uidLast4") or ""),
+                    "folder": str(x.get("folder") or ""),
+                    "count": int(x.get("count") or 0),
+                    "firstAt": str(x.get("firstAt") or ""),
+                    "lastAt": str(x.get("lastAt") or ""),
+                    "boundUid": b.get("uid", ""),
+                    "boundUser": b.get("username", ""),
+                    "boundAt": b.get("boundAt", ""),
+                    "dataRoot": b.get("dataRoot", ""),
+                    "isCurrent": bool(cur_key) and key == cur_key,
+                })
+            return self._json({"ok": True, "accounts": rows,
+                               "users": users_map.fnos_users(),
+                               "mapped": users_map.view()})
         if p == "/api/users-map":
             # 映射表只给管理员看：里面有小米账号标识
             if not self._is_admin():
@@ -3093,8 +3265,10 @@ class Handler(BaseHTTPRequestHandler):
                                "transfer": res.get("status") and res or HC.transfer_cache,
                                "error": res.get("_error", "")})
         if p == "/api/received":
-            return self._json({"ok": True, "receive_dir": RECEIVE_DIR,
-                               "files": list_received()})
+            # 按 fnOS 用户隔离：每个用户只看自己接收目录里的文件
+            rd = self._scope_receive_dir()
+            return self._json({"ok": True, "receive_dir": rd,
+                               "files": list_received(rd)})
         if p == "/api/ping":
             res = HC.call("interconnect.ping", {}, timeout=5)
             return self._json({"ok": "_error" not in res, "result": res})
@@ -3115,7 +3289,7 @@ class Handler(BaseHTTPRequestHandler):
                     "warning": "读取输出设备失败：%s" % e})
         if p == "/api/config":
             return self._json({"version": VERSION, "port": PORT,
-                               "receive_dir": RECEIVE_DIR,
+                               "receive_dir": self._scope_receive_dir(),
                                "account_scope": ACCOUNT_SCOPE,
                                "default_receive_dir": DEFAULT_RECEIVE_DIR,
                                "mixplay_port": int(MIXPLAY_PORT),
@@ -3196,10 +3370,17 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/fileshare/info":
             out = {"available": False, "folders": [], "reason": "", "broadcast": {}}
             try:
+                uid = self._scope_uid()
+                # 文件管理只显示属于本 fnOS 用户的目录（/vol<N>/<uid>/...），
+                # 管理员也一样——不能看到别人的授权目录。
+                def _mine(path):
+                    p = str(path or "").rstrip("/")
+                    return any(p.startswith("/%s/%s/" % (v, uid)) or p == "/%s/%s" % (v, uid)
+                               for v in ("vol1", "vol2", "vol3", "vol4"))
                 out["folders"] = [f for f in trim_api.shared_folders()
-                                  if not _is_backup_authorized_path(f)]
+                                  if not _is_backup_authorized_path(f) and _mine(f)]
                 # 互传保存目录常驻展示：它是应用自己的接收目录，前端不允许取消授权
-                out["receive_dir"] = RECEIVE_DIR
+                out["receive_dir"] = self._scope_receive_dir()
                 out["available"] = True
             except Exception as e:
                 out["reason"] = str(e)
@@ -3247,17 +3428,48 @@ class Handler(BaseHTTPRequestHandler):
         return self._static(p)
 
     # 普通用户也能做的写操作（互传发送、重新发现、校验）。其余一律管理员。
-    _POST_USER_ALLOWED = ("/api/send", "/api/refresh", "/api/ping", "/api/backup/verify")
+    # 普通用户也要能做的事：互传发送/重新发现/校验，以及填写自己的 SMB 密码
+    # 小米账号登录按 fnOS 用户各自绑定（users_map.bind 保证一个系统用户
+    # 只串一个小米账号），所以普通用户也要能扫码登录 / 退出自己的那份。
+    _POST_USER_ALLOWED = ("/api/send", "/api/refresh", "/api/ping", "/api/backup/verify",
+                          "/api/my-smb", "/api/account/qr", "/api/account/logout",
+                          "/api/fileshare/claim")
+
+    # 设备级 / 全局配置的写操作：只有本机所有者（uid 1000 的管理员）能改。
+    # 数据类操作（备份批次删除/恢复/清理、取消自己目录的授权）仍按管理员放行 ——
+    # 它们只作用于自己的容器（scope 已按 uid 隔离）。
+    _OWNER_WRITE = (
+        "/api/remote/start", "/api/remote/stop",
+        "/api/backup/settings", "/api/backup/schedule",
+        "/api/backup/accounts",
+        "/api/device-name",
+        "/api/settings/receive-dir", "/api/settings/account-scope",
+        "/api/settings/backup-root", "/api/settings/fs-broadcast",
+        "/api/settings/remote-enabled", "/api/settings/logging",
+        "/api/settings/delete-mode",
+        "/api/cloud-registration",
+        "/api/accounts-bind", "/api/users-map",
+        "/api/audio/device",
+        "/api/miplay/outputs", "/api/miplay/sync-devices", "/api/miplay/name",
+    )
 
     def do_POST(self):
         self._t0 = time.monotonic()
         self.gw = self._gateway_user()
+        backup_info.set_scope(self._scope_uid())
         p = urllib.parse.urlparse(self.path).path
         # 分权：经网关来的非管理员，只放行白名单；本机直连（无网关 header）视作运维通道。
         if p not in self._POST_USER_ALLOWED and self.gw.get("viaGateway") and not self.gw.get("admin"):
             return self._json({
                 "ok": False,
                 "error": "仅管理员可执行此操作（当前身份：%s）" % (self.gw.get("name") or "未识别"),
+            }, 403)
+        # 设备级 / 全局配置：只有 uid 1000 的管理员能改（2026-12-26）。
+        # 其他管理员只能管自己的数据，改不了全机设置。
+        if p in self._OWNER_WRITE and not self._is_owner():
+            return self._json({
+                "ok": False,
+                "error": "这是设备级设置，仅本机所有者（uid 1000）的管理员可修改",
             }, 403)
         if self._dispatch_remote():
             return
@@ -3281,6 +3493,66 @@ class Handler(BaseHTTPRequestHandler):
                 str(data.get("account") or "")))
         if p == "/api/backup/reception":
             return self._json(backup_reception.scan())
+        if p == "/api/my-smb":
+            uid = str(self.gw.get("uid") or "")
+            name = str(self.gw.get("name") or "").strip()
+            if not uid or not name:
+                return self._json({"ok": False,
+                                   "error": "需要在应用入口里访问（识别不到 fnOS 账号）"}, 403)
+            d = self._body_json()
+            pw = str(d.get("password") or "")
+            if not pw:
+                return self._json({"ok": False, "error": "密码不能为空"}, 400)
+            # Samba 账号就用该 fnOS 用户名；密码由用户自己提供，应用只记录与下发
+            ok, err = users_map.set_storage(uid, user=name, password=pw)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            # 共享段跟着走：SMB 段里的 valid users 就是这个名字
+            sok, sreason = users_map.sync_share(uid)
+            warn = ""
+            try:
+                sync_storage_to_identity()
+            except Exception as exc:
+                warn = str(exc)
+            if not sok:
+                warn = (warn + "；" if warn else "") + sreason
+            ok_v, reason = _probe_smb(uid)      # 存完立刻真连一次，别等手机报错
+            return self._json({"ok": True, "smbReady": True, "warning": warn,
+                               "verified": ok_v, "reason": reason})
+        if p == "/api/accounts-bind":
+            # 管理员把某个小米账号绑到 / 解绑自某个 fnOS 用户。
+            # 解绑必须带 confirm —— 前端弹窗里让管理员确认「备份数据已妥善处理」。
+            d = self._body_json()
+            key = str(d.get("accountKey") or "")
+            if not key:
+                return self._json({"ok": False, "error": "缺少小米账号标识"}, 400)
+            if d.get("unbind"):
+                if not d.get("confirm"):
+                    return self._json({
+                        "ok": False, "needConfirm": True,
+                        "error": "解绑前需要确认备份数据已妥善处理"}, 400)
+                uid = users_map.unbind_account(key)
+                return self._json({
+                    "ok": True, "unbound": uid,
+                    "note": "只解除绑定，备份数据不会删除；该数据仍在原 fnOS 用户目录下",
+                })
+            uid = str(d.get("uid") or "")
+            if not uid:
+                return self._json({"ok": False, "error": "缺少 fnOS 用户"}, 400)
+            ok, err = users_map.bind_account(
+                key, uid, str(d.get("username") or ""), key[:8])
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            # 绑的是「当前登录的那个账号」时，顺手把存储配置对齐到新用户
+            # （数据根 / SMB 凭据）。不是当前账号就跳过——身份目录的 account_uid
+            # 对不上时 sync 会报错，那属于正常情况，不该让绑定失败。
+            warn = ""
+            try:
+                if key == _storage_account_key():
+                    sync_storage_to_identity()
+            except Exception as exc:
+                warn = str(exc)
+            return self._json({"ok": True, "uid": uid, "warning": warn})
         if p == "/api/users-map":
             # 非管理员在前面的白名单检查里已经被拦下；这里再兜一层
             if not self._is_admin() and self.gw.get("viaGateway"):
@@ -3293,6 +3565,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 解绑后该用户下次登录会重新建立绑定（换小米账号的唯一出口）
                 if not users_map.unbind(uid):
                     return self._json({"ok": False, "error": "该用户没有可解绑的记录"}, 400)
+                users_map.sync_share(uid)
                 return self._json({"ok": True, "unbound": True, "users": users_map.view()})
             ok, err = users_map.set_storage(
                 uid,
@@ -3310,6 +3583,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not mok:
                     return self._json({"ok": False, "error": mmsg,
                                        "users": users_map.view()}, 400)
+            # 数据根变了 → 该用户的 [XiaomiStorage] 段跟着重写（没配就删掉）
+            users_map.sync_share(uid)
             # 配完立刻让存储配置跟上（失败只回报，不回滚映射：映射是运维配置，不该被自动撤销）
             try:
                 sync_storage_to_identity()
@@ -3610,11 +3885,56 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "account_scope": ACCOUNT_SCOPE,
                                "message": "账号范围已保存：" + ACCOUNT_SCOPE_LABELS.get(ACCOUNT_SCOPE, ACCOUNT_SCOPE)})
+        if p == "/api/fileshare/claim":
+            # 用户用飞牛选择器授权完目录后回填。选择器跑在用户自己的会话里，
+            # 但为防手滑选了别人的共享，这里再按 uid 校验一次，越界就地撤销。
+            data = self._body_json()
+            path = str(data.get("path") or "").strip()
+            uid = self._scope_uid()
+            if not path.startswith("/"):
+                return self._json({"ok": False, "error": "路径必须是绝对路径"}, 400)
+            norm = path.rstrip("/")
+            if not any(norm == "/%s/%s" % (v, uid) or norm.startswith("/%s/%s/" % (v, uid))
+                       for v in ("vol1", "vol2", "vol3", "vol4")):
+                try:
+                    trim_api.del_shared_folder(path)     # 不是自己的目录 → 立刻收回授权
+                except Exception:
+                    pass
+                return self._json({"ok": False,
+                                   "error": "只能授权自己账号目录下的文件夹（当前：/vol*/%s/）" % uid}, 403)
+            if not os.path.isdir(norm):
+                return self._json({"ok": False, "error": "目录不存在或不可读：%s" % norm}, 400)
+            # 用户级授权（宿主的 authorize-user-file）是否真的让「应用」能读写，
+            # 只能当场试一次：应用是单进程、以应用账号运行，读不了就是没授到位。
+            try:
+                os.listdir(norm)
+            except OSError as exc:
+                return self._json({
+                    "ok": False,
+                    "error": "目录已选中，但应用读不进去（%s）。这一项需要管理员用「授权目录」"
+                             "把该目录授权给澎湃互联，或者让管理员按同样属主权限建好目录。" % exc,
+                }, 403)
+            if not users_map.data_root(uid):
+                # 首次授权即定数据根：备份、互传、SMB 共享都跟着这个目录走
+                ok, err = users_map.set_storage(uid, data_root=norm)
+                if not ok:
+                    return self._json({"ok": False, "error": err}, 400)
+            users_map.sync_share(uid)          # 有数据根了 → 该用户的 SMB 共享段立刻生成
+            return self._json({"ok": True, "path": norm,
+                               "dataRoot": users_map.data_root(uid),
+                               "share": users_map.hyper_share(uid)})
         if p == "/api/fileshare/revoke":
             data = self._body_json()
             path = str(data.get("path") or "").strip()
             if not path.startswith("/"):
                 return self._json({"ok": False, "error": "路径必须是绝对路径"}, 400)
+            # 只能取消自己目录下的授权：否则别的管理员能把 mike 的共享目录撤掉。
+            uid = self._scope_uid()
+            norm = path.rstrip("/")
+            if not any(norm == "/%s/%s" % (v, uid) or norm.startswith("/%s/%s/" % (v, uid))
+                       for v in ("vol1", "vol2", "vol3", "vol4")):
+                return self._json({"ok": False,
+                                   "error": "只能取消自己账号目录下的授权（当前：/vol*/%s/）" % uid}, 403)
             try:
                 trim_api.del_shared_folder(path)
                 _relink_projection()
@@ -3745,6 +4065,20 @@ def main():
             print("[smb-guard] " + "; ".join(_g["warnings"]), flush=True)
     except Exception:
         pass
+    # 每用户共享段对账（方案 D）：include 行 + 有数据根的用户各一份 <uid>.conf。
+    # 这两步都在应用自己的 var 目录里写，不需要 root；samba 在每次连接时重读。
+    try:
+        _inc_ok, _inc_msg = users_map.ensure_include()
+        if not _inc_ok:
+            print("[smb-share] " + _inc_msg, flush=True)
+        _shr = users_map.sync_all_shares()
+        app_log("info", "SMB 共享段对账：生成 %s，清理 %s"
+                % (",".join(_shr.get("written") or []) or "无",
+                   ",".join(_shr.get("removed") or []) or "无"))
+        if _shr.get("errors"):
+            print("[smb-share] " + "; ".join(_shr["errors"]), flush=True)
+    except Exception as exc:
+        print("[smb-share] 对账失败：%s" % exc, flush=True)
 
     def _maintenance_loop():
         while True:

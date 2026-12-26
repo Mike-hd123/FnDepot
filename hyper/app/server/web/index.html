@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261226j">
+<link rel="stylesheet" href="style.css?v=20261227m">
 </head>
 <body>
 <div class="app">
@@ -23,22 +23,29 @@
       <a class="nav" data-page="fileshare" href="#fileshare" title="文件管理"><i>▤</i><span>文件管理</span></a>
       <a class="nav" data-page="backup" href="#backup" title="备份信息"><i>⇩</i><span>备份信息</span></a>
       <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>▣</i><span>设备控制</span></a>
+      <a class="nav" data-page="users" href="#users" title="用户管理"><i>◎</i><span>用户管理</span></a>
       <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
     </nav>
   </aside>
   <div id="navOverlay" class="nav-overlay" aria-hidden="true"></div>
 
   <main class="main">
-    <header class="hero">
-      <div><h1>设备工作台</h1><p>局域网文件互传 · 设备妙播 · 文件共享与备份 · 设备控制</p></div>
-      <div class="hero-chip" id="serviceChips">状态加载中…</div>
+    <header class="topbar">
+      <div class="topbar-title"><h1>设备工作台</h1></div>
+      <div class="topbar-right">
+        <div class="chips" id="serviceChips" aria-live="polite">状态加载中…</div>
+      </div>
     </header>
 
     <section id="transfer" class="page active">
       <div class="block-head"><span class="badge">01</span><h2>设备互传</h2><span class="hint">互传服务 · 文件收发</span></div>
+      <div class="panel onboard hidden" id="onboardPanel">
+        <div class="panel-head"><h3>开始使用</h3><button id="onboardClose" class="ghost" type="button">不再提示</button></div>
+        <ol class="onboard-list" id="onboardList"></ol>
+      </div>
       <div class="panel">
         <div class="panel-head"><h3>发现的设备</h3><button id="refreshBtn" class="ghost">重新发现</button></div>
-        <div id="deviceCards" class="devices"><div class="empty">正在扫描设备…</div></div>
+        <div id="deviceCards" class="devices"><div class="skel-list"><i class="skel"></i><i class="skel"></i><i class="skel"></i></div></div>
         <div id="sendArea" class="hidden">
           <hr class="panel-sep">
           <div class="panel-head sub"><h3 id="sendTargetName">发送文件</h3><span class="hint" id="sendTargetHint">点选设备后可勾选多台，一次发给多台</span></div>
@@ -56,10 +63,12 @@
         <div id="transferStatus" class="transfer-card"><div class="transfer-line"><span class="transfer-dot"></span><b>空闲</b></div><div class="transfer-detail">等待发送或接收文件</div></div>
         <hr class="panel-sep">
         <div class="panel-head sub"><h3>最近接收</h3><span class="hint">存放位置见「互传设置」</span></div>
-        <div id="receivedList" class="filelist">加载中…</div>
+        <div id="receivedList" class="filelist"><div class="skel-list"><i class="skel"></i><i class="skel"></i><i class="skel"></i></div></div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>互传设置</h3><span class="hint">范围 · 接收目录</span></div>
+        <div class="panel-head"><h3>互传设置</h3><span class="hint">接收目录</span></div>
+      <!-- 2026-12-26 注释：可发现范围已按 fnOS 用户隔离，不再让用户自己选 -->
+      <!--
         <label>可发现本机的设备范围
           <select id="accountScope">
             <option value="same">仅同小米账号设备（默认）</option>
@@ -67,7 +76,8 @@
             <option value="off">关闭互传</option>
           </select>
         </label>
-        <p class="note">「仅同小米账号设备」时对端证书里的账号指纹必须与本机一致，非同账号设备在握手阶段即被拒绝；「附近所有设备」会放宽到同网段任意设备。</p>
+      -->
+        <p class="note">可发现范围已按 fnOS 用户隔离：只有同一小米账号下的设备能发现本机，无需手动设置。</p>
         <div id="authStatus" class="banner hidden" role="status"></div>
         <label>文件共享存放目录（互传接收目录）
           <input id="receiveDir" type="text" placeholder="" autocomplete="off" spellcheck="false">
@@ -76,7 +86,7 @@
           <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
           <button id="saveTransferSettings" class="primary">保存</button>
         </div>
-        <p class="note">「保存」同时应用范围与目录：目录须为应用用户可读写的绝对路径，保存后自动创建、校验可写并重启服务；<b>旧目录中的数据不会自动迁移</b>。「飞牛目录选择并授权」会调起宿主目录选择器，选完自动回填，不在授权范围内会提示先去应用设置里授权。</p>
+        <p class="note">「保存」应用接收目录：目录须为应用用户可读写的绝对路径，保存后自动创建、校验可写并重启服务；<b>旧目录中的数据不会自动迁移</b>。「飞牛目录选择并授权」会调起宿主目录选择器，选完自动回填，不在授权范围内会提示先去应用设置里授权。</p>
       </div>
     </section>
 
@@ -104,7 +114,7 @@
             <select id="familySelect"></select>
           </label>
         </div>
-        <div id="miplayOutputs" class="output-list"><div class="empty">加载中…</div></div>
+        <div id="miplayOutputs" class="output-list"><div class="skel-list"><i class="skel"></i><i class="skel"></i></div></div>
         <div id="localAudioBox" class="local-audio disabled">
           <div class="local-audio-head"><b>本机声卡（可多选）</b><button id="refreshAudio" class="ghost">重新枚举</button></div>
           <div id="localAudioList" class="audio-list"><div class="empty">加载中…</div></div>
@@ -114,13 +124,63 @@
       </div>
               </section>
 
+    <section id="users" class="page">
+      <div class="block-head"><span class="badge">06</span><h2>用户管理</h2><span class="hint">账号绑定 · 数据目录 · 手机连接凭据</span></div>
+      <nav class="subnav" aria-label="页面内导航">
+        <a href="#accountsPanel" class="owner-nav">小米账号绑定</a>
+        <a href="#usersMapPanel" class="owner-nav">用户映射</a>
+      </nav>
+
+      <div class="panel" id="accountsPanel">
+        <div class="panel-head"><h3>小米账号绑定</h3><span class="hint" id="accountsHint">仅管理员可见</span></div>
+        <p class="note">手机上第一次扫码添加的账号会出现在这里。绑到哪个 fnOS 用户，就决定它的备份数据落在哪个用户目录下。</p>
+        <div id="accountsList" class="kv"><div class="skel-list"><i class="skel"></i><i class="skel"></i></div></div>
+      </div>
+
+      <div class="panel" id="usersMapPanel">
+        <div class="panel-head"><h3>用户映射</h3><span class="hint" id="usersMapHint">仅管理员可见</span></div>
+        <div id="usersMapList" class="kv"><div class="skel-list"><i class="skel"></i><i class="skel"></i></div></div>
+        <div id="usersMapEdit" class="hidden">
+          <p class="um-who">编辑：<b id="umUserTitle">—</b></p>
+          <label>数据根目录 <input id="umRoot" readonly placeholder="点下面「授权目录」选择" autocomplete="off"></label>
+          <div class="actions" style="margin:6px 0 10px">
+            <button id="umPick" class="ghost">授权目录</button>
+            <span class="hint" id="umRootState">只能通过飞牛目录授权选择，不能手填</span>
+          </div>
+          <div class="switch-line">
+            <label class="switch"><input type="checkbox" id="umMigrate"><span></span><b id="umMigrateLabel">不迁移</b></label>
+            <span class="switch-tip">把旧账号层目录里的数据挪到新数据根</span>
+          </div>
+          <div class="actions">
+            <button id="umSave" class="primary">保存</button>
+            <button id="umUnbind" class="danger hidden">解绑小米账号</button>
+            <button id="umCancel" class="ghost">取消</button>
+          </div>
+        </div>
+        <!-- 2026-12-26 停用：界面不再提供「系统指令」按钮，只显示共享状态。
+             注意（纠正）：系统 share-management 并不会为应用数据目录自动写
+             <uid>.share.conf，[XiaomiStorage] 段需管理员 sudo 追加一次。
+             生成指令的函数 umSnippet()/showUsersMapSnippet() 保留未删，回滚删注释即可。 -->
+        <!--
+        <div id="umSnippet" class="hidden">
+          <p class="note">粘到 NAS 终端执行一次（需 sudo）。应用不写系统 Samba 配置，只读它。</p>
+          <pre id="umSnippetText" class="status-pre" style="max-height:260px;overflow:auto"></pre>
+          <div class="actions">
+            <button id="umSnippetCopy" class="primary">复制</button>
+            <button id="umSnippetClose" class="ghost">关闭</button>
+          </div>
+        </div>
+        -->
+      </div>
+    </section>
+
     <section id="remote" class="page">
       <div class="block-head"><span class="badge">05</span><h2>设备控制</h2><span class="hint">手机投屏与触控 · 局域网直连</span></div>
       <div class="panel" id="remoteFramePanel">
         <div class="panel-head"><h3>手机画面</h3><span class="hint" id="remoteState">状态加载中…</span>
           <div class="actions" style="margin:0"><button id="remoteReload" class="ghost">重新加载画面</button></div>
         </div>
-        <div id="remotePlaceholder" class="empty">在「设置」页开启设备控制后会自动启动，这里显示手机画面</div>
+        <div id="remotePlaceholder" class="empty">设备控制未开启：到「设置 → 广播名称与开关」打开「设备控制」，服务会自动启动，这里显示手机画面。<a class="link-btn" href="#settings">前往设置</a></div>
         <iframe id="remoteFrame" title="设备控制" src="about:blank" hidden></iframe>
         <p class="note">只监听本机 127.0.0.1:18082 并由控制台反代，不额外对外开端口。画面走局域网直连，手机端会显示「正在使用妙享桌面」；到「设置」页关掉设备控制开关即可释放手机侧会话。</p>
       </div>
@@ -136,16 +196,14 @@
         <p class="note">广播名称在「设置」页修改（妙播与文件共享共用）；文件共享广播的开关在「设置」页「广播名称与开关」里。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>文件服务设置</h3><span class="hint">授权目录 · 删除方式</span></div>
-        <div class="panel-head sub"><h3>授权目录</h3><span class="hint" id="fsDirCount"></span>
+        <div class="panel-head"><h3>授权目录</h3><span class="hint" id="fsDirCount"></span>
           <div class="actions" style="margin:0"><button id="fsAddDir" class="ghost">＋ 选择并授权目录</button><button id="fsRefreshDirs" class="ghost">刷新</button></div>
         </div>
-        <div id="fsDirList" class="filelist">
-          <div class="empty">正在读取授权目录…</div>
-        </div>
+        <div id="fsDirList" class="filelist"><div class="skel-list"><i class="skel"></i><i class="skel"></i><i class="skel"></i></div></div>
         <p class="note">点「选择并授权目录」会调起飞牛原生目录选择器，选完自动授权并投影到每台设备目录；删除授权可用右侧按钮，或在 fnOS「应用设置」里操作。</p>
-        <hr class="panel-sep">
-        <div class="panel-head sub"><h3>删除文件方式</h3><span class="hint">默认放回收站</span></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>删除文件方式</h3><span class="hint">默认放回收站</span></div>
         <label>手机文件管理器删除文件 / 文件夹时
           <select id="deleteMode">
             <option value="system">放到系统回收站（默认，可在文件管理器「回收站」里还原）</option>
@@ -200,7 +258,13 @@
     </section>
     <section id="backup" class="page">
       <div class="block-head"><span class="badge">04</span><h2>备份信息</h2><span class="hint">手机备份监控 · 批次查看与维护</span></div>
-      <div class="panel">
+      <nav class="subnav" aria-label="页面内导航">
+        <a href="#bkpCapPanel">存储空间</a>
+        <a href="#bkpDevPanel">已备份的设备</a>
+        <a href="#bkpTrashPanel">回收站</a>
+        <a href="#bkpAdvPanel">高级与维护</a>
+      </nav>
+      <div class="panel" id="bkpCapPanel">
         <div class="panel-head"><h3>存储空间</h3><span class="hint" id="bkpRecvHint">读取中…</span></div>
         <div class="bkp-cap-heading"><span id="bkpDiskFree">可用 —</span></div>
         <div class="bkp-cap-figure"><b id="bkpTotalSize">—</b><span id="bkpDevCount">…</span></div>
@@ -219,24 +283,27 @@
         </dl>
         <div class="notice amber" id="bkpNotice" hidden></div>
       </div>
-      <div class="panel">
+      <div class="panel" id="bkpDevPanel">
         <div class="panel-head"><h3>已备份的设备</h3>
           <div class="actions" style="margin:0"><button id="bkpRefresh" class="ghost">刷新</button></div>
         </div>
+        <!-- 2026-12-26 注释：备份只显示当前 fnOS 用户自己的账号，不再提供切换 -->
+        <!--
         <label>账号
           <select id="bkpAccountSelect"></select>
         </label>
-        <div id="bkpDeviceGrid" class="bkp-devices"><div class="empty">正在读取备份信息…</div></div>
+        -->
+        <div id="bkpDeviceGrid" class="bkp-devices"><div class="skel-list"><i class="skel"></i><i class="skel"></i></div></div>
         <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。账号管理与云端注册在「文件管理」页。</p>
       </div>
-      <div class="panel">
+      <div class="panel" id="bkpTrashPanel">
         <div class="panel-head"><h3>回收站</h3><span class="hint" id="bkpTrashScope"></span>
           <div class="actions" style="margin:0"><button id="bkpTrashRefresh" class="ghost">刷新</button></div>
         </div>
-        <div id="bkpTrashList" class="bkp-trash"><div class="empty">正在读取回收站…</div></div>
+        <div id="bkpTrashList" class="bkp-trash"><div class="skel-list"><i class="skel"></i><i class="skel"></i></div></div>
         <p class="note">只显示当前备份账号的回收站，位于各设备目录下的 <code>.guicang-trash/</code>（与澎湃备份同名同结构）。默认保留 7 天，过期自动清理。</p>
       </div>
-      <details class="bkp-adv">
+      <details class="bkp-adv" id="bkpAdvPanel">
         <summary>高级与维护 <span class="hint">备份设置 · 日志</span></summary>
       <div class="panel">
         <div class="panel-head"><h3>备份设置</h3><span class="hint">定时维护 · 保留份数 · 存放路径 · 跨设备恢复</span></div>
@@ -299,7 +366,7 @@
       </div>
     </div>
     <section id="settings" class="page">
-      <div class="block-head"><span class="badge">06</span><h2>设置</h2><span class="hint">多数设置保存后立即生效</span></div>
+      <div class="block-head"><span class="badge">07</span><h2>设置</h2><span class="hint">多数设置保存后立即生效</span></div>
       <div class="panel" id="accountPanel">
         <div class="panel-head"><h3>小米账号</h3><span class="hint" id="accountHint">状态加载中…</span></div>
         <div id="accountStatus" class="kv">状态加载中…</div>
@@ -313,36 +380,16 @@
           <button id="accountLogin" class="primary">扫码登录</button>
           <button id="accountLogout" class="ghost">退出登录</button>
         </div>
-        <p class="note">登录凭据只写入本应用数据目录；退出会清除 session 与证书。设备发现依赖同一个小米账号。</p>
+        <p class="note">登录凭据只写入本应用数据目录；退出会清除 session 与证书。设备发现依赖同一个小米账号。本机的小米账号全机共用一份登录：谁登录，本机当前账号就切成谁的（各账号会话会留档，可切回）。</p>
       </div>
-      <div class="panel" id="usersMapPanel">
-        <div class="panel-head"><h3>用户映射</h3><span class="hint" id="usersMapHint">仅管理员可见</span></div>
-        <p class="note">每个 fnOS 用户对应一个小米账号和一套数据目录。SMB 共享与密码请在系统里配好后填到这里，应用只读不写。</p>
-        <div id="usersMapList" class="kv"><div class="empty">读取中…</div></div>
-        <div id="usersMapEdit" class="hidden">
-          <label>fnOS 用户 <input id="umUser" readonly></label>
-          <label>数据根目录（该用户的数据落在这里） <input id="umRoot" placeholder="/vol2/1000/hyper" autocomplete="off"></label>
-          <label>SMB 用户名 <input id="umSmbUser" placeholder="mike" autocomplete="off"></label>
-          <label>SMB 密码 <input id="umSmbPass" type="password" placeholder="留空表示不修改" autocomplete="new-password"></label>
-          <div class="switch-line">
-            <label class="switch"><input type="checkbox" id="umMigrate"><span></span><b id="umMigrateLabel">不迁移</b></label>
-            <span class="switch-tip">迁移 · 把现有账号层目录里的数据挪到新数据根（同卷秒级，目标非空会中止）</span>
-          </div>
-          <div class="actions">
-            <button id="umSave" class="primary">保存</button>
-            <button id="umUnbind" class="danger hidden">解绑小米账号</button>
-            <button id="umCancel" class="ghost">取消</button>
-          </div>
-        </div>
-        <div id="umSnippet" class="hidden">
-          <p class="note">把下面这段粘到 NAS 终端执行一次（需要 sudo）。应用自己不写系统 Samba 配置，只读它 —— 这样才保得住上架资格。</p>
-          <pre id="umSnippetText" class="status-pre" style="max-height:300px;overflow:auto"></pre>
-          <div class="actions">
-            <button id="umSnippetCopy" class="primary">复制指令</button>
-            <button id="umSnippetClose" class="ghost">关闭</button>
-          </div>
-        </div>
+      <div class="panel" id="mySmbPanel">
+        <div class="panel-head"><h3>我的 SMB 密码</h3><span class="hint" id="mySmbHint">读取中…</span></div>
+        <div id="mySmbStatus" class="kv">读取中…</div>
+        <label>密码 <input id="mySmbPass" type="password" placeholder="你这个 fnOS 用户的 SMB 密码" autocomplete="new-password"></label>
+        <div class="actions"><button id="mySmbSave" class="primary">保存并验证</button></div>
+        <p class="note">Samba 密码与 fnOS 登录密码是两套（系统默认相同，可不同），只有你自己能改；改过系统密码后要重填一次。没填之前手机连不上本机，填完会当场验证一次。</p>
       </div>
+
       <div class="panel">
         <div class="panel-head"><h3>广播名称与开关</h3><span class="hint">妙播与文件共享共用同一个名字</span></div>
         <label>设备名称（手机投音与文件管理器看到的是同一个）
@@ -421,6 +468,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261226j"></script>
+<script type="module" src="app.js?v=20261227m"></script>
 </body>
 </html>

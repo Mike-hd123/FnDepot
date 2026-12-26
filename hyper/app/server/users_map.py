@@ -1,11 +1,21 @@
 """fnOS 用户 ↔ 小米账号映射 + 只读系统 SMB 共享配置。
 
-为什么这么设计（别改成应用去写 SMB 配置）：
+为什么这么设计（别改成应用去写**系统** SMB 配置）：
 - fnOS 的 smbd 按 `include = /etc/samba/users/%Y.share.conf` 加载共享，`%Y` 是**连接账号的 uid**。
   所以每个 fnOS 用户只要有自己的 share.conf，SMB 层就天然隔离。
-- 这份配置由管理员手工维护（建共享 + smbpasswd），应用**只读**（644 可读，不需要 root）。
+- 系统那些文件（/etc/samba/**）由管理员与 fnOS 维护，应用**只读**（644 可读，不需要 root）。
 - 应用一旦自己写 Samba 配置就得 run-as=root，而官方明确「配置 run-as=root 的应用不能上架」。
   只读方案既保住上架资格，又能拿到共享名和路径。
+
+共享段怎么放（2026-12-26 定稿，实测过）：
+- 共享名固定 `XiaomiStorage`，小米生态按名字接入，不能改。
+- 每个 fnOS 用户一个段，落在应用自己的 `shares/<uid>.conf`（属主 mike-hyper，随时可写）。
+- 由 `smb-xiaomi.conf` 里的一行 `include = .../shares/%Y.conf` 挂进 samba 的 include 链；
+  这个文件属主也是应用，所以**整条链都不需要 root**。
+- samba 在**每次连接时**展开 `%Y` 并重读这些文件（隔离实例实测：守护启动时展开成 0.conf，
+  连接时展开成 1000.conf），所以改完立即生效，不需要 `smbcontrol reload-config`。
+- 没配置（没有数据根）的用户**不生成文件** → 他的共享名根本不存在 → 手机端看不到，
+  正好对上「没配置之前功能不可用」。
 
 映射表规则（用户拍板）：
 - 首次登录自动建立绑定，不预设。
@@ -15,14 +25,30 @@
 
 import json
 import os
+import pwd
 import re
 import time
 
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 MAP_FILE = os.path.join(VAR_DIR, "users-map.json")
 SMB_USERS_DIR = os.environ.get("MH_SMB_USERS_DIR", "/etc/samba/users")
+# 全局自定义段：`/etc/samba/smb.conf` 里 include 顺序是
+#   include = /etc/samba/smb.custom.conf      ← 先
+#   include = /etc/samba/users/%Y.share.conf  ← 后
+# samba 同名 section 取第一个，所以这里的段优先，而且**不会被 share_service 重写**
+# （实测：加探测段→重启→仍在）。[XiaomiStorage] 就放在这里。
+SMB_CUSTOM_CONF = os.environ.get("MH_SMB_CUSTOM_CONF", "/etc/samba/smb.custom.conf")
 
-# 我们自己的共享名。管理员按这个名字给每个用户配 share.conf。
+# 应用自己维护的 include 文件（属主 mike-hyper，应用可写，不需要 root）：
+#   /etc/samba/smb.custom.conf:  include = <VAR_DIR>/smb-xiaomi.conf   （安装回调写一次）
+#   <VAR_DIR>/smb-xiaomi.conf:   include = <VAR_DIR>/shares/%Y.conf    （应用自己写）
+#   <VAR_DIR>/shares/<uid>.conf: 该用户自己的 [XiaomiStorage] 段      （应用自己写）
+SHARES_DIR = os.environ.get("MH_SMB_SHARES_DIR", os.path.join(VAR_DIR, "shares"))
+INCLUDE_FILE = os.path.join(VAR_DIR, "smb-xiaomi.conf")
+
+# 我们自己的共享名。共享名固定 XiaomiStorage（手机端只认这个名字，改不动）。
+# 注意：系统 `/etc/samba/users/<uid>.share.conf` 由 share_service 每次重建整份重写，
+# 所以我们的段**不能**放那里；放应用自己的 shares/<uid>.conf，再 include 进来。
 HYPER_SHARE = "XiaomiStorage"
 
 
@@ -128,7 +154,7 @@ def set_smb(uid, user, password, share=HYPER_SHARE):
     users = load_map()
     row = users.get(uid) or {}
     row["smb"] = {"user": str(user or ""), "password": str(password or ""),
-                  "share": str(share or HYPER_SHARE)}
+                  "share": HYPER_SHARE}
     users[uid] = row
     save_map(users)
     return True, ""
@@ -156,7 +182,9 @@ def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE
         row["smb"] = {
             "user": str(user if user is not None else cur.get("user") or ""),
             "password": str(password if password is not None else cur.get("password") or ""),
-            "share": str(share or cur.get("share") or HYPER_SHARE),
+            # 共享名固定为系统管理的那个，不从历史值继承（老值是手工段的名字，
+            # 系统重建时会被抹掉，留着只会把错名写回 lyra-storage.json）。
+            "share": HYPER_SHARE,
         }
     users[uid] = row
     save_map(users)
@@ -193,6 +221,73 @@ def import_legacy_storage(storage_json):
         return None
     ok, _ = set_smb(uid, data.get("user"), data.get("password"), data.get("share"))
     return uid if ok else None
+
+
+def bind_account(account_key, uid, username="", tail=""):
+    """管理员手动把某个小米账号绑到指定 fnOS 用户（账号 → 用户 方向）。
+
+    和 bind(uid, ...) 的区别：那个是「这个用户第一次扫码时认领账号」，
+    这个是管理员在界面上指定「这个账号归哪个用户」，方向相反。
+    两边都查，避免一个账号挂两个用户、或一个用户挂两个账号。
+    """
+    key, uid = str(account_key or ""), str(uid or "")
+    if not key or not uid:
+        return False, "缺少小米账号标识或 fnOS 用户"
+    users = load_map()
+    owner = ""
+    for u, row in users.items():
+        xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+        if xi.get("accountKey") == key:
+            owner = u
+            break
+    if owner and owner != uid:
+        return False, "该小米账号已绑定 %s，请先在那里解绑" % (users[owner].get("username") or owner)
+    row = users.get(uid) or {"username": username}
+    xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+    bound = str(xi.get("accountKey") or "")
+    if bound and bound != key:
+        return False, "该用户已绑定别的小米账号（尾号 %s），请先解绑" % (xi.get("tail") or "?")
+    if bound == key:
+        return True, ""
+    if username:
+        row["username"] = username
+    row["xiaomi"] = {"accountKey": key, "tail": str(tail or ""), "boundAt": _now()}
+    users[uid] = row
+    save_map(users)
+    return True, ""
+
+
+def unbind_account(account_key):
+    """按小米账号解绑（不是按 uid）。返回被解绑的 uid，没绑返回空串。"""
+    key = str(account_key or "")
+    if not key:
+        return ""
+    users = load_map()
+    hit = ""
+    for uid, row in users.items():
+        xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+        if xi.get("accountKey") == key:
+            row.pop("xiaomi", None)
+            users[uid] = row
+            hit = uid
+            break
+    if hit:
+        save_map(users)
+    return hit
+
+
+def account_bindings():
+    """小米账号 key → 它绑在哪个 fnOS 用户上（给管理界面用）。"""
+    out = {}
+    for uid, row in load_map().items():
+        xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+        key = str(xi.get("accountKey") or "")
+        if key:
+            out[key] = {"uid": uid, "username": row.get("username", ""),
+                        "tail": xi.get("tail", ""),
+                        "boundAt": _stamp(xi.get("boundAt")),
+                        "dataRoot": str(row.get("dataRoot") or "")}
+    return out
 
 
 def unbind(uid):
@@ -232,30 +327,73 @@ def smb_shares(uid):
 
     文件不存在 / 无权限 → 返回空列表，调用方按「未配置」处理。
     """
-    path = os.path.join(SMB_USERS_DIR, "%s.share.conf" % str(uid or ""))
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except OSError:
-        return []
-    rows = []
-    for sec in _parse_share_conf(text):
-        keys = sec["keys"]
-        if keys.get("available", "yes").lower() == "no":
+    # custom.conf 是全局段（优先，且系统不重写）；<uid>.share.conf 是该用户专属。
+    # 两个文件合并，同名段以 custom.conf 为准（与 samba 的 include 顺序一致）。
+    #
+    # custom.conf 里现在只放一行 `include = <appdata>/smb-xiaomi.conf`（安装/配置回调写的），
+    # 真正的 [XiaomiStorage] 段在那个文件里。所以必须跟进 include 链，否则读不到共享。
+    def _expand(target):
+        # 应用自己的 include 链里带 %Y（samba 连接时展开成 uid）—— 读文件时得自己替换，
+        # 否则会去开一个叫 %Y.conf 的字面文件，永远读不到共享段。
+        out = target.replace("%Y", str(uid or "")).replace("%U", str(uid or ""))
+        return out
+
+    def _read(p, depth=0):
+        try:
+            with open(_expand(p), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return ""
+        if depth >= 3:            # 防 include 环
+            return text
+        extra = []
+        for line in text.splitlines():
+            m = re.match(r"^\s*include\s*=\s*(.+?)\s*$", line)
+            if not m:
+                continue
+            target = m.group(1).strip()
+            if not target.startswith("/") or target == "registry":
+                continue          # 相对路径/registry 一律不跟
+            extra.append(_read(target, depth + 1))
+        return text + "\n" + "\n".join(extra) if extra else text
+
+    def _rows_from(text):
+        out = []
+        for sec in _parse_share_conf(text):
+            if sec["name"].lower() == "global":
+                continue          # [global] 不是共享，别混进列表
+            keys = sec["keys"]
+            if keys.get("available", "yes").lower() == "no":
+                continue
+            # read only 优先；没写就看 writeable（samba 两个拼写都认）
+            ro = keys.get("read only")
+            if ro is not None:
+                read_only = ro.lower() in ("yes", "true", "1")
+            else:
+                wr = keys.get("writeable", keys.get("writable", "yes")).lower()
+                read_only = wr in ("no", "false", "0")
+            # path 里可能带 %Y（fnOS 给 samba 打的扩展 = 连接账号的 uid）。
+            # 前端要看到「这个用户实际落在哪」，所以替换成本次查询的 uid。
+            raw_path = keys.get("path", "")
+            shown_path = raw_path.replace("%Y", str(uid or "")).replace("%U", "") if raw_path else ""
+            out.append({
+                "name": sec["name"],
+                "path": shown_path,
+                "pathRaw": raw_path,
+                "validUsers": keys.get("valid users", ""),
+                "readOnly": read_only,
+            })
+        return out
+
+    # 顺序与 samba 的 include 一致：custom.conf 先、<uid>.share.conf 后；
+    # 同名 section 取第一个（custom 胜），后面的丢弃。
+    rows, seen = [], set()
+    for row in (_rows_from(_read(SMB_CUSTOM_CONF))
+                + _rows_from(_read(os.path.join(SMB_USERS_DIR, "%s.share.conf" % str(uid or ""))))):
+        if row["name"] in seen:
             continue
-        # read only 优先；没写就看 writeable（samba 两个拼写都认）
-        ro = keys.get("read only")
-        if ro is not None:
-            read_only = ro.lower() in ("yes", "true", "1")
-        else:
-            wr = keys.get("writeable", keys.get("writable", "yes")).lower()
-            read_only = wr in ("no", "false", "0")
-        rows.append({
-            "name": sec["name"],
-            "path": keys.get("path", ""),
-            "validUsers": keys.get("valid users", ""),
-            "readOnly": read_only,
-        })
+        seen.add(row["name"])
+        rows.append(row)
     return rows
 
 
@@ -288,3 +426,186 @@ def view(uid=None):
             "dataRoot": str(row.get("dataRoot") or ""),
         })
     return out
+
+
+def fnos_users():
+    """可作为数据归属的 fnOS 用户 = 有 /vol<N>/<uid> 目录的那些。
+
+    不能用 os.listdir("/vol2")：/vol1 和 /vol2 是 d--------- root:root（700），
+    应用身份列不出目录（实测 Permission denied）。但 /vol<N>/<uid> 本身可以直接
+    stat（isdir 返回 True），所以改成遍历 /etc/passwd 再逐个试。
+
+    这个判据也自动排除应用账号：mike-hyper(887)、pengpai.yueqihe(893)、
+    Harness(905)、wechat-on-cloud(919) 都没有 /vol<N>/<uid>，真实用户 mike(1000)
+    有 /vol1/1000 和 /vol2/1000。
+    """
+    out = []
+    try:
+        with open("/etc/passwd", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split(":")
+                if len(parts) < 7 or not parts[2].isdigit():
+                    continue
+                name, uid = parts[0], parts[2]
+                n = int(uid)
+                if n < 1000 or n >= 60000:      # 排除系统账号与 libvirt-qemu(64055)
+                    continue
+                vols = [v for v in ("vol1", "vol2", "vol3", "vol4")
+                        if os.path.isdir(os.path.join("/" + v, uid))]
+                if not vols:
+                    continue                    # 没有数据目录 = 应用账号，不给绑
+                out.append({"uid": uid, "username": name, "volumes": vols})
+    except OSError:
+        pass
+    return sorted(out, key=lambda x: int(x["uid"]))
+
+# ── 每用户共享段（2026-12-26 方案 D）──────────────────────────────────────
+# 一个 fnOS 用户一个文件，共享名固定 XiaomiStorage（小米生态按名字接入）。
+# 只有配了数据根的用户才生成 —— 没配置 = 没有共享 = 手机端看不到。
+
+SHARE_BODY = """\
+# 由澎湃互联按 fnOS 用户生成，请勿手改（应用会覆盖）。
+# 共享名固定 XiaomiStorage：小米生态（文件管理器 / 手机备份）按名字接入，改名即失效。
+# 该用户：{user}（uid {uid}）
+[{share}]
+\tpath = {path}
+\tvalid users = {user}
+\tbrowseable = yes
+\tavailable = yes
+\twriteable = yes
+\thide special files = yes
+\thide unreadable = yes
+\toplocks = yes
+\tforce user = {force_user}
+\tcreate mask = 0660
+\tdirectory mask = 0770
+\tvfs objects = full_audit trim recycle
+\trecycle:repository = .recycle/%U
+\trecycle:keeptree = yes
+\trecycle:versions = yes
+\trecycle:touch = no
+\trecycle:maxsize = 0
+\trecycle:exclude = *.tmp,*.temp
+\tveto files = /.pengpai-backup-managed/.guicang-managed/.guicang-restore/.guicang-trash/.recycle/
+"""
+
+INCLUDE_BODY = """\
+# 由 cmd/install_callback / config_callback 生成；属主 mike-hyper，应用可改。
+# 每个 fnOS 用户一个共享段，放在 shares/<uid>.conf；%Y = 连接账号的 uid，
+# samba 在每次连接时展开并重读，所以应用改完立即生效、不需要 reload。
+include = {shares}/%Y.conf
+"""
+
+
+def _force_user():
+    """共享段里 force user 用谁：默认就是应用自己的运行身份（mike-hyper）。"""
+    env = os.environ.get("MH_SMB_FORCE_USER")
+    if env:
+        return env
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (KeyError, OSError):
+        return "mike-hyper"
+
+
+def share_path(uid):
+    """该用户的共享路径：配了数据根就用它，否则返回空串（= 不生成共享）。"""
+    return str(data_root(uid) or "").rstrip("/")
+
+
+def share_file(uid):
+    return os.path.join(SHARES_DIR, "%s.conf" % str(uid or ""))
+
+
+def include_line():
+    return "include = %s/%%Y.conf" % SHARES_DIR
+
+
+def sync_share(uid):
+    """按映射表生成/删除某个 fnOS 用户的共享段。
+
+    返回 (ok, reason)：
+      ok=True  → 已生成（或已按「未配置」删除）
+      ok=False → 写失败（原因给前端）
+    """
+    uid = str(uid or "")
+    if not uid:
+        return False, "缺少 uid"
+    row = get(uid) or {}
+    user = str(row.get("username") or "")
+    path = share_path(uid)
+    target = share_file(uid)
+    if not user or not path:
+        # 没配置（没有数据根 / 没有用户名）→ 不提供共享，顺手清掉旧文件
+        try:
+            os.remove(target)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return False, "清理旧共享段失败：%s" % exc
+        return True, "未配置数据根，不提供 %s 共享" % HYPER_SHARE
+    try:
+        os.makedirs(SHARES_DIR, exist_ok=True)
+        body = SHARE_BODY.format(share=HYPER_SHARE, path=path, user=user,
+                                 uid=uid, force_user=_force_user())
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except OSError as exc:
+        return False, "写共享段失败：%s" % exc
+    return True, ""
+
+
+def sync_all_shares():
+    """启动对账：按映射表重生成所有共享段，并删掉没有对应配置的残留文件。"""
+    out = {"written": [], "removed": [], "errors": []}
+    wanted = set()
+    for row in view():
+        uid = str(row.get("uid") or "")
+        ok, reason = sync_share(uid)
+        if ok:
+            if share_path(uid):
+                wanted.add(os.path.basename(share_file(uid)))
+            else:
+                out["removed"].append(uid)
+        else:
+            out["errors"].append("%s: %s" % (uid, reason))
+    try:
+        for name in os.listdir(SHARES_DIR):
+            if not name.endswith(".conf") or name in wanted:
+                continue
+            try:
+                os.remove(os.path.join(SHARES_DIR, name))
+                out["removed"].append(name[:-5])
+            except OSError:
+                pass
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        out["errors"].append("扫描 shares 目录失败：%s" % exc)
+    out["written"] = sorted(wanted)
+    return out
+
+
+def ensure_include():
+    """确保 smb-xiaomi.conf 里那行 include 在（应用可写，不需要 root）。"""
+    want = include_line()
+    try:
+        text = open(INCLUDE_FILE, encoding="utf-8", errors="replace").read()
+    except OSError:
+        text = ""
+    if want in text:
+        return True, ""
+    body = INCLUDE_BODY.format(shares=SHARES_DIR)
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        tmp = INCLUDE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, INCLUDE_FILE)
+    except OSError as exc:
+        return False, "写 %s 失败：%s" % (INCLUDE_FILE, exc)
+    return True, "已写入 include 行"
