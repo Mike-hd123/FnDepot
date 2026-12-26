@@ -164,9 +164,27 @@ def scan():
     return {"ok": True, "items": merged}
 
 
-def status():
+def _row_belongs(row, container):
+    """这条接收记录的数据是不是落在这个用户的容器里（按设备目录实际存在判断）。"""
+    dev = str(row.get("device") or "")
+    if not dev or not container:
+        return False
+    folder = str(row.get("account") or "")
+    base = os.path.join(container, folder) if folder else container
+    for sub in ("device", os.path.join("backups", "device"),
+                os.path.join("guicang-devices"), os.path.join("backups", "guicang-devices")):
+        if os.path.isdir(os.path.join(base, sub, dev)):
+            return True
+    return False
+
+
+def status(uid=""):
     cfg = bi._read_json(bi.OWN_STATE_JSON) or {}
     rows = [r for r in (cfg.get("receptions") or []) if isinstance(r, dict)]
+    # 多用户：receptions[] 是全局表，不过滤会显示别人账号的设备与批次。
+    if uid:
+        container = bi._container_dir()
+        rows = [r for r in rows if _row_belongs(r, container)]
     rows.sort(key=lambda r: int(r.get("finished_at") or r.get("first_seen") or 0), reverse=True)
     active = [r for r in rows if r.get("phase") == "receiving"]
     return {"active": active[0] if active else None,

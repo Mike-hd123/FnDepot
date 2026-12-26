@@ -4,9 +4,14 @@ import { TrimApp } from './trim-sdk.js';
 const $ = (s) => document.querySelector(s);
 const API_BASE = location.pathname.startsWith('/app/mike-hyper') ? '/app/mike-hyper' : '';
 // 普通用户也能做的写操作，跟后端 Handler._POST_USER_ALLOWED 保持一致
-const USER_POST_ALLOWED = ['/api/send', '/api/refresh', '/api/ping', '/api/backup/verify',
+// 普通用户可以发的 POST。注意这里漏一个接口，前端会**直接返回**
+// 「仅管理员可执行此操作」而不发请求（后端日志里什么都看不到，极难排查）——
+// /api/fileshare/claim 就踩过这个坑：授权完回填被前端拦掉，看着像系统不让普通用户授权。
+const USER_POST_ALLOWED = ['/api/backup/verify',
                            '/api/account/qr', '/api/account/logout',   // 登录自己的小米账号
-                           '/api/my-smb'];   // 填自己的 Samba 密码（每个用户一份）
+                           '/api/my-smb',        // 填自己的 Samba 密码（每个用户一份）
+                           '/api/fileshare/claim',   // 授权完回填数据根
+                           '/api/diag/client'];      // 授权失败时回传宿主原文
 const api = async (p, opt) => {
   const method = String((opt && opt.method) || 'GET').toUpperCase();
   if (method !== 'GET' && me.loaded && !me.admin &&
@@ -109,6 +114,9 @@ function showPage(name) {
   if (!document.getElementById(name)) name = 'transfer';
   // 用户管理（跨用户视图）只给管理员，普通用户既看不到入口也进不来
   if (name === 'users' && me.loaded && !me.admin) name = 'transfer';
+  // 互传 / 妙播暂时只给管理员（用的是本机当前那个小米账号的会话，不按 fnOS 用户分），
+  // 普通用户 hash 直达也进不来，落到文件管理。
+  if ((name === 'transfer' || name === 'mixplay') && me.loaded && !me.admin) name = 'fileshare';
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
   document.querySelectorAll('.nav').forEach((x) => x.setAttribute('aria-current', x.dataset.page === name ? 'page' : 'false'));
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
@@ -275,11 +283,15 @@ function renderChips() {
       `<span class="svc-state">${on ? '运行中' : '未运行'}</span>` +
     `</a>`;
   // 顺序跟侧边栏一致：互传 → 妙播 → 文件 → 控制
-  $('#serviceChips').innerHTML =
-    cell('hc', '互传', hcOn, 'transfer') +
-    cell('mix', '妙播', !!(s.mixplay && s.mixplay.running), 'mixplay') +
-    cell('fs', '文件', FS_CHIP_ON, 'fileshare') +
-    cell('remote', '控制', !!(s.remote && s.remote.running), 'remote');
+  // 互传 / 妙播 / 控制 暂时只给管理员；普通用户只看到「文件」这一个入口
+  const chips = [];
+  if (me && me.admin) {
+    chips.push(cell('hc', '互传', hcOn, 'transfer'));
+    chips.push(cell('mix', '妙播', !!(s.mixplay && s.mixplay.running), 'mixplay'));
+  }
+  chips.push(cell('fs', '文件', FS_CHIP_ON, 'fileshare'));
+  if (me && me.admin) chips.push(cell('remote', '控制', !!(s.remote && s.remote.running), 'remote'));
+  $('#serviceChips').innerHTML = chips.join('');
 }
 
 async function loadStatus() {
@@ -1091,6 +1103,18 @@ async function applyPickedDir(path) {
   return ok;
 }
 
+// 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
+// 不落一条日志的话事后完全无法判断卡在哪一层。
+const APP_VERSION = '20261227r';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+function reportClientError(tag, msg, extra) {
+  try {
+    api('/api/diag/client', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tag: String(tag || ''), msg: String(msg || ''), extra: String(extra || '') }),
+    }).catch(() => {});
+  } catch (_) {}
+}
+
 // 授权目录。飞牛宿主的「授权」有两套语义（2026-12-26 查宿主前端核实，
 // /usr/trim/www/assets/index-ChoLSUiy.js）：
 //   pickSharedFile / authorizeSharedFile → addAppAuthorizationFolder（应用级）
@@ -1110,16 +1134,34 @@ async function pickAndAuthorizeSharedDir(title) {
     creatable: true,
     title: title || '选择接收目录并授权给澎湃互联',
   };
-  if (!(me && me.admin) && typeof app.pickUserFile === 'function') {
-    const mine = await app.pickUserFile(opts);      // 宿主内部已完成授权
+  const isAdmin = !!(me && me.admin);
+  // 排障打点：这条链失败时后端收不到请求，只能靠前端把每一层的返回值送回来。
+  reportClientError('pick/enter', 'admin=' + isAdmin,
+    'v=' + APP_VERSION + ' pickUserFile=' + (typeof app.pickUserFile) +
+    ' pickFile=' + (typeof app.pickFile) + ' authorizeSharedFile=' + (typeof app.authorizeSharedFile));
+  if (!isAdmin && typeof app.pickUserFile === 'function') {
+    let mine;
+    try {
+      mine = await app.pickUserFile(opts);          // 宿主内部已完成授权
+    } catch (e) {
+      reportClientError('pickUserFile/throw', String((e && e.message) || e), 'v=' + APP_VERSION);
+      throw e;
+    }
+    reportClientError('pickUserFile/ret', JSON.stringify(mine == null ? null : mine).slice(0, 300),
+      'v=' + APP_VERSION);
     const minePaths = normalizeAuthPaths(mine);
+    if (!minePaths.length) reportClientError('pickUserFile/empty', '返回里没有路径', 'v=' + APP_VERSION);
     return minePaths.length ? minePaths[0] : null;
   }
   const picked = await app.pickFile(opts);
+  reportClientError('pickFile/ret', JSON.stringify(picked == null ? null : picked).slice(0, 300),
+    'v=' + APP_VERSION);
   const paths = normalizeAuthPaths(picked);
   if (!paths.length) return null;
   const path = paths[0];
   const resp = await app.authorizeSharedFile(path);
+  reportClientError('authorizeSharedFile/ret', JSON.stringify(resp == null ? null : resp).slice(0, 300),
+    'path=' + path + ' v=' + APP_VERSION);
   if (resp && typeof resp.code === 'number' && resp.code !== 0) {
     throw new Error(resp.msg || ('授权失败，宿主返回错误码 ' + resp.code));
   }
@@ -1138,6 +1180,7 @@ $('#pickReceiveDir').addEventListener('click', async () => {
     await applyPickedDir(path);
   } catch (e) {
     const msg = String((e && e.message) || e);
+    reportClientError('pickReceiveDir', msg, 'v=' + APP_VERSION);
     setAuthStatus('目录选择失败：' + msg + '。可手填绝对路径作为兜底。', true);
     toast('目录选择失败：' + msg, true);
   }
@@ -1564,6 +1607,16 @@ async function loadFileShare() {
     list.innerHTML = '<div class="empty">' + esc(r.reason || '读取授权目录失败') + '</div>';
     return;
   }
+  // 数据目录：授权进来的那个就是备份根（备份设置全局一份、不按用户分）；
+  // 还没授权时告诉他默认位置就是这个 fnOS 用户自己的文件夹。
+  const rootHint = document.getElementById('fsRootHint');
+  if (rootHint) {
+    const dr = String(r.data_root || '').trim();
+    const df = String(r.default_root || '').trim();
+    rootHint.textContent = dr
+      ? ('数据目录：' + dr + '（备份、手机浏览、SMB 共享 XiaomiStorage 都用它）')
+      : ('还没授权目录。默认位置：' + (df || '—') + '；点「＋ 选择并授权目录」选它即可，也可以选别的文件夹。');
+  }
   const dirs = r.folders || [];
   // 互传保存目录常驻列表第一位：它是应用自己的接收目录，不能在这里取消授权
   const recv = String(r.receive_dir || '').trim();
@@ -1602,13 +1655,19 @@ $('#fsAddDir') && $('#fsAddDir').addEventListener('click', async () => {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path }),
     });
-    if (!r || !r.ok) { toast('授权被拒绝：' + ((r && r.error) || '未知原因'), true); await loadFileShare(); return; }
+    if (!r || !r.ok) {
+      const why = (r && r.error) || '未知原因';
+      reportClientError('claim 被拒', why, 'path=' + path);
+      toast('授权被拒绝：' + why, true); await loadFileShare(); return;
+    }
     toast('已授权并设为你的数据目录：' + path);
     await loadFileShare();
     await loadBackupInfo();
     loadMySmb().catch(() => {});
   } catch (e) {
-    toast('授权失败：' + String((e && e.message) || e), true);
+    const msg = String((e && e.message) || e);
+    reportClientError('授权目录', msg, 'admin=' + !!(me && me.admin) + ' uid=' + ((me && me.uid) || ''));
+    toast('授权失败：' + msg, true);
   }
 });
 $('#fsRefreshDirs') && $('#fsRefreshDirs').addEventListener('click', () => loadFileShare());
@@ -2303,6 +2362,17 @@ function applyPermissions() {
   if (navUsers) navUsers.classList.toggle('hidden', !admin);
   const secUsers = document.getElementById('users');
   if (secUsers) secUsers.classList.toggle('hidden', !admin);
+  // 互传 / 妙播：非管理员连入口和页面一起藏（后端接口同样 403 兜底）
+  ['transfer', 'mixplay'].forEach((pg) => {
+    const nav = document.querySelector('.nav[data-page="' + pg + '"]');
+    if (nav) nav.classList.toggle('hidden', !admin);
+    const sec = document.getElementById(pg);
+    if (sec) sec.classList.toggle('hidden', !admin);
+  });
+  if (!admin) {
+    const cur = currentPage();
+    if (cur === 'transfer' || cur === 'mixplay') showPage('fileshare');
+  }
   if (!admin && document.getElementById('users') &&
       document.getElementById('users').classList.contains('active')) {
     showPage('transfer');
@@ -2318,6 +2388,8 @@ async function loadWhoami() {
     me.loaded = true;   // 读不到就当普通用户，宁可少给权限
   }
   applyPermissions();
+  try { reportClientError('page-load', 'v=' + APP_VERSION,
+    'admin=' + !!me.admin + ' uid=' + (me.uid || '') + ' path=' + location.pathname); } catch (_) {}
   return me;
 }
 
@@ -2685,10 +2757,10 @@ document.getElementById('onboardClose') && document.getElementById('onboardClose
    输入控件上」时才拉，避免打断正在填表或扫码确认的人。
    失败一律静默（下一跳会再试），不弹 toast 轰炸。 */
 const AUTO_REFRESH = [
-  { every: 3000,  fn: () => pollTransfer() },                      // 互传收发进度
+  { every: 3000,  adminOnly: true, fn: () => pollTransfer() },      // 互传收发进度（仅管理员）
   { every: 5000,  fn: () => loadStatus() },                        // 顶部状态胶囊
-  { every: 5000,  pages: ['transfer'],  fn: () => loadDevices() },
-  { every: 5000,  pages: ['transfer'],  fn: () => loadReceived() },
+  { every: 5000,  pages: ['transfer'],  adminOnly: true, fn: () => loadDevices() },
+  { every: 5000,  pages: ['transfer'],  adminOnly: true, fn: () => loadReceived() },
   { every: 10000, pages: ['fileshare'], fn: () => loadFileShare() },
   { every: 10000, pages: ['backup'],    fn: () => loadBackupInfo() },
   { every: 10000, pages: ['settings'],  fn: () => loadAccount() },
@@ -2714,6 +2786,7 @@ function autoRefreshTick() {
   const now = Date.now();
   AUTO_REFRESH.forEach((task, i) => {
     if (task.pages && task.pages.indexOf(page) < 0) return;
+    if (task.adminOnly && me.loaded && !me.admin) return;   // 互传/妙播相关，普通用户不轮询
     if (now - AUTO_NEXT[i] < task.every) return;
     if (focusBusy(page)) return;
     AUTO_NEXT[i] = now;

@@ -1749,6 +1749,22 @@ def backup_accounts_view():
     active = storage_account_folder()
     for x in items:
         x["active"] = bool(active) and x.get("folder") == active
+    if scope:
+        # 本机同一时间只登录一个小米账号（单活）。如果它不属于当前 fnOS 用户，
+        # 就不要把他的 userId / displayName 漏出去，只告诉前端「不是你的账号」。
+        owner_uid = ""
+        try:
+            owner_uid = str((users_map.account_bindings().get(key) or {}).get("uid") or "")
+        except Exception:
+            owner_uid = ""
+        foreign = bool(uid) and owner_uid != scope
+        if foreign:
+            uid, key = "", ""
+        return {"ok": True, "loggedIn": bool(st.get("loggedIn")),
+                "userId": uid, "displayName": "" if foreign else (st.get("displayName") or ""),
+                "accountKey": key, "foreignAccount": foreign,
+                "activeFolder": active, "container": backup_info._container_dir(),
+                "accounts": items}
     return {"ok": True, "loggedIn": bool(st.get("loggedIn")), "userId": uid,
             "displayName": st.get("displayName") or "", "accountKey": key,
             "activeFolder": active, "container": HYPER_CONTAINER,
@@ -2978,6 +2994,18 @@ def list_received(receive_dir=None):
     return out[:500]
 
 
+# 互传 / 妙播暂时只对管理员开放（2026-12-26 用户拍板）。
+# 原因：这两个功能跑在「本机当前登录的那一个小米账号」的会话上，不按 fnOS 用户分，
+# 普通用户打开就等于看到别人账号的设备。前端已经隐藏入口，这里再兜一层接口拦截。
+_ADMIN_ONLY_API_PREFIX = ("/api/devices", "/api/transfers", "/api/ping", "/api/refresh",
+                          "/api/send", "/api/audio", "/api/miplay", "/api/hcsettings")
+
+
+def _admin_only_api(path):
+    return str(path or "").startswith(_ADMIN_ONLY_API_PREFIX)
+
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PengpaiConsole/1.2.0"
 
@@ -3173,6 +3201,13 @@ class Handler(BaseHTTPRequestHandler):
         backup_info.set_scope(self._scope_uid())
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
+        # 互传 / 妙播先只给管理员（2026-12-26 用户拍板）：前端隐藏入口，后端也拦。
+        # 这两个功能用的是「本机当前登录的那一个小米账号」的会话，不按 fnOS 用户分，
+        # 放给普通用户等于让他看到别人账号的设备，先整块收起来。
+        if _admin_only_api(p) and not self.gw.get("admin"):
+            return self._json({"ok": False, "adminOnly": True,
+                               "error": "设备互传与妙播暂时只对管理员开放（当前身份：%s）"
+                                        % (self.gw.get("name") or "未识别")}, 403)
         if self._dispatch_remote():
             return
         # 敏感 GET：小米账号操作、日志正文/下载、账号绑定视图、日志与备份设置。
@@ -3200,6 +3235,10 @@ class Handler(BaseHTTPRequestHandler):
                 "mapped": safe,
                 "smbReady": bool(users_map.smb(uid)) if uid else False,
                 "share": users_map.hyper_share(uid) if uid else None,
+                # 数据目录：用户授权进来的那个（没授权就是空），以及该 uid 的默认位置。
+                # 备份设置是全局一份、不分用户，所以这里只报目录，不带任何 per-uid 设置。
+                "dataRoot": users_map.data_root(uid) if uid else "",
+                "defaultRoot": backup_info.user_container(uid) if uid else "",
             })
         if p == "/api/my-smb":
             uid = str(self.gw.get("uid") or "")
@@ -3371,6 +3410,10 @@ class Handler(BaseHTTPRequestHandler):
             out = {"available": False, "folders": [], "reason": "", "broadcast": {}}
             try:
                 uid = self._scope_uid()
+                # 默认位置 = 该 fnOS 用户自己的文件夹（/vol<N>/<uid>/hyper）；
+                # 用户授权了就以授权目录为准。备份设置本身是全局一份，不按 uid 分。
+                out["default_root"] = backup_info.user_container(uid)
+                out["data_root"] = users_map.data_root(uid)
                 # 文件管理只显示属于本 fnOS 用户的目录（/vol<N>/<uid>/...），
                 # 管理员也一样——不能看到别人的授权目录。
                 def _mine(path):
@@ -3396,7 +3439,11 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return self._json(out)
         if p == "/api/backup/info":
-            return self._json(backup_info.overview())
+            data = backup_info.overview()
+            # 全局设置里的备份根可能指向别的用户目录，只给管理员看
+            if not self.gw.get("admin"):
+                data["configured_path"] = ""
+            return self._json(data)
         if p == "/api/backup/device":
             qs = urllib.parse.parse_qs(parsed.query)
             nm = (qs.get("name") or [""])[0]
@@ -3412,7 +3459,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/backup/records":
             return self._json(backup_info.list_records())
         if p == "/api/backup/reception":
-            return self._json(backup_reception.status())
+            return self._json(backup_reception.status(self._scope_uid()))
         if p == "/api/backup/settings":
             return self._json(backup_info.settings_view())
         if p == "/api/backup/restore-sources":
@@ -3433,7 +3480,7 @@ class Handler(BaseHTTPRequestHandler):
     # 只串一个小米账号），所以普通用户也要能扫码登录 / 退出自己的那份。
     _POST_USER_ALLOWED = ("/api/send", "/api/refresh", "/api/ping", "/api/backup/verify",
                           "/api/my-smb", "/api/account/qr", "/api/account/logout",
-                          "/api/fileshare/claim")
+                          "/api/fileshare/claim", "/api/diag/client")
 
     # 设备级 / 全局配置的写操作：只有本机所有者（uid 1000 的管理员）能改。
     # 数据类操作（备份批次删除/恢复/清理、取消自己目录的授权）仍按管理员放行 ——
@@ -3458,6 +3505,12 @@ class Handler(BaseHTTPRequestHandler):
         self.gw = self._gateway_user()
         backup_info.set_scope(self._scope_uid())
         p = urllib.parse.urlparse(self.path).path
+        # 互传 / 妙播先只给管理员：/api/send、/api/refresh 原来在普通用户白名单里，
+        # 这里先拦，免得绕过界面直接给「别人的设备」发文件。
+        if _admin_only_api(p) and not self.gw.get("admin"):
+            return self._json({"ok": False, "adminOnly": True,
+                               "error": "设备互传与妙播暂时只对管理员开放（当前身份：%s）"
+                                        % (self.gw.get("name") or "未识别")}, 403)
         # 分权：经网关来的非管理员，只放行白名单；本机直连（无网关 header）视作运维通道。
         if p not in self._POST_USER_ALLOWED and self.gw.get("viaGateway") and not self.gw.get("admin"):
             return self._json({
@@ -3885,6 +3938,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "account_scope": ACCOUNT_SCOPE,
                                "message": "账号范围已保存：" + ACCOUNT_SCOPE_LABELS.get(ACCOUNT_SCOPE, ACCOUNT_SCOPE)})
+        if p == "/api/diag/client":
+            # 授权/选择器失败发生在飞牛宿主那一侧，后端收不到请求，只有前端能拿到报错原文。
+            # 这里把它写进 app.log（截断 + 去换行），排障时直接看日志即可。
+            data = self._body_json()
+            tag = str(data.get("tag") or "")[:40]
+            msg = " ".join(str(data.get("msg") or "").split())[:600]
+            extra = " ".join(str(data.get("extra") or "").split())[:300]
+            app_log("warn", "客户端报错[%s] uid=%s user=%s admin=%s: %s%s"
+                    % (tag, self.gw.get("uid") or "-", self.gw.get("name") or "-",
+                       bool(self.gw.get("admin")), msg,
+                       (" | " + extra) if extra else ""))
+            return self._json({"ok": True})
         if p == "/api/fileshare/claim":
             # 用户用飞牛选择器授权完目录后回填。选择器跑在用户自己的会话里，
             # 但为防手滑选了别人的共享，这里再按 uid 校验一次，越界就地撤销。

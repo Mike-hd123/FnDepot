@@ -755,6 +755,133 @@ restore-cross,cleanup,purge,verify}`、`/api/fileshare/revoke`（已加归属校
 
 **前端版本戳**：`?v=20261227j`（本轮 j；上一轮 f）。
 
+### 🐞 「授权还是提示仅管理员」的真凶：前端 api() 白名单（2026-12-26 20:1x）
+
+用户第二次实测仍提示“管理员才行”，而后端日志**一条请求都没有**。真凶不是飞牛宿主，是
+`app.js` 里那份 `USER_POST_ALLOWED`：
+
+```js
+// 改之前
+const USER_POST_ALLOWED = ['/api/send','/api/refresh','/api/ping','/api/backup/verify',
+                           '/api/account/qr','/api/account/logout','/api/my-smb'];
+```
+
+非管理员的 POST 不在名单里时，`api()` **直接 return `{ok:false, error:'仅管理员可执行此操作'}`
+而不发请求** —— 所以宿主选择器明明授权成功了，回填 `/api/fileshare/claim` 被前端自己拦掉，
+用户看到的就是“仅管理员”，后端连日志都没有。踩坑记录里早有这一条，这次又中。
+
+**修法**：名单补 `/api/fileshare/claim`、`/api/diag/client`，同时把已收归管理员的
+`/api/send`、`/api/refresh`、`/api/ping` 移出名单（它们现在后端也 403，留着只会误导）。
+
+**同时加了排障打点**（这类失败后端收不到请求，只能靠前端回传）：
+`reportClientError()` 会往 `POST /api/diag/client` 写日志，打点位置 = 页面加载（带版本号
+`APP_VERSION`）、选择器进门、`pickUserFile` 返回/抛错、`authorizeSharedFile` 返回、claim 被拒。
+
+自测（以 hd123 身份打开页面）：
+
+```
+[WARN] 客户端报错[page-load] uid=1002 user=hd123 admin=False: v=20261227r
+[WARN] 客户端报错[授权目录] uid=1002 user=hd123 admin=False: 当前不是飞牛桌面宿主环境
+```
+
+前端 `?v=20261227r`。**注意**：飞牛桌面里那个窗口不刷新就会一直跑旧 JS，改完前端要让用户
+关掉应用窗口重开（这次就是这么发现的）。
+
+### 🔒 互传/妙播收归管理员 + 备份跨用户泄露收口（2026-12-26 20:0x，用户拍板）
+
+用户拍板：**互传和妙播先只能管理员用，非管理员隐藏**；后续重点放「文件管理 + 备份」的多账号。
+
+**为什么要收**：这两个功能跑在本机当前登录的那**一个小米账号**的会话上（`hc-data/.../session.json`
+里的 userId/serviceToken），不按 fnOS 用户分。实测 hd123 能直接看到 mike 账号（尾号 3853）的
+`K60 Pro`、`Pad6SP` 两台设备 —— 跨账号泄露。
+
+**收法（双保险）**
+
+| 层 | 做法 |
+|---|---|
+| 后端 | `_admin_only_api()` 前缀拦截 `/api/devices`、`/api/transfers`、`/api/ping`、`/api/refresh`、`/api/send`、`/api/audio*`、`/api/miplay*`、`/api/hcsettings`，非管理员 403（`adminOnly: true`） |
+| 前端 | `showPage()` 拦截 hash 直达；`applyPermissions()` 把 nav 与整页一起隐藏；状态胶囊只留「文件」；`AUTO_REFRESH` 里互传相关任务标 `adminOnly` 跳过 |
+
+实测：hd123 `GET /api/devices` → 403、`POST /api/send` → 403；页面 nav 只剩 `fileshare/backup/settings`，
+胶囊只剩「文件」，落地页 `fileshare`；mike 侧完全不变。
+
+**顺手修掉的三处备份跨用户泄露**（用 hd123 身份实测发现，都已复测清零）
+
+| 接口 | 漏了什么 | 修法 |
+|---|---|---|
+| `/api/backup/info` | `configured_path=/vol2/1000/hyper`（全局设置里的别人的目录） | 只有管理员回显，普通用户置空 |
+| `/api/backup/accounts` | `userId/displayName=1501373853`（当前登录的是 mike 的账号）、`container=/vol2/1000/hyper` | 账号不属于当前用户时置空身份并给 `foreignAccount: true`；容器改用 scope 的 `_container_dir()` |
+| `/api/backup/reception` | 直接读全局 `backup-state.json` 的 `receptions[]`，把 mike 的两台设备与批次列给 hd123 | `status(uid)` 按「设备目录是否落在本人容器里」过滤 |
+
+**授权失败留痕**：新增 `POST /api/diag/client`（普通用户白名单内），前端授权失败时把宿主返回的
+原文回传，写进 `log/app.log`（注意 app_log 的目录是 `$SHARE_ROOT/log`，不是 `@appdata/app.log`）。
+自测已通过：`[WARN] 客户端报错[自测] uid=1002 ...`。
+
+### 📚 飞牛的「共享」到底怎么分用户（2026-12-26 19:3x 查实）
+
+结论：**共享是按用户分的**，而且是「按用户空间里的目录自动生成」，不需要谁手工配。
+
+| 层 | 位置 | 粒度 |
+|---|---|---|
+| 每用户每协议的共享配置 | `/usr/trim/var/share_service/<uid>/{smb,nfs,ftp,webdav,dlna}.conf` | **按用户** |
+| 生成的 SMB 段 | `/etc/samba/users/<uid>.share.conf`（由 `include = .../%Y.share.conf` 在**连接时**加载） | **按用户**，天然隔离 |
+| 应用共享区 | `/vol2/@appshare/<appid>/` | **按应用**（不是用户） |
+
+**自动注册**：用户空间 `/vol<N>/<uid>/` 的顶层目录会被 share_service 直接注册成该用户的共享，
+共享名 = 目录名。实测（18:19 我建的探测目录）：
+
+```
+[smb]Rebuild user sharing shares for 1002 on vol2 done, count: 2
+Need to create share folder '/vol2/1002/.mh-probe', name '.mh-probe'
+Remove share folder: .mh-probe            ← 目录删掉后自动摘掉
+```
+
+现在的实际状态：`1000.share.conf` 有 `[backup]` + `[hyper]`（`/vol2/1000/hyper` 被自动注册），
+`1002.share.conf` 只有 `[backup]`（hd123 空间里目前只有它）。两段都**没有 valid users**，
+但 include 按 `%Y` 加载，所以别人连不上别人的段。
+
+**可见范围模式**（`FileManagerSetting.App` 里的枚举 `Disabled=1 / Allowed=2 / Partial=3`）：
+
+| mode | 含义 | 现状 |
+|---|---|---|
+| 1 | 禁用该协议 | nfs 两个用户都是 1 |
+| 2 | 全部（该用户空间所有顶层目录） | **hd123 的 smb=2** |
+| 3 | 部分（白名单 `items`） | mike 的 smb=3 |
+
+文件管理器还有三类视图：`我的文件`（自己空间）、`团队文件`（共享给团队）、`他人共享`。
+
+**对本应用的影响**：用户一旦有了 `/vol<N>/<uid>/hyper`，fnOS 会自动给他一个名为 `hyper` 的 SMB 共享；
+我们的 `[XiaomiStorage]` 只是在此之上提供一个**固定名**（小米生态只认这个名字）。
+所以「默认是 uid 的 share 文件夹」本来就是 fnOS 的行为，我们不需要自己建共享、也不需要自己建目录
+——只要目录存在，系统自动给；目录不存在（`/vol2/1002` 权限 000）时才需要 root 建一次。
+
+### 🧭 数据目录口径定稿：不分 uid，授权进来就带了（2026-12-26 19:2x，用户拍板）
+
+用户原话：「不用 uid 分了，用户授权进来就带了，设置什么是什么就行，默认是 uid 的 share 文件夹」。
+
+所以**「备份设置按 uid 分区」这一步取消**（本来也没开工）。现状与改动：
+
+| 项 | 口径 |
+|---|---|
+| 备份设置（保留份数、定时、清理等） | `backup-state.json` 里**全局一份**，没有 uid 维度；管理员设置即全局生效 |
+| 数据根 | `users_map.data_root(uid)` = 用户授权进来的那个目录（`/api/fileshare/claim` 写入） |
+| 没授权时的默认位置 | `/vol<N>/<uid>/hyper`（`backup_info.user_container`），只作兜底展示，不自动建目录 |
+| 备份容器 | `backup_info._container_dir()` 现在**跟着 dataRoot 走**：dataRoot 存在就用它，否则回落默认位置 |
+| SMB 共享 | `users_map.share_path(uid)` 只认 dataRoot —— 没授权就没有段，也就没有 `XiaomiStorage` |
+
+实测（应用身份，未改盘上配置）：
+
+```
+uid=1000 → 备份容器=/vol2/1000/hyper
+uid=1002 → 备份容器=/vol2/1002/hyper（默认位置）
+数据根临时指到 /vol2/1000/download → 容器=/vol2/1000/download     ← 设置什么是什么
+数据根指向不存在的目录         → 容器=/vol2/1000/hyper            ← 回落默认
+```
+
+界面：文件管理「授权目录」面板多一行数据目录提示 —— 已授权显示「数据目录：<path>（备份、手机浏览、
+SMB 共享 XiaomiStorage 都用它）」，未授权显示「还没授权目录。默认位置：<默认位置>；点选择器选它即可」。
+`/api/whoami` 与 `/api/fileshare/info` 新增 `dataRoot` / `defaultRoot`（只报目录，不带 per-uid 设置）。
+
 ### 🔑 「授权目录」为什么普通用户做不了 —— 是系统限制，但系统另有一条用户级通路（2026-12-26 19:0x 查实）
 
 结论：**`authorizeSharedFile` 这条是飞牛宿主的硬限制（要管理员）**，但宿主同时提供了一条

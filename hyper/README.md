@@ -77,3 +77,60 @@ python3 -m py_compile app/server/console.py app/miplay_core/*.py
 bash -n cmd/main
 node --input-type=module --check < app/server/web/app.js
 ```
+
+---
+
+## 后续优化方案：多用户改造第二批（文件管理 / 备份 / 设置作用域）
+
+> 2026-12-26 用户拍板的作用域口径。第一批（c34bed8 + 未提交改动）已把「授权通路」「互传/妙播收归管理员」「备份跨用户泄露」处理掉；
+> 本批只做**作用域纠正**与**设置按用户拆分**，不再动授权链路本身。
+
+### 一、作用域总表（唯一的判断依据）
+
+| 功能 | 自己管什么 | 设置归属 | 数据落点 |
+|---|---|---|---|
+| **备份** | 备份根目录（用户自己授权自己的）、保留份数、定时、清理、校验 | **每个 fnOS 用户一份** | `<备份根>/device/<设备>/…` |
+| **文件管理** | 授权目录**列表（可多个）**，互相独立，可增删 | 每个用户一份 | 软链投影进备份设备目录 |
+| **互传** | 接收目录；默认**追加**到文件管理列表 | 本批不做多用户（先保持管理员） | 接收目录 |
+| **功能开关**（各服务启停） | 启停状态 | **全局（管理员）** | — |
+| **米家 = 妙播里的收流音箱** | 收流音箱选择 | **全局** | — |
+| 妙播 / 小米账号 / 互传界面 | 设备级 | 全局（管理员） | — |
+
+三条铁律：
+
+1. **备份根是基准**。文件管理授权目录只是「投影源」，软链到 `<备份根>/device/<设备>/<目录名>`；备份容器**只认备份设置里的 path**，不看文件管理授权了哪些目录。
+2. **文件管理可多目录**。一次授权只是往列表里加一项，**不得**顺带改写备份根 / SMB 共享根 / 迁移目标。
+3. **设置除「功能开关」与「米家收流音箱」外，全部按 fnOS 用户单独存**，管理员不例外（管理员也只看到自己那份）。
+
+### 二、P0：作用域纠正
+
+| # | 现状（错的） | 改法 | 涉及位置 |
+|---|---|---|---|
+| 1 | `/api/fileshare/claim` 首次授权就 `users_map.set_storage(uid, data_root=norm)`，把它变成全局 `dataRoot`，备份/SMB/迁移全跟着走 | claim 只把目录**追加进该用户的文件管理列表**（`users_map` 增 `folders: []`，去重、可删）；`dataRoot` 概念降级为「列表第一项」，仅供兼容旧逻辑读取 | `console.py` claim 处理、`users_map.py` |
+| 2 | `backup_info._container_dir()` 跟 `dataRoot` 走 | 只认**备份设置里的 path**（按 uid 存）；未设置时回落到该用户第一个授权目录并在界面提示「请在备份页设定备份目录」 | `backup_info.py` `_container_dir()` / `_find_backup_root()` |
+| 3 | 互传接收目录是全局单值 `RECEIVE_DIR` | 保持全局（本批不做多用户），但**保存后默认追加**进当前用户的文件管理列表 | `console.py` 接收目录保存处 |
+| 4 | `logging.json`、`backup-state.json` 的 `settings` 全局一份 | 落 `var/user-settings/<uid>.json`：日志等级/保留天数、删除方式、备份保留份数/定时/跨设备恢复、广播名等；`backup_info.settings_view/update_settings/schedule_status`、`console.delete_mode` 全部读该文件（无 scope 时回落到全局旧键，兼容老数据） | 新增 `user_settings.py`（或 `users_map.py` 内助手）+ `backup_info.py` + `console.py` |
+| 5 | 顶部 55px 工具条 + 4 个状态胶囊的「统一入口」 | 恢复三块各自入口：参考 `git show 08cafdd:hyper/app/server/web/index.html` 的 `<header class="hero">`；备份页、文件管理页各自带自己的状态与操作，不再共用一条工具条 | `web/index.html`、`web/app.js`、`web/style.css` |
+
+### 三、P1：界面与文案（跟随 P0）
+
+- 文件管理页：「授权目录」做成**列表**，每行显示目录、投影目标 `<备份根>/device/<设备>/<目录名>`、是否可读、删除按钮；底部一句「备份目录在『备份』页单独设置，与本页无关」。
+- 备份页：空状态改成「还没设定你的备份目录 → 去设定」（不再是「去授权」）；设定后回显自己的 path，**永不回显别人的**。
+- 设置页：标题旁标注「以下设置仅对你（`<用户名>`）生效；功能开关与米家为全局」。
+
+### 四、验证清单（每项都要实测，不许只看代码）
+
+1. hd123 连续授权两个目录 → 文件管理列表出现两项，`shares/1002.conf` 的 `[XiaomiStorage] path=` 仍等于**他自己的备份根**，未被授权目录改写。
+2. 手机连 `XiaomiStorage`：能看到 `<备份根>/device/<设备>/` 下两条软链；DFS 日志无 `Storage symlink escape`。
+3. hd123 改备份保留份数 → mike 的保留份数不变；两人各自的 `var/user-settings/<uid>.json` 独立。
+4. hd123 打 `/api/backup/info`、`/api/backup/accounts`、`/api/backup/reception`：`K60 Pro` / `1501373853` / `/vol2/1000` 三个标记必须为零。
+5. 非管理员 nav 只剩 文件管理 / 备份 / 设置；互传、妙播、控制、用户管理全部不可见且接口 403。
+
+### 五、已知坑（改之前先看）
+
+- `sudo cp` 到 `/vol2/@appcenter/mike-hyper/` 之后**必须** `chown mike-hyper:mike-hyper`；用 root 改过 `var/*.json` 也要 chown 回应用，否则 `load_backup_accounts()` 吞 `OSError` 返回空。
+- 前端 `app.js` 的 `USER_POST_ALLOWED` 是**普通用户 POST 白名单**：漏一个接口，`api()` 会直接返回「仅管理员可执行此操作」而**不发请求**（后端零日志）。新增普通用户可写的接口必须同时加进名单。
+- 前端改动必须同步 `index.html` 的 `?v=` 与 `APP_VERSION` 常量；飞牛桌面窗口不刷新会一直跑旧 JS。
+- 应用解析 samba 配置时要把 include 目标里的 `%Y` / `%U` 替换掉；samba 每次连接都会重读 `%Y.conf`，改完不需 reload。
+- 排障打点：`POST /api/diag/client` → 日志实际路径 `$SHARE_ROOT/log/app.log`（`/var/apps/mike-hyper/shares/mike-hyper/log/app.log`），**不是** `@appdata/mike-hyper/app.log`。
+- 静态扫描 `do_GET/do_POST` 分支判断权限不可靠（大量逻辑在函数内部），必须用 `X-Trim-Userid` / `X-Trim-Isadmin` 头实测接口。

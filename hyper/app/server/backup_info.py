@@ -585,16 +585,34 @@ def _container_dir():
     configured = str(((cfg.get("settings") or {}).get("path") or "")).strip().rstrip("/")
     uid = get_scope()
     if uid:
-        # 多用户：容器固定是 /vol2/<uid>/hyper。若系统配置里的 path 正好属于这个
-        # 用户（形如 /vol2/<uid>/...）就沿用它，否则用该用户的标准位置——
+        # 多用户（2026-12-26 用户定稿）：备份设置全局一份、不按 uid 分，
+        # 目录就是「用户授权进来的那个」——授权即带过来，设置什么就是什么；
+        # 还没授权时用该 fnOS 用户自己的文件夹 /vol<N>/<uid>/hyper（默认位置）。
         # 绝不回落到别的用户目录，否则管理员也能看到别人的备份。
-        if configured and os.path.isdir(configured) and configured.startswith("/vol2/%s/" % uid):
+        try:
+            import users_map
+            root = str(users_map.data_root(uid) or "").rstrip("/")
+        except Exception:
+            root = ""
+        if root and os.path.isdir(root):
+            return root
+        if configured and os.path.isdir(configured) and _owned_by(configured, uid):
             return configured
         return user_container(uid)
     container = configured
     if not container or not os.path.isdir(container):
         container = "/vol2/1000/hyper"
     return container
+
+
+def _owned_by(path, uid):
+    """这个绝对路径是否落在该 fnOS 用户的空间里（/vol<N>/<uid>/...）。"""
+    p = str(path or "").rstrip("/")
+    uid = str(uid or "")
+    if not uid:
+        return False
+    return any(p.startswith("/%s/%s/" % (v, uid)) or p == "/%s/%s" % (v, uid)
+               for v in ("vol1", "vol2", "vol3", "vol4"))
 
 
 def _account_device_dirs():
