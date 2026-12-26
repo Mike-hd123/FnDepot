@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261227t">
+<link rel="stylesheet" href="style.css?v=20261227v">
 </head>
 <body>
 <div class="app">
@@ -186,7 +186,7 @@
       </div>
     </section>
     <section id="fileshare" class="page">
-      <div class="block-head"><span class="badge">03</span><h2>文件管理</h2><span class="hint">授权目录详情 · 广播状态</span></div>
+      <div class="block-head"><span class="badge">03</span><h2>文件管理</h2><span class="hint">软链接列表 · 广播状态</span></div>
       <div class="panel">
         <div class="panel-head"><h3>文件服务状态</h3><span class="hint" id="fsSvcHint">读取中…</span></div>
         <div class="stat-grid">
@@ -196,12 +196,12 @@
         <p class="note">广播名称在「设置」页修改（妙播与文件共享共用）；文件共享广播的开关在「设置」页「广播名称与开关」里。</p>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>授权目录</h3><span class="hint" id="fsDirCount"></span>
-          <div class="actions" style="margin:0"><button id="fsAddDir" class="ghost">＋ 选择并授权目录</button><button id="fsRefreshDirs" class="ghost">刷新</button></div>
+        <div class="panel-head"><h3>软链接列表</h3><span class="hint" id="fsDirCount"></span>
+          <div class="actions" style="margin:0"><button id="fsAddDir" class="ghost">＋ 添加软链接目录</button><button id="fsRefreshDirs" class="ghost">刷新</button></div>
         </div>
         <div id="fsDirList" class="filelist"><div class="skel-list"><i class="skel"></i><i class="skel"></i><i class="skel"></i></div></div>
         <p class="note" id="fsRootHint">读取中…</p>
-        <p class="note">点「选择并授权目录」会调起飞牛原生目录选择器，选完自动授权并投影到每台设备目录；删除授权可用右侧按钮，或在 fnOS「应用设置」里操作。</p>
+        <p class="note">列表里的每个目录会在每台设备的备份目录下生成一条同名软链接（手机文件管理器据此浏览）。备份目录本身不在这里——它就是软链接的挂载位置，加进去会形成循环。删除一条会同时收回授权。</p>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>删除文件方式</h3><span class="hint">默认放回收站</span></div>
@@ -295,7 +295,7 @@
         </label>
         -->
         <div id="bkpDeviceGrid" class="bkp-devices"><div class="skel-list"><i class="skel"></i><i class="skel"></i></div></div>
-        <p class="note">点击设备卡查看备份批次与授权目录投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。账号管理与云端注册在「文件管理」页。</p>
+        <p class="note">点击设备卡查看备份批次与软链接投影。删除批次会先进入下方回收站，可在回收站里恢复或彻底删除。账号管理与云端注册在「文件管理」页。</p>
       </div>
       <div class="panel" id="bkpTrashPanel">
         <div class="panel-head"><h3>回收站</h3><span class="hint" id="bkpTrashScope"></span>
@@ -471,6 +471,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261227t"></script>
+<script type="module" src="app.js?v=20261227v"></script>
 </body>
 </html>

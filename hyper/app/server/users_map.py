@@ -305,6 +305,30 @@ def folders(uid):
     return _folders_of(get(uid) or {})
 
 
+def backup_related(path, backup_root):
+    """这个路径是不是备份根本身、它的祖先或子孙（= 不能做软链接投影）。
+
+    软链接投影是「设备目录/<目录名> -> 授权目录」，而备份根本身就是设备目录的
+    挂载位置。把备份根加进投影列表会自引用成环，所以列表里一律排除。
+    """
+    p = str(path or "").rstrip("/")
+    root = str(backup_root or "").rstrip("/")
+    if not p or not root:
+        return False
+    return p == root or p.startswith(root + "/") or root.startswith(p + "/")
+
+
+def link_targets(uid, backup_root=""):
+    """该用户可做软链接投影的目录 = 授权目录列表排除备份根相关项。"""
+    if not backup_root:
+        try:
+            import backup_info
+            backup_root = str(backup_info._container_dir() or "").rstrip("/")
+        except Exception:
+            backup_root = ""
+    return [p for p in folders(uid) if not backup_related(p, backup_root)]
+
+
 def add_folder(uid, path):
     """把一次授权追加进该用户的文件管理列表（去重）。
 

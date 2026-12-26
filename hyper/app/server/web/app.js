@@ -1108,7 +1108,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227t';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227v';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -1618,7 +1618,7 @@ async function loadFileShare() {
   if (!list) return;
   if (!r.available) {
     set('fsDirCount', '不可用');
-    list.innerHTML = '<div class="empty">' + esc(r.reason || '读取授权目录失败') + '</div>';
+    list.innerHTML = '<div class="empty">' + esc(r.reason || '读取软链接列表失败') + '</div>';
     return;
   }
   // 数据目录：授权进来的那个就是备份根（备份设置全局一份、不按用户分）；
@@ -1639,7 +1639,7 @@ async function loadFileShare() {
     } else {
       rootHint.textContent = '还没设定备份目录。默认位置：' + (bkRoot || df || '—') +
         (bkRoot && exists ? '' : '（尚未创建）') +
-        '；请在「备份」页设定，或点「＋ 选择并授权目录」添加要共享的文件夹。';
+        '；请在「备份」页设定，或点「＋ 添加软链接目录」添加要共享的文件夹。';
     }
   }
   const rows = Array.isArray(r.rows) && r.rows.length
@@ -1649,9 +1649,9 @@ async function loadFileShare() {
   const recv = String(r.receive_dir || '').trim();
   const others = rows.filter((x) => x.path !== recv);
   const total = (recv ? 1 : 0) + others.length;
-  set('fsDirCount', total + ' 个授权目录');
+  set('fsDirCount', total + ' 个软链接目录');
   if (!total) {
-    list.innerHTML = emptyState({ icon: '▤', text: '还没授权你的目录', sub: '点上方「＋ 选择并授权目录」选一个自己的文件夹（只授权给你自己）；可授权多个目录，互相独立。' });
+    list.innerHTML = emptyState({ icon: '▤', text: '还没有软链接目录', sub: '点上方「＋ 添加软链接目录」选一个自己的文件夹（只授权给你自己）；可加多个，互相独立。备份目录本身不在这里——它就是软链接的挂载位置。' });
     return;
   }
   let dirHtml = recv
@@ -1665,6 +1665,11 @@ async function loadFileShare() {
       '<small class="dir-fixed">' + esc(meta) + '</small></span>' +
       '<button class="ghost dir-del" data-path="' + esc(x.path) + '" style="padding:4px 10px;font-size:12px">删除</button></div>';
   }).join('');
+  // 备份目录本身不参与软链接（否则自引用成环）：单独说明，不让用户以为丢了
+  (r.excluded || []).forEach((x) => {
+    dirHtml += '<div class="dir-row" style="opacity:.65"><span class="dir-path">⛓ ' + esc(x.path) +
+      '<small class="dir-fixed">' + esc(x.reason || '备份目录，不做软链接投影') + '</small></span></div>';
+  });
   list.innerHTML = dirHtml;
   list.querySelectorAll('.dir-del').forEach((b) => b.addEventListener('click', async () => {
     if (!(await uiConfirm({ title: '删除目录授权', body: '手机将无法再浏览这个目录：\n' + b.dataset.path, ok: '删除', danger: true }))) return;
@@ -1973,7 +1978,7 @@ async function loadBackupDevice(name, account="") {
   if (links) {
     const l = r.linked_dirs || [];
     links.hidden = !l.length;
-    if (l.length) links.textContent = '已投影的授权目录：' + l.map((x) => x.name + ' → ' + x.target).join('、');
+    if (l.length) links.textContent = '已投影的软链接：' + l.map((x) => x.name + ' → ' + x.target).join('、');
   }
 }
 

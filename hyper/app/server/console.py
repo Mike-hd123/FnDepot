@@ -3585,7 +3585,14 @@ class Handler(BaseHTTPRequestHandler):
                 # 现在列表只认 users_map 里该用户自己的授权记录；shared 只作为标志位。
                 devdir = os.path.join(out["backup_root"], "device")
                 rows = []
+                excluded = []
                 for p2 in listed:
+                    # 2026-12-27：备份目录本身（含其上级/下级）不进软链接列表。
+                    # 它就是软链接的挂载位置，加进去会自引用成环。
+                    if users_map.backup_related(p2, out["backup_root"]):
+                        excluded.append({"path": p2,
+                                         "reason": "备份目录（含其上级/下级），不做软链接投影"})
+                        continue
                     name = os.path.basename(p2) or p2
                     rows.append({
                         "path": p2,
@@ -3596,6 +3603,7 @@ class Handler(BaseHTTPRequestHandler):
                         "projection": os.path.join(devdir, name),
                     })
                 out["rows"] = rows
+                out["excluded"] = excluded
                 out["folders"] = [r["path"] for r in rows if r["exists"]]
                 # 互传保存目录常驻展示：它是应用自己的接收目录，前端不允许取消授权
                 out["receive_dir"] = self._scope_receive_dir()
@@ -4163,6 +4171,16 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 return self._json({"ok": False,
                                    "error": "只能授权自己账号目录下的文件夹（当前：/vol*/%s/）" % uid}, 403)
+            # 备份目录本身不能进软链接列表：它就是软链接的挂载位置，会形成循环。
+            try:
+                _bkroot = str(backup_info._container_dir() or "").rstrip("/")
+            except Exception:
+                _bkroot = ""
+            if users_map.backup_related(norm, _bkroot):
+                return self._json({
+                    "ok": False,
+                    "error": "备份目录（%s）不能加进软链接列表：它本身就是软链接的挂载位置，加进去会形成循环" % _bkroot,
+                }, 400)
             if not os.path.isdir(norm):
                 return self._json({"ok": False, "error": "目录不存在或不可读：%s" % norm}, 400)
             # 用户级授权（宿主的 authorize-user-file）是否真的让「应用」能读写，

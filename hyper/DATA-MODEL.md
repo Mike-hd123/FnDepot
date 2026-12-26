@@ -73,6 +73,8 @@ $VAR/
 - `/api/status`、`/api/fileshare/info` 的 `smb_guard` 对普通用户收敛：`system=[]`、`fixed=[]`、`shares` 只留自己那一项、`remote.accounts=[]`。
 - 日志（`/api/logs`、`/api/logs/download`）、用户映射（`/api/users-map`）、账号绑定视图（`/api/accounts-bind`）仅管理员可读；跨用户管理仅 uid 1000。
 
+- **软链接列表**：`/api/fileshare/info` 的 `rows` 只给「非备份根相关」的授权目录；备份根本身（含其上级/下级）进 `excluded` 并在界面以灰色说明行展示，不做软链接投影（否则自引用成环）。`POST /api/fileshare/claim` 对备份根相关路径直接拒绝。
+
 ## 3. 小米账号会话归属（单会话模型）
 
 本机同一时间只有一个活动小米会话（core 侧单会话），所以「是否登录」分两层判定：
