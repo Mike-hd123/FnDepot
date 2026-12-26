@@ -90,7 +90,7 @@ for _cand in "/var/apps/mike-hyper/cmd/main" "${TRIM_APPDEST:-}/cmd/main" \
              "/vol2/@appcenter/mike-hyper/cmd/main"; do
   if [ -x "$_cand" ]; then MAIN_SELF="$_cand"; break; fi
 done
-echo "restart: MAIN_SELF=${MAIN_SELF:-<none>}" >> "$LOG"
+echo "restart: MAIN_SELF=${MAIN_SELF:-(none)}" >> "$LOG"
 if [ -z "$MAIN_SELF" ]; then
   echo "FATAL: 找不到可执行的 cmd/main（已试 /var/apps、TRIM_APPDEST、@appcenter）" \
     > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
@@ -144,14 +144,14 @@ smb_setup() {
     fi
 
     # ② 写 include 链（应用可维护的那份）：smb-xiaomi.conf 只放一行 include，
-    #    真正的共享段由应用按用户生成在 shares/<uid>.conf（共享名固定 XiaomiStorage，
+    #    真正的共享段由应用按用户生成在 shares/UID.conf（共享名固定 XiaomiStorage，
     #    小米生态按名字接入）。这样运行时改共享不需要 root、也不用重跑本脚本。
     mkdir -p "${TRIM_PKGVAR}/shares" 2>/dev/null || true
     chown mike-hyper:mike-hyper "${TRIM_PKGVAR}/shares" 2>/dev/null || true
     chmod 700 "${TRIM_PKGVAR}/shares" 2>/dev/null || true
     {
         echo "# 由 cmd/install_callback / config_callback 生成；属主 mike-hyper，应用可改。"
-        echo "# 每个 fnOS 用户一个共享段，放在 shares/<uid>.conf；%Y = 连接账号的 uid。"
+        echo "# 每个 fnOS 用户一个共享段，放在 shares/UID.conf；%Y = 连接账号的 uid。"
         echo "# samba 在每次连接时展开 %Y 并重读，所以应用改完立即生效、不需要 reload。"
         printf 'include = %s/shares/%%Y.conf\n' "${TRIM_PKGVAR}"
     } > "${ours}.tmp" && mv "${ours}.tmp" "$ours" \
@@ -172,7 +172,7 @@ smb_setup() {
 
     # ④ 让 smbd 重读（应用自己没权限做这件事，所以放在 root 回调里）
     smbcontrol smbd reload-config 2>/dev/null || echo "WARN: smbcontrol reload 失败" >> "$LOG"
-    echo "smb: XiaomiStorage 段由应用按用户生成（${TRIM_PKGVAR}/shares/<uid>.conf）" >> "$LOG"
+    echo "smb: XiaomiStorage 段由应用按用户生成（${TRIM_PKGVAR}/shares/UID.conf）" >> "$LOG"
 }
 smb_setup
 

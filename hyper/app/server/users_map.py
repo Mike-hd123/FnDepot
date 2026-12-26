@@ -164,6 +164,8 @@ def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE
     """管理员给某个 fnOS 用户配「数据根 + SMB 凭据」。
 
     data_root：该用户数据落在哪（授权目录）；配了就不再走 <容器>/<账号目录> 那层。
+    2026-12-26 起它只是「文件管理列表的第一项」：授权目录是列表，
+    不再由一次授权升格成全局唯一的数据根（见 add_folder）。
     user/password：该用户连 SMB 用的凭据，smbd 按连接账号 uid 加载 users/<uid>.share.conf。
     密码落在 0600 的映射文件里（跟 lyra-storage.json 一样是明文，靠文件权限保护），接口不回显。
     """
@@ -176,7 +178,13 @@ def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE
         root = str(data_root).strip()
         if not root.startswith("/"):
             return False, "数据目录必须是绝对路径"
-        row["dataRoot"] = root
+        cur = _folders_of(row)
+        root = root.rstrip("/")
+        if root in cur:
+            cur.remove(root)
+        cur.insert(0, root)             # 指定的目录排到第一项
+        row["folders"] = cur
+        row["dataRoot"] = cur[0]        # 降级为列表第一项，仅供旧逻辑读取
     if user is not None or password is not None:
         cur = row.get("smb") or {}
         row["smb"] = {
@@ -191,9 +199,77 @@ def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE
     return True, ""
 
 
+def _folders_of(row):
+    """从映射表的一行算出「文件管理授权目录列表」（有序、去重）。
+
+    老数据只有 dataRoot：迁移成单元素列表，并保持它在第一项，
+    这样 data_root(uid) 的返回值对老用户完全不变。
+    """
+    out = []
+    raw = (row or {}).get("folders")
+    if isinstance(raw, list):
+        for p in raw:
+            p = str(p or "").strip().rstrip("/")
+            if p.startswith("/") and p not in out:
+                out.append(p)
+    legacy = str((row or {}).get("dataRoot") or "").strip().rstrip("/")
+    if legacy.startswith("/") and legacy not in out:
+        out.insert(0, legacy)
+    return out
+
+
+def folders(uid):
+    """该 fnOS 用户的文件管理授权目录列表（互相独立，可增删）。"""
+    return _folders_of(get(uid) or {})
+
+
+def add_folder(uid, path):
+    """把一次授权追加进该用户的文件管理列表（去重）。
+
+    只动列表，**不改写**备份根 / SMB 共享根 / 迁移目标（口径见 README 铁律 2）。
+    返回 (ok, reason, 最新列表)。
+    """
+    uid = str(uid or "")
+    path = str(path or "").strip().rstrip("/")
+    if not uid:
+        return False, "缺少 uid", []
+    if not path.startswith("/"):
+        return False, "目录必须是绝对路径", []
+    users = load_map()
+    row = users.get(uid) or {}
+    cur = _folders_of(row)
+    if path not in cur:
+        cur.append(path)
+    row["folders"] = cur
+    row["dataRoot"] = cur[0]            # 第一项同步进旧字段，兼容旧读取方
+    users[uid] = row
+    save_map(users)
+    return True, "", cur
+
+
+def remove_folder(uid, path):
+    """从该用户的文件管理列表里删掉一项（其余保持原顺序）。"""
+    uid = str(uid or "")
+    path = str(path or "").strip().rstrip("/")
+    if not uid:
+        return False, "缺少 uid", []
+    users = load_map()
+    row = users.get(uid) or {}
+    cur = [p for p in _folders_of(row) if p != path]
+    row["folders"] = cur
+    if cur:
+        row["dataRoot"] = cur[0]
+    else:
+        row.pop("dataRoot", None)
+    users[uid] = row
+    save_map(users)
+    return True, "", cur
+
+
 def data_root(uid):
-    row = get(uid) or {}
-    return str(row.get("dataRoot") or "")
+    """兼容读取：数据根 = 文件管理列表的第一项（没有列表就是空串）。"""
+    cur = folders(uid)
+    return cur[0] if cur else ""
 
 
 def smb(uid):
@@ -424,6 +500,7 @@ def view(uid=None):
             "share": share,
             "smbReady": bool((row.get("smb") or {}).get("user")),
             "dataRoot": str(row.get("dataRoot") or ""),
+            "folders": _folders_of(row),
         })
     return out
 
@@ -509,7 +586,18 @@ def _force_user():
 
 
 def share_path(uid):
-    """该用户的共享路径：配了数据根就用它，否则返回空串（= 不生成共享）。"""
+    """该用户的共享路径 = 他的备份根。
+
+    备份根以「备份设置里的 path」为准（2026-12-26 口径，按 fnOS 用户单独存），
+    未设置时回落该用户第一个授权目录；两者都没有才返回空串（= 不生成共享）。
+    """
+    try:
+        import user_settings
+        root = user_settings.backup_root(uid)
+        if root:
+            return str(root).rstrip("/")
+    except Exception:
+        pass
     return str(data_root(uid) or "").rstrip("/")
 
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261227r">
+<link rel="stylesheet" href="style.css?v=20261227t">
 </head>
 <body>
 <div class="app">
@@ -307,7 +307,7 @@
       <details class="bkp-adv" id="bkpAdvPanel">
         <summary>高级与维护 <span class="hint">备份设置 · 日志</span></summary>
       <div class="panel">
-        <div class="panel-head"><h3>备份设置</h3><span class="hint">定时维护 · 保留份数 · 存放路径 · 跨设备恢复</span></div>
+        <div class="panel-head"><h3>备份设置</h3><span class="hint">仅对你生效 · 定时维护 · 保留份数 · 存放路径 · 跨设备恢复</span></div>
         <label>定时维护时间
           <input type="time" id="bkpSchedTime" value="03:00" aria-label="定时维护时间">
         </label>
@@ -317,6 +317,7 @@
         <label>备份存放路径
           <input id="bkRootDir" type="text" placeholder="/vol2/1000/backup/PengpaiBackup/backups" autocomplete="off" spellcheck="false">
         </label>
+        <p class="note" id="bkRootHint" hidden></p>
         <div class="actions">
           <button id="pickBkRootDir" class="ghost">飞牛目录选择并授权</button>
           <button id="saveBkpSettings" class="primary">保存</button>
@@ -368,6 +369,7 @@
     </div>
     <section id="settings" class="page">
       <div class="block-head"><span class="badge">07</span><h2>设置</h2><span class="hint">多数设置保存后立即生效</span></div>
+      <p class="note" id="settingsScope">以下设置只对 <b id="settingsScopeUser">当前用户</b> 生效（日志、删除方式、备份、密码各自一份）；「广播名称与开关」与米家收流音箱是全局设置，仅本机所有者可改。</p>
       <div class="panel" id="accountPanel">
         <div class="panel-head"><h3>小米账号</h3><span class="hint" id="accountHint">状态加载中…</span></div>
         <div id="accountStatus" class="kv">状态加载中…</div>
@@ -469,6 +471,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261227r"></script>
+<script type="module" src="app.js?v=20261227t"></script>
 </body>
 </html>

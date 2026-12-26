@@ -418,23 +418,40 @@ def default_device_name():
     return default_mixplay_name()
 
 
-def load_logging_config():
-    """读取日志配置（等级 + 保留天数），缺省 info / 3 天。"""
+def load_logging_config(uid=None):
+    """读取日志配置（等级 + 保留天数），缺省 info / 3 天。
+
+    有 fnOS 用户时读该用户自己的（user-settings/<uid>.json 的 logging），
+    没有就回落全局 logging.json（升级兼容）。
+    """
+    data = {}
+    if uid:
+        try:
+            import user_settings
+            over = user_settings.load(uid).get("logging")
+            if isinstance(over, dict):
+                data = over
+        except Exception:
+            data = {}
+    if not data:
+        try:
+            with open(LOG_CONFIG_FILE, encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except Exception:
+            data = {}
+    level = str(data.get("level") or "info").lower()
     try:
-        with open(LOG_CONFIG_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        level = str(data.get("level") or "info").lower()
         days = int(data.get("keep_days") or 3)
-        if level not in LOG_LEVELS:
-            level = "info"
-        if days not in LOG_KEEP_DAYS:
-            days = 3
-        return level, days
-    except Exception:
-        return "info", 3
+    except (TypeError, ValueError):
+        days = 3
+    if level not in LOG_LEVELS:
+        level = "info"
+    if days not in LOG_KEEP_DAYS:
+        days = 3
+    return level, days
 
 
-def save_logging_config(level, days):
+def save_logging_config(level, days, uid=None):
     level = str(level or "").lower()
     try:
         days = int(days)
@@ -444,15 +461,25 @@ def save_logging_config(level, days):
         return False, "日志等级只支持 debug / info / error"
     if days not in LOG_KEEP_DAYS:
         return False, "保留天数只支持 1 / 3 / 5 / 7"
-    try:
-        os.makedirs(VAR_DIR, exist_ok=True)
-        tmp = LOG_CONFIG_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"level": level, "keep_days": days}, f, ensure_ascii=False)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, LOG_CONFIG_FILE)
-    except Exception as e:
-        return False, "写入日志配置失败：%s" % e
+    if uid:
+        try:
+            import user_settings
+            data = user_settings.load(uid)
+            data["logging"] = {"level": level, "keep_days": days}
+            if not user_settings.save(uid, data):
+                return False, "写入用户设置失败"
+        except Exception as e:
+            return False, "写入用户设置失败：%s" % e
+    else:
+        try:
+            os.makedirs(VAR_DIR, exist_ok=True)
+            tmp = LOG_CONFIG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"level": level, "keep_days": days}, f, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, LOG_CONFIG_FILE)
+        except Exception as e:
+            return False, "写入日志配置失败：%s" % e
     LOG_STATE["level"], LOG_STATE["keep_days"] = level, days
     app_log(level, "日志配置已更新：level=%s keep_days=%d" % (level, days))
     prune_logs(force=True)
@@ -566,15 +593,15 @@ def prune_logs(force=False):
         pass
 
 
-def _relink_projection():
-    """授权变更后重新投影软链到设备目录（非阻塞，失败静默）。"""
-    script = os.path.join(APP_DIR, "tools", "lyra-link.sh")
-    if not os.path.isfile(script):
-        return
+def _relink_projection(uid=None):
+    """授权变更后重新投影软链到设备目录（非阻塞，失败静默）。
+
+    带 uid：按该 fnOS 用户自己的备份根与授权目录投影（各用户各自的 device 目录）；
+    不带：沿用旧行为（lyra-storage.json 的 localRoot + 进程环境里的授权列表）。
+    """
     try:
-        subprocess.Popen(["bash", script], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, close_fds=True)
-    except OSError:
+        backup_info.relink_projection(str(uid or ""))
+    except Exception:
         pass
 
 
@@ -858,19 +885,39 @@ def save_lyra_setting(key, value):
     os.replace(tmp, path)
 
 
-def delete_mode():
-    value = str((load_lyra_settings().get("settings") or {}).get("deleteMode") or "").strip().lower()
+def delete_mode(uid=None):
+    """该 fnOS 用户的删除方式；没设过就回落全局旧值（升级兼容）。"""
+    value = ""
+    if uid:
+        try:
+            import user_settings
+            value = str((user_settings.load(uid) or {}).get("deleteMode") or "")
+        except Exception:
+            value = ""
+    if not value:
+        value = str((load_lyra_settings().get("settings") or {}).get("deleteMode") or "")
+    value = value.strip().lower()
     return value if value in DELETE_MODES else "system"
 
 
-def save_delete_mode(mode):
+def save_delete_mode(mode, uid=None):
     mode = str(mode or "").strip().lower()
     if mode not in DELETE_MODES:
         return False, "删除方式只能是 system（系统回收站）或 direct（直接删除）"
-    try:
-        save_lyra_setting("deleteMode", mode)
-    except Exception as e:
-        return False, str(e)
+    if uid:
+        try:
+            import user_settings
+            data = user_settings.load(uid)
+            data["deleteMode"] = mode
+            if not user_settings.save(uid, data):
+                return False, "写入用户设置失败"
+        except Exception as e:
+            return False, str(e)
+    else:
+        try:
+            save_lyra_setting("deleteMode", mode)
+        except Exception as e:
+            return False, str(e)
     return True, "删除方式已保存：" + DELETE_MODE_LABELS[mode]
 
 
@@ -1238,13 +1285,30 @@ def _account_cleanup():
             ACCOUNT_SESSIONS.pop(sid, None)
 
 
-def account_start():
+def account_start(uid=""):
+    """开一次扫码登录会话，并记下发起人的 fnOS uid。
+
+    会话按发起人归属：别人拿到 sid 也看不到二维码、拿不到轮询结果
+    （2026-12-27，防止普通用户抢管理员的扫码会话）。
+    """
     with ACCOUNT_LOCK:
         _account_cleanup()
         s = XiaomiQRLogin().start()
         sid = secrets.token_hex(16)
+        s.owner_uid = str(uid or "")
         ACCOUNT_SESSIONS[sid] = s
         return sid, s
+
+
+def _session_owner_ok(session, gw):
+    """二维码会话是否属于当前请求者。本机直连（无网关头）视作运维通道放行。"""
+    owner = str(getattr(session, "owner_uid", "") or "")
+    uid = str((gw or {}).get("uid") or "")
+    if not owner or not uid:
+        return True
+    if owner == uid:
+        return True
+    return bool((gw or {}).get("admin")) and uid == "1000"
 
 
 def account_poll(sid, gw=None):
@@ -1252,6 +1316,8 @@ def account_poll(sid, gw=None):
         s = ACCOUNT_SESSIONS.get(sid)
     if not s:
         return {"state": "expired"}
+    if not _session_owner_ok(s, gw):
+        return {"state": "forbidden", "error": "这个二维码不是你的登录会话，请重新扫码"}
     state = s.poll()
     if state == "confirmed" and s.credentials:
         cred = s.credentials
@@ -1324,18 +1390,52 @@ def account_poll(sid, gw=None):
     return {"state": state}
 
 
-def account_status():
+def account_status(uid=None):
+    """小米账号状态：按 fnOS 用户判定归属（2026-12-27 口径）。
+
+    本机同一时间只有一个活动小米会话（core 侧单会话），所以「是否登录」分两层：
+      ① 会话层：HC 里有没有活动登录；
+      ② 归属层：活动会话的 accountKey 是否等于该 fnOS 用户绑定的那个。
+    两层都成立才算「这个用户已登录」；否则只告诉他自己绑的是哪个尾号，
+    以及「本机当前登录的是另一个账号」，**不暴露别人的 userId / 昵称**。
+    本机所有者（uid 1000 管理员）保持全量视图，用于运维与换绑。
+    """
     res = HC.call("interconnect.getAccountStatus", {}, timeout=8)
     err = res.get("_error", "")
-    return {
+    logged_in = bool(res.get("loggedIn"))
+    out = {
         "ok": not err,
-        "loggedIn": bool(res.get("loggedIn")),
+        "loggedIn": logged_in,
         "userId": res.get("userId") or "",
         "displayName": res.get("displayName") or "",
         "tokenAvailable": bool(res.get("tokenAvailable")),
         "localSession": os.path.isfile(os.path.join(HC_ACCOUNT_DIR, "session.json")),
         "error": err,
     }
+    uid = str(uid or "")
+    if not uid:
+        return out
+    try:
+        active_key = _storage_account_key()
+    except Exception:
+        active_key = ""
+    row = users_map.get(uid) or {}
+    xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+    bound_key = str(xi.get("accountKey") or "")
+    mine = bool(bound_key) and bound_key == active_key and logged_in
+    out.update({
+        "own": mine,
+        "bound": bool(bound_key),
+        "boundTail": str(xi.get("tail") or ""),
+        # 本机当前活动会话不属于本人时，前端据此提示「换绑/退出要管理员操作」
+        "activeIsOther": bool(logged_in and active_key and bound_key and active_key != bound_key),
+        "activeUnbound": bool(logged_in and active_key and not bound_key),
+    })
+    if not mine:
+        # 别人的会话信息一律不下发
+        out.update({"loggedIn": False, "userId": "", "displayName": "",
+                    "tokenAvailable": False, "localSession": False})
+    return out
 
 
 # ── 备份账号登记（记录登录过的小米账号，供多账号同时在线使用）──────────────
@@ -2156,8 +2256,12 @@ def save_backup_root(new_path):
     return True, "已保存；备份根切到 %s（账号目录自动匹配，重启应用后 SMB 共享生效）" % new_path
 
 
-def save_receive_dir(new_dir):
-    """更新 RECEIVE_DIR 并热更新 HC；不重启 Web（否则会掐断当前请求）。"""
+def save_receive_dir(new_dir, uid=None):
+    """更新 RECEIVE_DIR 并热更新 HC；不重启 Web（否则会掐断当前请求）。
+
+    接收目录本批仍是全局单值（互传归管理员）；保存后默认追加进当前用户的
+    文件管理列表，方便在「文件管理」页看到它（口径见 README P0 #3）。
+    """
     global RECEIVE_DIR
     new_dir = (new_dir or "").strip()
     if not new_dir.startswith("/") or not re.match(r"^/\S+$", new_dir):
@@ -2197,6 +2301,11 @@ def save_receive_dir(new_dir):
     if res.get("_error"):
         # 热更新失败不算保存失败：env 已落盘，下次 HC 启动会按新目录初始化。
         write_user_error("接收目录已保存，但 HC 热更新失败：%s" % res.get("_error"))
+    if uid:
+        try:
+            users_map.add_folder(uid, new_dir)
+        except Exception:
+            pass
     return True, ""
 
 
@@ -3292,6 +3401,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/status":
             data = service_status()
             data["remote"] = remote_status()
+            # 远程协助账号目录属于本机所有者：普通用户不该看到别人登录过哪些账号
+            if not self._is_owner():
+                data["remote"] = dict(data["remote"], accounts=[])
             return self._json(data)
         if p == "/api/devices":
             res = HC.call("interconnect.listDevices", {}, timeout=10)
@@ -3342,14 +3454,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "name": read_device_name(),
                                "default": default_device_name()})
         if p == "/api/account/status":
-            return self._json(account_status())
+            return self._json(account_status(self._scope_uid()))
         if p == "/api/account/qr-image":
             sid = (urllib.parse.parse_qs(parsed.query).get("sid") or [""])[0]
             with ACCOUNT_LOCK:
                 s = ACCOUNT_SESSIONS.get(sid)
                 body = s.qr_bytes if s else b""
+                allowed = bool(s) and _session_owner_ok(s, self.gw)
             if not body:
                 return self._json({"ok": False, "error": "二维码已过期，请重新获取"}, 404)
+            if not allowed:
+                return self._json({"ok": False, "error": "这个二维码不是你的登录会话"}, 403)
             return self._bytes(body, "image/png")
         if p == "/api/account/qr-poll":
             sid = (urllib.parse.parse_qs(parsed.query).get("sid") or [""])[0]
@@ -3389,10 +3504,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/backup/accounts":
             return self._json(backup_accounts_view())
         if p == DELETE_MODE_SETTING:
-            return self._json({"ok": True, "delete_mode": delete_mode(),
+            return self._json({"ok": True, "delete_mode": delete_mode(self._scope_uid()),
                                "modes": list(DELETE_MODES), "labels": DELETE_MODE_LABELS})
         if p == "/api/settings/logging":
-            level, days = load_logging_config()
+            level, days = load_logging_config(self._scope_uid())
             return self._json({"ok": True, "level": level, "keep_days": days,
                                "levels": list(LOG_LEVELS), "keep_options": list(LOG_KEEP_DAYS)})
         if p == "/api/cloud-registration/status":
@@ -3407,28 +3522,73 @@ class Handler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             return self._json(cloud_registration("list", (qs.get("accountKey") or [""])[0]))
         if p == "/api/fileshare/info":
-            out = {"available": False, "folders": [], "reason": "", "broadcast": {}}
+            out = {"available": False, "folders": [], "rows": [], "reason": "", "broadcast": {}}
             try:
                 uid = self._scope_uid()
-                # 默认位置 = 该 fnOS 用户自己的文件夹（/vol<N>/<uid>/hyper）；
-                # 用户授权了就以授权目录为准。备份设置本身是全局一份，不按 uid 分。
                 out["default_root"] = backup_info.user_container(uid)
                 out["data_root"] = users_map.data_root(uid)
+                # 备份根（= SMB 共享根）：备份设置里设的 path，没设过回落第一个授权目录
+                out["backup_root"] = backup_info._container_dir()
+                # 这个备份根到底是不是用户设过的、目录在不在：
+                # 没设过时别把「还没建出来的默认位置」显示成他配置过的路径。
+                try:
+                    _sv = backup_info.settings_view()
+                except Exception:
+                    _sv = {}
+                out["backup_root_configured"] = bool(_sv.get("pathConfigured"))
+                out["backup_root_exists"] = os.path.isdir(str(out["backup_root"] or ""))
                 # 文件管理只显示属于本 fnOS 用户的目录（/vol<N>/<uid>/...），
                 # 管理员也一样——不能看到别人的授权目录。
                 def _mine(path):
                     p = str(path or "").rstrip("/")
                     return any(p.startswith("/%s/%s/" % (v, uid)) or p == "/%s/%s" % (v, uid)
                                for v in ("vol1", "vol2", "vol3", "vol4"))
-                out["folders"] = [f for f in trim_api.shared_folders()
-                                  if not _is_backup_authorized_path(f) and _mine(f)]
+                # 系统里真实授权给本应用的目录（应用只能读到这些）
+                try:
+                    shared = [f for f in trim_api.shared_folders()
+                              if not _is_backup_authorized_path(f) and _mine(f)]
+                except Exception:
+                    shared = []
+                shared_set = set(str(f).rstrip("/") for f in shared)
+                # 文件管理列表 = 该用户的授权目录列表（可多个、互相独立）
+                listed = []
+                for path in users_map.folders(uid):
+                    p2 = str(path).rstrip("/")
+                    if p2 and p2 not in listed:
+                        listed.append(p2)
+                # 2026-12-27：不再把系统里「顺手共享过」的目录补进列表。
+                # 那会让用户看到自己从没在应用里授权过的路径（用户反馈「路径串了」），
+                # 现在列表只认 users_map 里该用户自己的授权记录；shared 只作为标志位。
+                devdir = os.path.join(out["backup_root"], "device")
+                rows = []
+                for p2 in listed:
+                    name = os.path.basename(p2) or p2
+                    rows.append({
+                        "path": p2,
+                        "name": name,
+                        "exists": os.path.isdir(p2),
+                        "readable": os.access(p2, os.R_OK),
+                        "shared": p2 in shared_set,
+                        "projection": os.path.join(devdir, name),
+                    })
+                out["rows"] = rows
+                out["folders"] = [r["path"] for r in rows if r["exists"]]
                 # 互传保存目录常驻展示：它是应用自己的接收目录，前端不允许取消授权
                 out["receive_dir"] = self._scope_receive_dir()
                 out["available"] = True
             except Exception as e:
                 out["reason"] = str(e)
             try:
-                out["smb_guard"] = smb_guard()
+                guard = smb_guard()
+                if not self._is_owner():
+                    # 普通用户只看自己的共享：系统 samba 文件清单与别的 uid 不暴露
+                    mine_uid = str(self._scope_uid() or "")
+                    guard = dict(guard,
+                                 system=[],
+                                 fixed=[],
+                                 shares=[s for s in (guard.get("shares") or [])
+                                         if str(s) == mine_uid])
+                out["smb_guard"] = guard
             except Exception as e:
                 out["smb_guard"] = {"ok": False, "warnings": [str(e)]}
             try:
@@ -3480,20 +3640,22 @@ class Handler(BaseHTTPRequestHandler):
     # 只串一个小米账号），所以普通用户也要能扫码登录 / 退出自己的那份。
     _POST_USER_ALLOWED = ("/api/send", "/api/refresh", "/api/ping", "/api/backup/verify",
                           "/api/my-smb", "/api/account/qr", "/api/account/logout",
-                          "/api/fileshare/claim", "/api/diag/client")
+                          "/api/fileshare/claim", "/api/diag/client",
+                          # 2026-12-26 口径：这些设置按 fnOS 用户单独存，普通用户可改自己的那份
+                          "/api/fileshare/revoke", "/api/backup/settings",
+                          "/api/settings/logging", "/api/settings/delete-mode")
 
     # 设备级 / 全局配置的写操作：只有本机所有者（uid 1000 的管理员）能改。
     # 数据类操作（备份批次删除/恢复/清理、取消自己目录的授权）仍按管理员放行 ——
     # 它们只作用于自己的容器（scope 已按 uid 隔离）。
     _OWNER_WRITE = (
         "/api/remote/start", "/api/remote/stop",
-        "/api/backup/settings", "/api/backup/schedule",
+        "/api/backup/schedule",
         "/api/backup/accounts",
         "/api/device-name",
         "/api/settings/receive-dir", "/api/settings/account-scope",
         "/api/settings/backup-root", "/api/settings/fs-broadcast",
-        "/api/settings/remote-enabled", "/api/settings/logging",
-        "/api/settings/delete-mode",
+        "/api/settings/remote-enabled",
         "/api/cloud-registration",
         "/api/accounts-bind", "/api/users-map",
         "/api/audio/device",
@@ -3815,24 +3977,33 @@ class Handler(BaseHTTPRequestHandler):
                                "message": "广播名称已保存，妙播已重启生效"})
         if p == "/api/account/qr":
             try:
-                sid, s = account_start()
+                sid, s = account_start(self._scope_uid())
             except Exception as e:
                 return self._json({"ok": False, "error": str(e)}, 500)
             return self._json({"ok": True, "sid": sid,
                                "qr_url": "/api/account/qr-image?sid=" + urllib.parse.quote(sid),
                                "login_url": s.login_url})
         if p == "/api/account/logout":
+            # 本机只有一个活动小米会话：只有它的归属者（或本机所有者）才能退出，
+            # 免得普通用户把管理员/别人的会话踢下线。
+            st = account_status(self._scope_uid())
+            if not self._is_owner() and not st.get("own"):
+                return self._json({
+                    "ok": False,
+                    "error": "本机当前登录的不是你的小米账号，不能由你退出（请让本机所有者操作）",
+                }, 403)
             return self._json(account_logout())
         if p == RECEIVE_DIR_SETTING:
             data = self._body_json()
-            ok, err = save_receive_dir(str(data.get("receive_dir") or ""))
+            ok, err = save_receive_dir(str(data.get("receive_dir") or ""), self._scope_uid())
             if not ok:
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "receive_dir": str(data.get("receive_dir")).strip(),
                                "message": "接收目录已保存并热更新（旧文件不搬迁）"})
         if p == LOGGING_SETTING:
             data = self._body_json()
-            ok, msg = save_logging_config(data.get("level"), data.get("keep_days"))
+            ok, msg = save_logging_config(data.get("level"), data.get("keep_days"),
+                                          self._scope_uid())
             if not ok:
                 return self._json({"ok": False, "error": msg}, 400)
             return self._json({"ok": True, "message": msg,
@@ -3927,10 +4098,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "未知操作"}, 400)
         if p == DELETE_MODE_SETTING:
             data = self._body_json()
-            ok, msg = save_delete_mode(data.get("delete_mode"))
+            ok, msg = save_delete_mode(data.get("delete_mode"), self._scope_uid())
             if not ok:
                 return self._json({"ok": False, "error": msg}, 400)
-            return self._json({"ok": True, "delete_mode": delete_mode(), "message": msg})
+            return self._json({"ok": True, "delete_mode": delete_mode(self._scope_uid()),
+                               "message": msg})
         if p == ACCOUNT_SCOPE_SETTING:
             data = self._body_json()
             ok, err = save_account_scope(str(data.get("account_scope") or ""))
@@ -3979,13 +4151,15 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "目录已选中，但应用读不进去（%s）。这一项需要管理员用「授权目录」"
                              "把该目录授权给澎湃互联，或者让管理员按同样属主权限建好目录。" % exc,
                 }, 403)
-            if not users_map.data_root(uid):
-                # 首次授权即定数据根：备份、互传、SMB 共享都跟着这个目录走
-                ok, err = users_map.set_storage(uid, data_root=norm)
-                if not ok:
-                    return self._json({"ok": False, "error": err}, 400)
-            users_map.sync_share(uid)          # 有数据根了 → 该用户的 SMB 共享段立刻生成
-            return self._json({"ok": True, "path": norm,
+            # 2026-12-26 口径：一次授权只是往该用户的文件管理列表里加一项，
+            # 不再把它升格成全局数据根 —— 备份根只在「备份」页设定，
+            # SMB 共享根跟着备份根走（没设过备份根时才回落第一个授权目录）。
+            ok, err, folders = users_map.add_folder(uid, norm)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            users_map.sync_share(uid)          # 备份根没设过时，共享段跟着第一个授权目录
+            _relink_projection(uid)
+            return self._json({"ok": True, "path": norm, "folders": folders,
                                "dataRoot": users_map.data_root(uid),
                                "share": users_map.hyper_share(uid)})
         if p == "/api/fileshare/revoke":
@@ -4002,10 +4176,15 @@ class Handler(BaseHTTPRequestHandler):
                                    "error": "只能取消自己账号目录下的授权（当前：/vol*/%s/）" % uid}, 403)
             try:
                 trim_api.del_shared_folder(path)
-                _relink_projection()
-                return self._json({"ok": True, "path": path})
             except Exception as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
+                # 系统侧已经撤掉（或本来就没授）也照样把列表项删掉，别让列表卡住
+                pass
+            ok, err, folders = users_map.remove_folder(uid, norm)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 400)
+            users_map.sync_share(uid)
+            _relink_projection(uid)
+            return self._json({"ok": True, "path": path, "folders": folders})
         return self._json({"error": "unknown api"}, 404)
 
 
@@ -4145,11 +4324,21 @@ def main():
     except Exception as exc:
         print("[smb-share] 对账失败：%s" % exc, flush=True)
 
+    try:
+        # 启动时按 fnOS 用户各自重投影一次（各自的备份根 + 授权目录）
+        for _row in users_map.view():
+            _uid = str(_row.get("uid") or "")
+            if _uid:
+                backup_info.relink_projection(_uid)
+    except Exception:
+        pass
+
     def _maintenance_loop():
         while True:
             try:
-                backup_info.run_scheduled()
-                backup_info.auto_purge_all()
+                # 按 fnOS 用户逐个跑：定时维护与回收站清理都在各自的容器里
+                backup_info.run_scheduled_all()
+                backup_info.purge_all_users()
                 backup_reception.scan()
                 sync_secondary_smb_state()      # 主账号登录状态变化时校正副账号目录权限
             except Exception:

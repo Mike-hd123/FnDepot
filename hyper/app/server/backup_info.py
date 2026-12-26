@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import shutil
 import time
@@ -580,22 +581,25 @@ def user_receive_dir(uid):
 
 
 def _container_dir():
-    """公共容器（备份根）目录。"""
+    """该 fnOS 用户的备份根目录。
+
+    2026-12-26 口径：备份根只认**备份设置里的 path**（按 fnOS 用户单独存）；
+    没设过就回落该用户第一个授权目录；两者都没有才用他自己的默认位置
+    /vol<N>/<uid>/hyper。绝不回落到别的用户目录。
+    """
     cfg = _read_json(_state_path()) or {}
     configured = str(((cfg.get("settings") or {}).get("path") or "")).strip().rstrip("/")
     uid = get_scope()
     if uid:
-        # 多用户（2026-12-26 用户定稿）：备份设置全局一份、不按 uid 分，
-        # 目录就是「用户授权进来的那个」——授权即带过来，设置什么就是什么；
-        # 还没授权时用该 fnOS 用户自己的文件夹 /vol<N>/<uid>/hyper（默认位置）。
-        # 绝不回落到别的用户目录，否则管理员也能看到别人的备份。
         try:
-            import users_map
-            root = str(users_map.data_root(uid) or "").rstrip("/")
+            import user_settings
+            root = str(user_settings.backup_root(uid) or "").rstrip("/")
         except Exception:
             root = ""
         if root and os.path.isdir(root):
             return root
+        # 老数据：备份设置还是全局一份（往往就是 uid 1000 的容器），
+        # 只有该路径落在本人空间里才认，否则一律用默认位置。
         if configured and os.path.isdir(configured) and _owned_by(configured, uid):
             return configured
         return user_container(uid)
@@ -755,7 +759,8 @@ def overview():
     except Exception:
         pass
     cfg = (_read_json(_state_path()) or {}) if state_ok else {}
-    settings = cfg.get("settings") or {}
+    # 有数据范围时用该用户自己的设置（保留份数/定时/路径各自一份）
+    settings = _settings()[1] if state_ok else {}
     base, accdir, devdir = _find_backup_root()
 
     snap_devs, live_devs = _snapshot_devices(), _live_devices()
@@ -826,13 +831,25 @@ def overview():
             disk_used = max(0, disk_total - disk_free)
     except (OSError, AttributeError):
         pass
+    scope_uid = get_scope()
+    eff_path = str(base or settings.get("path") or "").rstrip("/")
+    eff_exists = bool(eff_path) and os.path.isdir(eff_path)
+    conf_path = str(settings.get("path") or "").rstrip("/")
+    if scope_uid and not _owned_by(conf_path, scope_uid):
+        conf_path = ""
     return {
         "available": readable,
         # 状态文件读不到时这三项返回 None（界面显示「未知」），不要伪装成「已停用」
         "receiver_enabled": (bool(cfg.get("receiverEnabled")) if state_ok else None),
         "receiver_paused": (bool(cfg.get("receiverPaused")) if state_ok else None),
-        "path": base or settings.get("path") or "",
-        "configured_path": settings.get("path") or "",
+        # 2026-12-27：没设过备份目录、默认位置也不存在时 path 返回空，
+        # 只给 suggested_path 提示「默认位置（尚未创建）」，别显示成已配置的路径。
+        "path": eff_path if (eff_exists or conf_path) else "",
+        "path_exists": eff_exists,
+        "path_configured": bool(conf_path),
+        "suggested_path": eff_path if not eff_exists else "",
+        # 只回本用户空间里的路径；别的用户的路径（往往就是 uid 1000 的容器）不给
+        "configured_path": conf_path,
         "legacy": legacy,
         "retention": settings.get("retention") if state_ok else None,
         "schedule_enabled": bool(settings.get("scheduleEnabled")) if state_ok else False,
@@ -1287,9 +1304,32 @@ def list_op_log(limit=50):
     return list(reversed(rows))[:max(1, int(limit))]
 
 
-def _settings():
+def _settings_global():
+    """全局旧键（升级兼容用）：backup-state.json 的 settings。"""
     cfg = _read_json(_state_path()) or {}
-    return cfg, (cfg.get("settings") or {})
+    st = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
+    return cfg, st
+
+
+def _settings():
+    """(配置, 设置)。
+
+    有数据范围时叠加该 fnOS 用户自己的备份设置（user-settings/<uid>.json 的 backup），
+    管理员也一样；没有范围（本机直连运维通道）就只读全局旧键。
+    """
+    cfg, st = _settings_global()
+    uid = get_scope()
+    if uid:
+        try:
+            import user_settings
+            over = user_settings.load(uid).get("backup")
+            if isinstance(over, dict):
+                merged = dict(st)
+                merged.update(over)
+                st = merged
+        except Exception:
+            pass
+    return cfg, st
 
 
 def enforce_retention(dry_run=False, account=""):
@@ -1415,6 +1455,19 @@ def schedule_status():
     """定时维护状态：下次执行时间、上次执行结果。"""
     cfg, st = _settings()
     sched = cfg.get("schedule") if isinstance(cfg.get("schedule"), dict) else {}
+    uid = get_scope()
+    last_run = int(sched.get("last_run") or 0)
+    last_result = str(sched.get("last_result") or "")
+    if uid:
+        # 定时维护按 fnOS 用户各跑各的：上次执行时间也各记一份
+        try:
+            import user_settings
+            b = user_settings.load(uid).get("backup")
+            if isinstance(b, dict):
+                last_run = int(b.get("last_run") or 0)
+                last_result = str(b.get("last_result") or "")
+        except Exception:
+            pass
     now = time.time()
     nxt = ""
     enabled = bool(st.get("scheduleEnabled"))
@@ -1430,9 +1483,9 @@ def schedule_status():
         except (TypeError, ValueError):
             nxt = ""
     return {"enabled": enabled, "time": when, "next_run": nxt,
-            "last_run": int(sched.get("last_run") or 0),
-            "last_run_human": _stamp(int(sched.get("last_run") or 0)),
-            "last_result": str(sched.get("last_result") or ""),
+            "last_run": last_run,
+            "last_run_human": _stamp(last_run),
+            "last_result": last_result,
             "note": ("定时维护：到点按「保留份数」把多出的批次移入回收站、"
                      "清理过期回收站条目。真正的备份由手机端发起，本机无法主动触发。")}
 
@@ -1441,6 +1494,16 @@ def run_scheduled(force=False):
     """调度入口：到点执行本地维护；force=True 立即执行一次。"""
     cfg, st = _settings()
     sched = cfg.get("schedule") if isinstance(cfg.get("schedule"), dict) else {}
+    uid = get_scope()
+    last_run = int(sched.get("last_run") or 0)
+    if uid:
+        try:
+            import user_settings
+            b = user_settings.load(uid).get("backup")
+            if isinstance(b, dict):
+                last_run = int(b.get("last_run") or 0)
+        except Exception:
+            pass
     now = int(time.time())
     if not force:
         if not st.get("scheduleEnabled"):
@@ -1456,7 +1519,7 @@ def run_scheduled(force=False):
         due = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
         if now < due:
             return {"ok": True, "skipped": "未到时间"}
-        if int(sched.get("last_run") or 0) >= int(due):
+        if last_run >= int(due):
             return {"ok": True, "skipped": "今天已执行"}
     parts = []
     try:
@@ -1471,32 +1534,190 @@ def run_scheduled(force=False):
     except Exception as e:
         parts.append("回收站清理失败：%s" % e)
     result = "；".join(parts)
-    cfg = _read_json(OWN_STATE_JSON) or {}
-    cfg["schedule"] = {"last_run": now, "last_result": result}
-    _write_state(cfg)
+    if uid:
+        try:
+            import user_settings
+            user_settings.save_backup_settings(uid, {"last_run": now, "last_result": result})
+        except Exception:
+            pass
+    else:
+        cfg = _read_json(OWN_STATE_JSON) or {}
+        cfg["schedule"] = {"last_run": now, "last_result": result}
+        _write_state(cfg)
     op_log("schedule", result, forced=bool(force))
     return {"ok": True, "result": result, "at": now}
+
+
+def _fnos_uids():
+    """可归属数据的 fnOS 用户 uid 列表（后台线程按用户逐个跑用）。"""
+    try:
+        import users_map
+        return [str(u.get("uid") or "") for u in users_map.fnos_users() if u.get("uid")]
+    except Exception:
+        return []
+
+
+def run_scheduled_all():
+    """定时维护入口（后台线程用）：按 fnOS 用户逐个跑，各自的时间/保留份数互不影响。"""
+    out = []
+    prev = get_scope()
+    uids = _fnos_uids()
+    if not uids:
+        return out
+    for uid in uids:
+        if not uid:
+            continue
+        set_scope(uid)
+        try:
+            r = run_scheduled()
+        except Exception as e:
+            r = {"ok": False, "error": str(e)}
+        if not r.get("skipped"):
+            out.append({"uid": uid, "result": r})
+    set_scope(prev)
+    return out
+
+
+def purge_all_users(days=None):
+    """回收站过期清理：按 fnOS 用户逐个清（各在自己的容器里，互不影响）。"""
+    total = 0
+    prev = get_scope()
+    uids = _fnos_uids()
+    for uid in uids:
+        set_scope(uid)
+        try:
+            total += auto_purge_all(days)
+        except Exception:
+            pass
+    set_scope(prev)
+    if not uids:
+        total += auto_purge_all(days)
+    return total
 
 # ── 跨设备恢复（迁移澎湃备份的 restoreViewSource / restoreDevice 开关）──────────
 def settings_view():
     cfg, st = _settings()
+    uid = get_scope()
+    configured = str(st.get("path") or "").strip().rstrip("/")
+    if configured and (not uid or _owned_by(configured, uid)):
+        source = "settings"
+    elif uid and _user_folders(uid):
+        source = "folder"
+    else:
+        source = "default"
+    effective = str((_container_dir() if uid else configured) or "").rstrip("/")
+    effective_exists = bool(effective) and os.path.isdir(effective)
     return {
         "crossDeviceRestore": bool(st.get("crossDeviceRestore")),
         "retention": int(st.get("retention") or 0),
         "scheduleEnabled": bool(st.get("scheduleEnabled")),
         "scheduleTime": str(st.get("scheduleTime") or ""),
         "displayName": str(st.get("displayName") or ""),
-        # path 是全局配置（往往就是 uid 1000 的容器）；有数据范围时只报本用户容器，
-        # 否则别的用户会从备份设置里读到 /vol2/1000/hyper 这种别人的路径。
-        "path": _container_dir() if get_scope() else str(st.get("path") or ""),
+        # 有数据范围时只报本用户容器，否则别的用户会从备份设置里读到别人的路径。
+        # 2026-12-27：没设过自己的备份目录、默认位置也还没建出来时，path 返回空，
+        # 只给 suggestedPath 让界面提示「默认位置在这里（尚未创建）」——
+        # 否则用户会看到一个自己从没设过、也不存在的路径（「路径串了」）。
+        "path": (effective if (source != "default" or effective_exists) else ""),
+        "pathExists": effective_exists,
+        "suggestedPath": (effective if source == "default" else ""),
+        # 是否已在备份页设定过自己的备份目录（没设过时界面提示去设定）
+        "pathConfigured": source == "settings",
+        "pathSource": source,
     }
+
+
+def _user_folders(uid):
+    """该 fnOS 用户的文件管理授权目录列表（没有就空列表）。"""
+    try:
+        import users_map
+        return users_map.folders(uid)
+    except Exception:
+        return []
+
+
+def relink_projection(uid=""):
+    """授权目录 / 备份根变更后，重新把授权目录投影到设备目录（非阻塞，失败静默）。
+
+    带 uid：按该 fnOS 用户自己的备份根与授权目录投影（各用户各自的 device 目录）；
+    不带：沿用旧行为（lyra-storage.json 的 localRoot + 进程环境里的授权列表）。
+    """
+    # 运行时 APP_DIR 由启动脚本注入；源码树里 tools 在应用根上一级
+    here = os.path.dirname(os.path.abspath(__file__))
+    app_dir = os.environ.get("APP_DIR") or os.path.dirname(here)
+    cands = [os.path.join(app_dir, "tools", "lyra-link.sh"),
+             os.path.join(os.path.dirname(os.path.dirname(here)), "tools", "lyra-link.sh")]
+    script = next((c for c in cands if os.path.isfile(c)), "")
+    if not script:
+        return
+    env = dict(os.environ)
+    if uid:
+        try:
+            import user_settings
+            root = str(user_settings.backup_root(uid) or "").rstrip("/")
+        except Exception:
+            root = ""
+        if not root:
+            return
+        env["MH_LINK_ROOT"] = root
+        env["MH_LINK_PATHS"] = ":".join(_user_folders(uid))
+    try:
+        subprocess.Popen(["bash", script], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True, env=env)
+    except OSError:
+        pass
 
 
 def update_settings(patch):
     """允许改的字段白名单，其余忽略。"""
     allowed = {"crossDeviceRestore": bool, "retention": int,
                "scheduleEnabled": bool, "scheduleTime": str,
-               "displayName": str}
+               "displayName": str, "path": str}
+    uid = get_scope()
+    if uid:
+        try:
+            import user_settings
+        except Exception:
+            user_settings = None
+        if user_settings is not None:
+            cur = user_settings.backup_settings(uid)
+            want = {}
+            for k, cast in allowed.items():
+                if k not in patch:
+                    continue
+                try:
+                    val = cast(patch[k])
+                except (TypeError, ValueError):
+                    continue
+                if k == "path":
+                    val = str(val).strip().rstrip("/")
+                    if not val.startswith("/"):
+                        return {"ok": False, "error": "备份目录必须是绝对路径",
+                                "settings": settings_view()}
+                    if not os.path.isdir(val):
+                        return {"ok": False, "error": "备份目录不存在或不可读：%s" % val,
+                                "settings": settings_view()}
+                    if not _owned_by(val, uid):
+                        return {"ok": False, "error": "只能把自己的目录设为备份目录（/vol*/%s/）" % uid,
+                                "settings": settings_view()}
+                if cur.get(k) != val:
+                    want[k] = val
+            ok, changed = user_settings.save_backup_settings(uid, want)
+            if not ok:
+                return {"ok": False, "error": "写入用户设置失败", "settings": settings_view()}
+            if changed.get("path"):
+                try:
+                    import users_map
+                    users_map.sync_share(uid)   # 备份根变了 → SMB 共享根跟着走
+                except Exception:
+                    pass
+                try:
+                    relink_projection(uid)
+                except Exception:
+                    pass
+            if changed:
+                op_log("settings", ", ".join("%s=%s" % (k, v) for k, v in changed.items()))
+            return {"ok": True, "changed": changed, "settings": settings_view()}
+    # 无数据范围：老全局路径（本机运维通道）
     cfg = _read_json(OWN_STATE_JSON) or {}
     st = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
     changed = {}

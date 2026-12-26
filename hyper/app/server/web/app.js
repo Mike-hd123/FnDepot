@@ -11,7 +11,10 @@ const USER_POST_ALLOWED = ['/api/backup/verify',
                            '/api/account/qr', '/api/account/logout',   // 登录自己的小米账号
                            '/api/my-smb',        // 填自己的 Samba 密码（每个用户一份）
                            '/api/fileshare/claim',   // 授权完回填数据根
-                           '/api/diag/client'];      // 授权失败时回传宿主原文
+                           '/api/diag/client',       // 授权失败时回传宿主原文
+                           // 以下设置按 fnOS 用户单独存，普通用户可改自己的那份
+                           '/api/fileshare/revoke', '/api/backup/settings',
+                           '/api/settings/logging', '/api/settings/delete-mode'];
 const api = async (p, opt) => {
   const method = String((opt && opt.method) || 'GET').toUpperCase();
   if (method !== 'GET' && me.loaded && !me.admin &&
@@ -1105,7 +1108,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227r';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227t';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -1281,6 +1284,17 @@ async function loadAccount() {
     `<div><span>账号</span><b>${esc(a.displayName || a.userId || '-')}</b></div>` +
     `<div><span>证书</span><b class="${a.tokenAvailable ? 'ok' : 'warn'}">${a.tokenAvailable ? '已就绪' : '生成中/未就绪'}</b></div>` +
     `<div><span>本地会话</span><b>${a.localSession ? '有' : '无'}</b></div>`;
+  // 本机同一时间只有一个活动小米会话：不属于本人时只说清楚归属，
+  // 不显示别人的 userId / 昵称（2026-12-27 账号归属隔离）。
+  if (a.activeIsOther) {
+    $('#accountStatus').innerHTML +=
+      `<div><span>归属</span><b class="warn">本机当前登录的是另一个小米账号` +
+      (a.boundTail ? `；你绑定的是尾号 ${esc(a.boundTail)}` : '；你还没有绑定自己的小米账号') +
+      `，退出/换绑要本机所有者操作</b></div>`;
+  } else if (a.activeUnbound) {
+    $('#accountStatus').innerHTML +=
+      `<div><span>归属</span><b class="warn">本机当前登录的账号还没绑定到你的 fnOS 用户</b></div>`;
+  }
   $('#accountLogin').textContent = a.loggedIn ? '重新登录' : '扫码登录';
   if (a.error) $('#accountStatus').innerHTML += `<div><span>错误</span><b class="warn">${esc(a.error)}</b></div>`;
   renderAccountUI(a);
@@ -1610,38 +1624,55 @@ async function loadFileShare() {
   // 数据目录：授权进来的那个就是备份根（备份设置全局一份、不按用户分）；
   // 还没授权时告诉他默认位置就是这个 fnOS 用户自己的文件夹。
   const rootHint = document.getElementById('fsRootHint');
+  const bkRoot = String(r.backup_root || '').trim();
+  const dr = String(r.data_root || '').trim();
+  const df = String(r.default_root || '').trim();
   if (rootHint) {
-    const dr = String(r.data_root || '').trim();
-    const df = String(r.default_root || '').trim();
-    rootHint.textContent = dr
-      ? ('数据目录：' + dr + '（备份、手机浏览、SMB 共享 XiaomiStorage 都用它）')
-      : ('还没授权目录。默认位置：' + (df || '—') + '；点「＋ 选择并授权目录」选它即可，也可以选别的文件夹。');
+    // 只在你真的设过、且目录确实存在时才说「备份目录是 X」，
+    // 否则用户会看到一个自己从没建过的路径（2026-12-27 反馈「路径串了」）。
+    const configured = r.backup_root_configured !== false;
+    const exists = r.backup_root_exists !== false;
+    if (bkRoot && configured && exists) {
+      rootHint.textContent = '备份目录：' + bkRoot + '（手机浏览与 SMB 共享 XiaomiStorage 都用它）';
+    } else if (bkRoot && configured && !exists) {
+      rootHint.textContent = '备份目录：' + bkRoot + '（目录还没创建，保存备份设置或首次备份时会建）';
+    } else {
+      rootHint.textContent = '还没设定备份目录。默认位置：' + (bkRoot || df || '—') +
+        (bkRoot && exists ? '' : '（尚未创建）') +
+        '；请在「备份」页设定，或点「＋ 选择并授权目录」添加要共享的文件夹。';
+    }
   }
-  const dirs = r.folders || [];
+  const rows = Array.isArray(r.rows) && r.rows.length
+    ? r.rows
+    : (r.folders || []).map((d) => ({ path: d, exists: true, readable: true, projection: '' }));
   // 互传保存目录常驻列表第一位：它是应用自己的接收目录，不能在这里取消授权
   const recv = String(r.receive_dir || '').trim();
-  const others = dirs.filter((d) => d !== recv);
+  const others = rows.filter((x) => x.path !== recv);
   const total = (recv ? 1 : 0) + others.length;
   set('fsDirCount', total + ' 个授权目录');
   if (!total) {
-    list.innerHTML = emptyState({ icon: '▤', text: '还没授权你的目录', sub: '点上方「＋ 选择并授权目录」选一个自己的文件夹（只授权给你自己）；没授权之前手机浏览和备份都用不了。' });
+    list.innerHTML = emptyState({ icon: '▤', text: '还没授权你的目录', sub: '点上方「＋ 选择并授权目录」选一个自己的文件夹（只授权给你自己）；可授权多个目录，互相独立。' });
     return;
   }
   let dirHtml = recv
     ? '<div class="dir-row"><span class="dir-path">▤ ' + esc(recv) +
       '<small class="dir-fixed">互传保存目录 · 不可取消，如需修改请到「设备互传 → 互传设置」调整</small></span></div>'
     : '';
-  dirHtml += others.map((d) =>
-    '<div class="dir-row"><span class="dir-path">▤ ' + esc(d) + '</span>' +
-    '<button class="ghost dir-del admin-only" data-path="' + esc(d) + '" style="padding:4px 10px;font-size:12px">取消授权</button></div>').join('');
+  dirHtml += others.map((x) => {
+    const state = x.exists === false ? '目录不存在' : (x.readable === false ? '应用读不进去' : '可读');
+    const meta = x.projection ? (state + ' · 投影到 ' + x.projection) : state;
+    return '<div class="dir-row"><span class="dir-path">▤ ' + esc(x.path) +
+      '<small class="dir-fixed">' + esc(meta) + '</small></span>' +
+      '<button class="ghost dir-del" data-path="' + esc(x.path) + '" style="padding:4px 10px;font-size:12px">删除</button></div>';
+  }).join('');
   list.innerHTML = dirHtml;
   list.querySelectorAll('.dir-del').forEach((b) => b.addEventListener('click', async () => {
-    if (!(await uiConfirm({ title: '取消目录授权', body: '手机将无法再浏览这个目录：\n' + b.dataset.path, ok: '取消授权', danger: true }))) return;
+    if (!(await uiConfirm({ title: '删除目录授权', body: '手机将无法再浏览这个目录：\n' + b.dataset.path, ok: '删除', danger: true }))) return;
     const rr = await api('/api/fileshare/revoke', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({path: b.dataset.path}),
     });
-    toast(rr.ok ? '已取消授权' : ('取消失败：' + (rr.error || '未知')), !rr.ok);
+    toast(rr.ok ? '已从列表删除并取消授权' : ('取消失败：' + (rr.error || '未知')), !rr.ok);
     if (rr.ok) loadFileShare();
   }));
 }
@@ -1650,7 +1681,7 @@ $('#fsAddDir') && $('#fsAddDir').addEventListener('click', async () => {
   try {
     const path = await pickAndAuthorizeSharedDir();
     if (!path) { toast('已取消或未选中目录'); return; }
-    // 回填后端：首次授权即定数据根，并立刻生成自己的 SMB 共享段（共享名 XiaomiStorage）
+    // 回填后端：把这次授权追加进该用户的文件管理列表（不再改写备份根）
     const r = await api('/api/fileshare/claim', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path }),
@@ -1660,7 +1691,7 @@ $('#fsAddDir') && $('#fsAddDir').addEventListener('click', async () => {
       reportClientError('claim 被拒', why, 'path=' + path);
       toast('授权被拒绝：' + why, true); await loadFileShare(); return;
     }
-    toast('已授权并设为你的数据目录：' + path);
+    toast('已加入文件管理列表：' + path);
     await loadFileShare();
     await loadBackupInfo();
     loadMySmb().catch(() => {});
@@ -1771,7 +1802,7 @@ async function loadBackupInfo() {
   if (root && r.path && !root.value) root.value = r.path;
   if (!box) return;
   if (!r.available) {
-    box.innerHTML = emptyState({ icon: '⇩', text: '还没配置备份目录', sub: '先去「文件管理」授权一个你自己的文件夹，备份才会落到那里。', cta: '去授权', href: '#fileshare' });
+    box.innerHTML = emptyState({ icon: '⇩', text: '还没设定你的备份目录', sub: '在下方「备份设置」里填一个你自己的目录后点保存；手机备份会落到那里。', cta: '去设定', href: '#backup' });
     return;
   }
   bkpRenderGrid();
@@ -1960,6 +1991,18 @@ async function bkpLoadSettings() {
   if (cb) cb.checked = !!bkpSettings.crossDeviceRestore;
   const lb = document.getElementById('bkpCrossLabel');
   if (lb) lb.textContent = bkpSettings.crossDeviceRestore ? '已开启' : '已关闭';
+  // 备份存放路径回显自己的那份；没设定过时提示去设定（空状态在设备网格里）
+  const root = document.getElementById('bkRootDir');
+  if (root && bkpSettings.path && document.activeElement !== root) root.value = bkpSettings.path;
+  const hint = document.getElementById('bkRootHint');
+  if (hint) {
+    hint.hidden = !!bkpSettings.pathConfigured;
+    const sug = bkpSettings.suggestedPath || bkpSettings.path || '';
+    hint.textContent = bkpSettings.pathConfigured ? ''
+      : ('还没设定你的备份目录。默认位置：' + (sug || '—') +
+         (bkpSettings.pathExists ? '' : '（尚未创建）') +
+         '；在上方填一个你自己的目录后点保存。');
+  }
   return bkpSettings;
 }
 
@@ -2210,11 +2253,13 @@ $('#saveBkpSettings') && $('#saveBkpSettings').addEventListener('click', async (
   // 保留份数 + 定时维护一次写完；存放路径走另一条接口（要授权 + 迁移）
   const schedOn = !!(document.getElementById('bkpSchedEnabled') || {}).checked;
   const schedAt = (document.getElementById('bkpSchedTime') || {}).value || '03:00';
+  const payload = {retention: n, scheduleEnabled: schedOn, scheduleTime: schedAt};
+  if (path) payload.path = path;
   const r1 = await api('/api/backup/settings', {method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({retention: n, scheduleEnabled: schedOn, scheduleTime: schedAt})});
+    body: JSON.stringify(payload)});
   if (!r1.ok) { toast('设置保存失败：' + (r1.error || '未知错误'), true); return; }
-  if (path) {
+  if (path && me.admin) {
     const r2 = await api('/api/settings/backup-root', {method: 'POST',
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify({path: path})});
     if (!r2.ok) { toast('存放路径保存失败：' + (r2.error || '未知错误'), true); return; }
@@ -2280,20 +2325,20 @@ bkpLoadTrash();
 const ADMIN_HIDE = [
   // 小米账号登录/退出不在名单里：每个 fnOS 用户都能登录自己的账号（后端已放行）
   'pickReceiveDir', 'saveTransferSettings',
-  'pickBkRootDir', 'saveBkpSettings', 'bkpCleanup',
+  // 备份设置 / 删除方式 2026-12-26 起按 fnOS 用户单独存，普通用户可改自己那份
+  'bkpCleanup',
   'saveDeviceName', 'resetDeviceName', 'saveLogging', 'dlLogs',
-  'saveMiplayOutputs', 'saveDeleteMode',
+  'saveMiplayOutputs',
   'acctLogin', 'regPublish', 'regRetire',
   // 2026-12-26 补漏：设置类下拉、危险操作、日志入口都不该给普通用户
-  'accountScope', 'familySelect', 'deleteMode', 'regMore',
+  'accountScope', 'familySelect', 'regMore',
   'bkpAccountSelect', 'bkpTrashBatch', 'viewLogs', 'logsMore',
   'logLevel', 'logKeep',
 ];
 // 开关类保留可见（要看得到当前状态），只禁操作
 const ADMIN_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast', 'remoteEnabled',
-                       'bkpSchedEnabled', 'bkpCrossToggle',
-                       // 这三项要显示当前值，但不给普通用户改（禁用 = 只读）
-                       'receiveDir', 'bkRootDir', 'deviceName'];
+                       // 接收目录与广播名是全局设置：普通用户只读
+                       'receiveDir', 'deviceName'];
 
 /* ── 设备级 / 全局配置：只有本机所有者（uid 1000 的管理员）能改 ──────────
    全机只有一份配置（保留份数、定时维护、删除模式、广播名、日志、账号登录…），
@@ -2302,14 +2347,12 @@ const ADMIN_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast', 'remoteEn
 const OWNER_HIDE = [
   'deviceName', 'resetDeviceName', 'saveDeviceName',           // 广播名称
   'logLevel', 'logKeep', 'saveLogging', 'viewLogs', 'logsMore', 'dlLogs',
-  'deleteMode', 'saveDeleteMode',                              // 删除模式
   'regPublish', 'regMore', 'regRetire',                        // 云端登记
-  'bkpSchedTime', 'bkpRetentionInput', 'saveBkpSettings', 'bkpCleanup',
-  'bkRootDir', 'pickBkRootDir',                                // 备份根目录
+  'bkpCleanup',                                                // 立即清理
   'familySelect', 'saveMiplayOutputs',                         // 妙播输出设备
 ];
 const OWNER_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast',
-                       'remoteEnabled', 'bkpSchedEnabled', 'bkpCrossToggle'];
+                       'remoteEnabled'];
 
 function isOwner() {
   // 本机所有者 = uid 1000 的管理员（设备级功能与跨用户管理视图只给他）
@@ -2388,6 +2431,8 @@ async function loadWhoami() {
     me.loaded = true;   // 读不到就当普通用户，宁可少给权限
   }
   applyPermissions();
+  const scopeUser = document.getElementById('settingsScopeUser');
+  if (scopeUser) scopeUser.textContent = me.name || ('uid ' + (me.uid || '—'));
   try { reportClientError('page-load', 'v=' + APP_VERSION,
     'admin=' + !!me.admin + ' uid=' + (me.uid || '') + ' path=' + location.pathname); } catch (_) {}
   return me;

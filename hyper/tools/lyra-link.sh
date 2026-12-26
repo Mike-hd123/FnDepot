@@ -18,6 +18,13 @@ LOG="${MH_LINK_LOG:-$VAR_DIR/link.log}"
 
 log() { [ "$QUIET" = 1 ] || { mkdir -p "$(dirname "$LOG")" 2>/dev/null; echo "[$(date '+%F %T')] $*" >> "$LOG"; }; }
 
+# 多用户：MH_LINK_ROOT / MH_LINK_PATHS 由 console.py 按 fnOS 用户注入
+# （各自的备份根 + 该用户授权目录）；不注入时沿用旧行为（全局 localRoot）。
+if [ -n "${MH_LINK_ROOT:-}" ]; then
+    ROOT="${MH_LINK_ROOT%/}"
+    ACCOUNT=""
+    AUTH="${MH_LINK_PATHS:-}"
+else
 [ -f "$STORAGE" ] || { log "缺 storage 配置：$STORAGE"; exit 0; }
 
 # localRoot 就是 SMB 共享根；设备目录在它下面
@@ -34,13 +41,15 @@ import json,sys
 print(json.load(open(sys.argv[1])).get("accountFolder",""))
 INNER
 )
+AUTH="${TRIM_DATA_ACCESSIBLE_PATHS:-}"
+fi
+
 DEVICES="$ROOT/device"
 [ -n "$ACCOUNT" ] && DEVICES="$ROOT/$ACCOUNT/device"
 [ -d "$DEVICES" ] || DEVICES="$ROOT/guicang-devices"
 [ -d "$DEVICES" ] || DEVICES="$ROOT/.guicang-devices"
 [ -d "$DEVICES" ] || { log "设备目录不存在：$DEVICES"; exit 0; }
 
-AUTH="${TRIM_DATA_ACCESSIBLE_PATHS:-}"
 [ -z "$AUTH" ] && { log "TRIM_DATA_ACCESSIBLE_PATHS 为空，跳过投影"; exit 0; }
 
 printf '%s\n' "$AUTH" | tr ':' '\n' | while IFS= read -r src; do
