@@ -116,6 +116,17 @@ def smb_guard(fix=True):
     except OSError:
         out["warnings"].append("读不到 %s（应用启动时会重建）"
                                % os.path.basename(users_map.INCLUDE_FILE))
+    # 系统 custom.conf 里那一行 include 是安装回调（root）写的：缺失时手机端
+    # 会直接看到「共享不存在」，所以要在界面上明确报出来，别让它静默失败。
+    try:
+        with open(users_map.SMB_CUSTOM_CONF, encoding="utf-8", errors="replace") as fh:
+            sys_text = fh.read()
+        want_inc = "include = %s" % users_map.INCLUDE_FILE
+        if want_inc not in sys_text:
+            out["warnings"].append("系统 /etc/samba/smb.custom.conf 缺少 %s 行"
+                                   "（手机端看不到 XiaomiStorage 共享，需重装或在应用设置里保存一次）" % want_inc)
+    except OSError:
+        out["warnings"].append("读不到 %s（需要 root 执行安装回调）" % users_map.SMB_CUSTOM_CONF)
     try:
         have = set()
         for name in os.listdir(users_map.SHARES_DIR):
@@ -187,7 +198,8 @@ MULTI_OUTPUT_UNSUPPORTED_REASON = "当前引擎不支持多台同时播放"
 REMOTE_DIR = os.environ.get("HCX_DIR") or os.path.join(APP_DIR, "remote")
 REMOTE_PORT = int(os.environ.get("HCX_PORT", "18082") or 18082)
 REMOTE_DATA = os.path.join(VAR_DIR, "hcx-data")
-REMOTE_LOG = os.path.join(VAR_DIR, "remote.log")
+LOGS_DIR = os.environ.get("MH_LOG_DIR") or os.path.join(VAR_DIR, "logs")
+REMOTE_LOG = os.path.join(LOGS_DIR, "remote.log")
 REMOTE_PID = os.path.join(VAR_DIR, "remote.pid")
 REMOTE_ACCOUNTS = os.path.join(REMOTE_DATA, "hyperclix", "accounts")
 REMOTE_LOCK = threading.Lock()
@@ -523,11 +535,21 @@ VAR_LOG_LIMITS = (
 )
 
 
+def ensure_logs_dir():
+    try:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+    except OSError:
+        pass
+
+
 def trim_var_logs():
     """按大小截断 $VAR 下的常驻日志（含副账号子服务日志），返回释放字节数。"""
     freed = 0
     for name, limit in VAR_LOG_LIMITS:
-        freed += _trim_log(os.path.join(VAR_DIR, name), limit // 4, limit)
+        freed += _trim_log(os.path.join(LOGS_DIR, name), limit // 4, limit)
+    # 事件流（只诊断用）：以前无限增长，按 16MB 触发、留末尾 4MB
+    for name in ("lyra-kcp-events.jsonl", "rpc-capture.jsonl"):
+        freed += _trim_log(os.path.join(LOGS_DIR, name), 4 * 1024 * 1024, 16 * 1024 * 1024)
     for pattern, limit in ((os.path.join(VAR_DIR, "accounts", "*", "kcp.log"), 4 * 1024 * 1024),
                            (os.path.join(VAR_DIR, "accounts", "*", "mdns.log"), 2 * 1024 * 1024),
                            (os.path.join(VAR_DIR, "music", "*.log"), 2 * 1024 * 1024),
@@ -617,7 +639,7 @@ def read_device_name():
     return default_device_name()
 
 
-CLOUD_HEARTBEAT_LOG = os.path.join(VAR_DIR, "cloud-heartbeat.log")
+CLOUD_HEARTBEAT_LOG = os.path.join(LOGS_DIR, "cloud-heartbeat.log")
 CLOUD_HEARTBEAT_SEC = max(30, int(os.environ.get("MH_HEARTBEAT_SEC") or 90))
 CLOUD_HEARTBEAT_STATE = {"ok": None, "at": 0, "fails": 0, "skipped": ""}
 
@@ -2949,14 +2971,16 @@ def mixplay_receive_status(mix_pid):
     # UI 永远停在“等待接收”。
     var_dir = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
     log, log_mtime = None, -1.0
-    for name in ("mixplay-core.log", "mixplay.log"):
-        path = os.path.join(var_dir, name)
-        try:
-            mtime = os.stat(path).st_mtime
-        except OSError:
-            continue
-        if mtime > log_mtime:
-            log, log_mtime = path, mtime
+    # 新位置 $VAR/logs 优先，回落旧位置 $VAR 根目录（迁移前的文件）
+    for base in (os.environ.get("MH_LOG_DIR") or os.path.join(var_dir, "logs"), var_dir):
+        for name in ("mixplay-core.log", "mixplay.log"):
+            path = os.path.join(base, name)
+            try:
+                mtime = os.stat(path).st_mtime
+            except OSError:
+                continue
+            if mtime > log_mtime:
+                log, log_mtime = path, mtime
     if log is None:
         return "运行中 · 等待接收"
     try:
@@ -4296,6 +4320,7 @@ def main():
         print("FATAL: web root missing: %s" % WEB_ROOT, flush=True)
         return 1
     ensure_device_name()
+    ensure_logs_dir()
     LOG_STATE["level"], LOG_STATE["keep_days"] = load_logging_config()
     prune_logs(force=True)
     threading.Thread(target=_log_maintenance, name="log-prune", daemon=True).start()

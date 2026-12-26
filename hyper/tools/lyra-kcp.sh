@@ -65,7 +65,7 @@ PIDFILE="${VAR_DIR}/lyra-kcp.pid"
 PID_ADV="${VAR_DIR}/lyra-mdns.pid"
 LOG_DIR="${LYRA_LOG_DIR:-${VAR_DIR}}"
 LOG="${LOG_DIR}/lyra-kcp.log"
-LOG_ADV="${VAR_DIR}/lyra-mdns.log"
+LOG_ADV="${MH_LOG_DIR:-${VAR_DIR}}/lyra-mdns.log"
 
 mkdir -p "$VAR_DIR"
 # 降权到指定用户执行；setpriv 会 exec 目标程序（PID 不变），$! 即为真实进程 PID。
@@ -116,7 +116,7 @@ case "${1:-status}" in
     if ! alive; then
       nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/native_udp_server.py" \
         --identity "$IDENTITY" --host "$KCP_HOST" --port "$KCP_PORT" \
-        --duration 0 --events "${VAR_DIR}/lyra-kcp-events.jsonl" "${STORAGE_ARGS[@]}" >> "$LOG" 2>&1 &
+        --duration 0 --events "${MH_LOG_DIR:-${VAR_DIR}}/lyra-kcp-events.jsonl" "${STORAGE_ARGS[@]}" >> "$LOG" 2>&1 &
       echo $! > "$PIDFILE"
     fi
 

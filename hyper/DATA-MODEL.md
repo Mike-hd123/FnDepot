@@ -28,8 +28,15 @@ $VAR/
 │   └── settings.json            # schemaVersion / backup / logging / deleteMode
 ├── accounts/<tail8>/            # 小米会话（按账号 key，不是按人）
 ├── shares/<uid>.conf            # samba include 链挂载点（%Y 展开），生成物不算数据源
-└── legacy/                      # 迁移前的旧文件，保留一个版本后清理
+├── logs/                        # 全部日志（2026-12-27 起）：hc/mixplay/lyra-*/remote/
+│                                #   cloud-heartbeat + 事件流 jsonl，由 MH_LOG_DIR 统一下发
+├── legacy/                      # 迁移前的旧文件与历史备份（.bak_* / dbg-* / app.log）
+└── （根目录只留配置与运行态：env / users-map 已迁走 / lyra-storage / backup-state …）
 ```
+
+日志轮转：`trim_var_logs()` 按体积原地截断 `logs/` 下的常驻日志；
+`lyra-kcp-events.jsonl` / `rpc-capture.jsonl` 超 16 MB 触发、保留末尾 4 MB
+（原地截断，追加写的子服务不会写丢）。
 
 迁移：`tools/migrate-v2.py`（幂等、只搬不删、旧文件进 `legacy/`）；
 读路径新布局优先、旧布局回落，写只写新布局。

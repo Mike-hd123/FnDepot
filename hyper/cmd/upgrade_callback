@@ -17,7 +17,8 @@ fi
 : "${TRIM_APPDEST:=/var/apps/mike-hyper}"
 export TRIM_PKGVAR TRIM_APPDEST
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
-LOG="${TRIM_PKGVAR}/upgrade.log"
+mkdir -p "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+LOG="${TRIM_PKGVAR}/logs/upgrade.log"
 echo "===== upgrade_callback $(date) ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?} =====" >> "$LOG"
 
 resolve_share_root() {

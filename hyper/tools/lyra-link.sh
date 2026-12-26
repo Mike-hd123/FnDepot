@@ -14,7 +14,7 @@ QUIET=0
 VAR_DIR="${TRIM_PKGVAR:-${VAR_DIR:-/var/apps/mike-hyper/var}}"
 APP_DIR="${TRIM_APPDEST:-${APP_DIR:-/usr/local/apps/@appcenter/mike-hyper}}"
 STORAGE="$VAR_DIR/lyra-storage.json"
-LOG="${MH_LINK_LOG:-$VAR_DIR/link.log}"
+LOG="${MH_LINK_LOG:-${MH_LOG_DIR:-$VAR_DIR}/link.log}"
 
 log() { [ "$QUIET" = 1 ] || { mkdir -p "$(dirname "$LOG")" 2>/dev/null; echo "[$(date '+%F %T')] $*" >> "$LOG"; }; }
 

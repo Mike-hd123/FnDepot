@@ -1,5 +1,5 @@
 appname                    = mike-hyper
-version                    = 1.3.0-4
+version                    = 1.3.0-5
 display_name               = 澎湃互联
 desc                       = 澎湃互联 —— 单入口中文控制台（经 fnOS 统一网关 /app/mike-hyper 访问，复用系统登录鉴权）：HyperConnect 设备发现与文件互传 + 小米妙播本机接收端 + 应用内小米账号扫码登录。妙播推流默认只绑本机局域网地址（可用 MH_SPEAKER_BIND 覆盖），桥接控制端口固定回环 127.0.0.1，不监听 0.0.0.0 与公网 IPv6。
 platform                   = x86
@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.3.0-4：多用户数据结构收敛——改为「一个 fnOS 用户一个目录」users/UID/{profile,settings}.json，字段统一（folders 恒存在、dataRoot 不再落盘），单人单文件写入不再共写全局映射表；新增幂等迁移脚本 tools/migrate-v2.py（旧文件进 legacy/ 可回滚），读路径新优先旧回落；修复按用户设置此前从未真正落盘的问题
+changelog                  = 1.3.0-5：数据面整理——日志统一落 logs/ 目录（hc/mixplay/lyra/remote/事件流，由 MH_LOG_DIR 下发，含超 16MB 原地截断），历史备份与调试目录归档进 legacy/；版本号改从 manifest 读取（不再写死 1.3.0-1）；SMB include 写入失败时安装回调会记录明确原因，应用启动自检会报出系统缺少 include 行
