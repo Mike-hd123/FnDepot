@@ -29,8 +29,14 @@ import pwd
 import re
 import time
 
+import paths
+
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
-MAP_FILE = os.path.join(VAR_DIR, "users-map.json")
+# 新布局：一个用户一个目录（users/<uid>/profile.json）。
+# 旧布局（单文件 users-map.json）在迁移前仍可读，迁移后挪进 legacy/。
+PROFILE_VERSION = 2
+LEGACY_MAP_FILE = os.path.join(VAR_DIR, "users-map.json")
+MAP_FILE = LEGACY_MAP_FILE          # 兼容老引用，新代码不要再写它
 SMB_USERS_DIR = os.environ.get("MH_SMB_USERS_DIR", "/etc/samba/users")
 # 全局自定义段：`/etc/samba/smb.conf` 里 include 顺序是
 #   include = /etc/samba/smb.custom.conf      ← 先
@@ -85,17 +91,93 @@ def _write_json(path, data):
 
 # ---------------- 映射表 ----------------
 
+def _normalize(row):
+    """把一行用户记录收敛成同一个形状。
+
+    2026-12-27：以前 mike 那行只有 dataRoot、hd123 那行只有 folders，
+    同样是「一个用户」字段却不一样。现在统一成：
+        schemaVersion / username / folders[] / xiaomi? / smb?
+    dataRoot 只作为读时的兼容别名（见 _folders_of），不再落盘。
+    """
+    row = dict(row or {})
+    out = {
+        "schemaVersion": PROFILE_VERSION,
+        "username": str(row.get("username") or ""),
+        "folders": _folders_of(row),
+    }
+    xi = row.get("xiaomi")
+    if isinstance(xi, dict) and xi.get("accountKey"):
+        out["xiaomi"] = {
+            "accountKey": str(xi.get("accountKey") or ""),
+            "tail": str(xi.get("tail") or ""),
+            "boundAt": int(xi.get("boundAt") or 0),
+        }
+    smb = row.get("smb")
+    if isinstance(smb, dict) and smb.get("user"):
+        out["smb"] = {"user": str(smb.get("user") or ""),
+                      "password": str(smb.get("password") or ""),
+                      "share": HYPER_SHARE}
+    return out
+
+
+def _read_profile(uid):
+    data = _read_json(paths.user_profile(uid))
+    return data if isinstance(data, dict) else None
+
+
+def _save_user(uid, row):
+    """只写这个用户自己的档案。
+
+    以前每次 add_folder/bind 都要「读整份 users-map.json → 改 → 整份重写」，
+    两个用户同时改会互相覆盖（没有锁）。改成一人一个文件后天然无争用。
+    """
+    uid = str(uid or "")
+    if not uid.isdigit():
+        return False
+    p = paths.user_profile(uid)
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        data = _normalize(row)
+        data["updatedAt"] = _now()
+        tmp = "%s.tmp.%d" % (p, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+        return True
+    except OSError:
+        return False
+
+
 def load_map():
-    """{uid: {username, xiaomi:{accountKey,tail,boundAt}, share:{name,path}}}"""
-    data = _read_json(MAP_FILE)
-    users = (data or {}).get("users")
-    if not isinstance(users, dict):
-        users = {}
+    """{uid: {username, folders[], xiaomi?, smb?}}。
+
+    先读新布局 users/<uid>/profile.json，再回落旧 users-map.json
+    （迁移脚本跑过之后旧文件会进 legacy/，回落自然失效）。
+    """
+    users = {}
+    try:
+        for name in sorted(os.listdir(paths.users_dir())):
+            if not name.isdigit():
+                continue
+            data = _read_profile(name)
+            if isinstance(data, dict):
+                users[name] = _normalize(data)
+    except OSError:
+        pass
+    old = (_read_json(LEGACY_MAP_FILE) or {}).get("users")
+    if isinstance(old, dict):
+        for uid, row in old.items():
+            uid = str(uid)
+            if uid.isdigit() and uid not in users and isinstance(row, dict):
+                users[uid] = _normalize(row)
     return users
 
 
 def save_map(users):
-    _write_json(MAP_FILE, {"version": 1, "users": users, "updatedAt": _now()})
+    """整份写回（迁移/批量用）。日常改单个用户请直接用 _save_user。"""
+    for uid, row in (users or {}).items():
+        _save_user(uid, row)
 
 
 def get(uid):
@@ -133,12 +215,12 @@ def bind(uid, username, account_key, tail=""):
         # 已绑同一账号：补一次 share 视图（管理员可能刚配好 SMB）
         row.setdefault("xiaomi", xi)
         users[uid] = row
-        save_map(users)
+        _save_user(uid, row)
         return True, ""
     row["username"] = username
     row["xiaomi"] = {"accountKey": key, "tail": str(tail or ""), "boundAt": _now()}
     users[uid] = row
-    save_map(users)
+    _save_user(uid, row)
     return True, ""
 
 
@@ -156,7 +238,7 @@ def set_smb(uid, user, password, share=HYPER_SHARE):
     row["smb"] = {"user": str(user or ""), "password": str(password or ""),
                   "share": HYPER_SHARE}
     users[uid] = row
-    save_map(users)
+    _save_user(uid, row)
     return True, ""
 
 
@@ -195,7 +277,7 @@ def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE
             "share": HYPER_SHARE,
         }
     users[uid] = row
-    save_map(users)
+    _save_user(uid, row)
     return True, ""
 
 
@@ -243,7 +325,7 @@ def add_folder(uid, path):
     row["folders"] = cur
     row["dataRoot"] = cur[0]            # 第一项同步进旧字段，兼容旧读取方
     users[uid] = row
-    save_map(users)
+    _save_user(uid, row)
     return True, "", cur
 
 
@@ -262,7 +344,7 @@ def remove_folder(uid, path):
     else:
         row.pop("dataRoot", None)
     users[uid] = row
-    save_map(users)
+    _save_user(uid, row)
     return True, "", cur
 
 
@@ -329,7 +411,7 @@ def bind_account(account_key, uid, username="", tail=""):
         row["username"] = username
     row["xiaomi"] = {"accountKey": key, "tail": str(tail or ""), "boundAt": _now()}
     users[uid] = row
-    save_map(users)
+    _save_user(uid, row)
     return True, ""
 
 
@@ -348,7 +430,7 @@ def unbind_account(account_key):
             hit = uid
             break
     if hit:
-        save_map(users)
+        _save_user(uid, row)
     return hit
 
 
@@ -373,7 +455,7 @@ def unbind(uid):
         return False
     row.pop("xiaomi", None)
     users[str(uid)] = row
-    save_map(users)
+    _save_user(uid, row)
     return True
 
 

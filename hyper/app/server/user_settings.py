@@ -3,7 +3,9 @@
 作用域：除「功能开关（各服务启停）」与「米家 = 妙播收流音箱」外，
 所有设置按 fnOS 用户单独存，管理员也不例外（管理员也只看到自己那份）。
 
-落点：$VAR/user-settings/<uid>.json（0600，含用户级路径，别给别人读）。
+落点：$VAR/users/<uid>/settings.json（0600，含用户级路径，别给别人读）。
+2026-12-27 起与 profile.json 同目录（一个用户一个目录）；
+旧布局 $VAR/user-settings/<uid>.json 迁移前仍可读。
 
 兼容：该用户文件不存在 / 字段缺失时，由调用方回落到全局旧键
 （backup-state.json 的 settings、logging.json、lyra-settings.json），
@@ -13,29 +15,46 @@
 import json
 import os
 
-VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
-DIR = os.path.join(VAR_DIR, "user-settings")
+import paths
+
+VAR_DIR = paths.VAR_DIR
+LEGACY_DIR = os.path.join(VAR_DIR, "user-settings")   # 旧布局，迁移后进 legacy/
+DIR = LEGACY_DIR                                      # 兼容老引用
+SETTINGS_VERSION = 2
 
 
 def path(uid):
-    """该用户的设置文件路径；uid 非法返回空串。"""
+    """该用户的设置文件路径（新布局）；uid 非法返回空串。"""
     uid = str(uid or "")
     if not uid.isdigit():
         return ""
-    return os.path.join(DIR, "%s.json" % uid)
+    return paths.user_settings(uid)
 
 
-def load(uid):
-    """该用户的设置字典；无文件返回空 dict。"""
-    p = path(uid)
+def legacy_path(uid):
+    uid = str(uid or "")
+    if not uid.isdigit():
+        return ""
+    return os.path.join(LEGACY_DIR, "%s.json" % uid)
+
+
+def _read(p):
     if not p:
-        return {}
+        return None
     try:
         with open(p, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
-        return {}
+        return None
+
+
+def load(uid):
+    """该用户的设置字典；新布局优先，无文件回落旧布局，都没有返回空 dict。"""
+    data = _read(path(uid))
+    if data is not None:
+        return data
+    return _read(legacy_path(uid)) or {}
 
 
 def save(uid, data):
@@ -44,7 +63,9 @@ def save(uid, data):
     if not p:
         return False
     try:
-        os.makedirs(DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if isinstance(data, dict):
+            data.setdefault("schemaVersion", SETTINGS_VERSION)
         tmp = "%s.tmp.%d" % (p, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -66,12 +87,18 @@ def put(uid, key, value):
 
 
 def users():
-    """已有设置文件的 uid 列表（调度线程用）。"""
-    out = []
+    """有设置文件的 uid 列表（调度线程用）：新布局 + 旧布局并集。"""
+    out = set()
     try:
-        for name in os.listdir(DIR):
+        for name in os.listdir(paths.users_dir()):
+            if name.isdigit() and os.path.isfile(os.path.join(paths.users_dir(), name, "settings.json")):
+                out.add(name)
+    except OSError:
+        pass
+    try:
+        for name in os.listdir(LEGACY_DIR):
             if name.endswith(".json") and name[:-5].isdigit():
-                out.append(name[:-5])
+                out.add(name[:-5])
     except OSError:
         pass
     return sorted(out, key=lambda x: int(x))

@@ -19,26 +19,41 @@
 3. 设备级设置（`_OWNER_WRITE`）只有 uid 1000 管理员能改；其他管理员 403。
 4. 本机直连（无网关 header）视作运维通道，仅用于本机调试。
 
+## 1.5 目录结构（2026-12-27 起：一个用户一个目录）
+
+```
+$VAR/
+├── users/<uid>/                 # ★ 一个 fnOS 用户 = 一个目录，自包含
+│   ├── profile.json             # schemaVersion / username / folders[] / xiaomi? / smb?
+│   └── settings.json            # schemaVersion / backup / logging / deleteMode
+├── accounts/<tail8>/            # 小米会话（按账号 key，不是按人）
+├── shares/<uid>.conf            # samba include 链挂载点（%Y 展开），生成物不算数据源
+└── legacy/                      # 迁移前的旧文件，保留一个版本后清理
+```
+
+迁移：`tools/migrate-v2.py`（幂等、只搬不删、旧文件进 `legacy/`）；
+读路径新布局优先、旧布局回落，写只写新布局。
+
 ## 2. 数据面清单
 
 ### 2.1 按用户分（uid 维度）
 
 | 数据 | 落点 | 说明 |
 |---|---|---|
-| 文件管理授权目录 | `users-map.json → users[uid].folders[]` | 有序、去重；**只认应用里授权过的**，系统里"顺手共享"的目录不再自动补进来 |
+| 文件管理授权目录 | `users/<uid>/profile.json → folders[]` | 有序、去重；**只认应用里授权过的**，系统里"顺手共享"的目录不再自动补进来 |
 | 备份根（= SMB 共享根） | `user-settings/<uid>.json → backup.path` | 未设置 → 回落 `folders[0]` → 再回落 `/vol<N>/<uid>/hyper`；未设置且默认位置不存在时接口返回空 + `suggestedPath` |
 | 备份数据 | `<备份根>/<账号目录>/device/<设备>--<id>/` | 目录即隔离，跨账号不回退 |
 | 互传接收目录 | `/vol<N>/<uid>/download` | 常驻列表，不可取消 |
-| 备份/日志/删除方式/保留份数/定时维护 | `user-settings/<uid>.json` | 调度线程按用户各跑一遍，last_run 各自记 |
+| 备份/日志/删除方式/保留份数/定时维护 | `users/<uid>/settings.json` | 调度线程按用户各跑一遍，last_run 各自记 |
 | SMB 共享段 | `shares/<uid>.conf` | `path` = 该用户备份根；`valid users` = 该用户；由 `smb-xiaomi.conf` 的 `%Y` 链挂载 |
-| SMB 凭据 | `users-map.json → users[uid].smb` | 0600，接口不回显密码 |
-| 小米账号绑定 | `users-map.json → users[uid].xiaomi` | `accountKey` + 尾号；决定「当前会话是不是我的」 |
+| SMB 凭据 | `users/<uid>/profile.json → smb` | 0600，接口不回显密码 |
+| 小米账号绑定 | `users/<uid>/profile.json → xiaomi` | `accountKey` + 尾号；决定「当前会话是不是我的」 |
 
 ### 2.2 设备级（整机一份，仅本机所有者可改）
 
 | 数据 | 落点 |
 |---|---|
-| 用户映射表本体 | `users-map.json` |
+| 用户档案本体 | `users/<uid>/profile.json`（一人一个文件，不再共写一份） |
 | 设备名 | `device-name` |
 | 远程协助 | `remote-enabled.json`、`remote/` 账号目录 |
 | 妙播 / 音箱 | `miplay_homes.json`、`miplay_outputs.json`、`mixplay/` |
