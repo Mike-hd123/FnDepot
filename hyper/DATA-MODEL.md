@@ -142,6 +142,9 @@ HC 可以同时持有多份小米会话（主账号在 `data_dir/`，副账号�
 | `GET /api/miplay/accounts`、`POST /api/miplay/account` | 403（妙播加载哪个米家账号仅管理员可切） | ✅ |
 | `GET /api/accounts-bind`、`/api/users-map` | 403 | ✅ 只回绑定关系与状态，**不下发任何目录** |
 | `POST /api/accounts-bind {unbind,confirm}` | 403 | ✅ 解绑＝注销云端登记 + 退出该小米账号登录 + 解除绑定（备份数据不删） |
+| `GET /api/hcsettings` | 403 | ✅ 整机一份的 HC 设置（含下载目录），仅管理员 |
+| `POST /api/settings/logging` | 403 | ✅ 与 GET 一致，仅管理员 |
+| `/control/*`（除 `/api/devices`、`/api/connect`） | 403，除非当前选中设备属于自己 | ✅ |
 | `GET /api/remote/status`、`/control/*`（设备控制反代） | ✅ 只列/只连自己绑定账号的设备（`accountReady=false` 时禁止连接） | ✅ 同样只列自己账号的设备 |
 | `POST /api/remote/{start,stop}` | 403（设备控制服务启停是设备级） | ✅ |
 | `GET /api/users-map`、`/api/accounts-bind`、`/api/logs`、`/api/backup/log`、`/api/accounts/archived` | 403 | ✅ |

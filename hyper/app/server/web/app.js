@@ -23,7 +23,7 @@ const USER_POST_ALLOWED = ['/api/backup/verify', '/api/ping',
                            '/api/backup/migrate',    // 迁移旧备份路径只动自己容器
                            '/api/cloud-registration',// 云端登记按自己小米账号
                            '/api/settings/receive-dir',
-                           '/api/settings/logging', '/api/settings/delete-mode'];
+                           '/api/settings/delete-mode'];
 const api = async (p, opt) => {
   const method = String((opt && opt.method) || 'GET').toUpperCase();
   if (method !== 'GET' && me.loaded && !me.admin &&
@@ -126,11 +126,19 @@ const navState = { transfer: true, mixplay: true, fileshare: true, backup: true,
 //     不再被全局功能开关连页面一起藏掉（开关关了只在页面里提示）。
 function navAllowed(p) {
   if (!me.loaded) return true;                       // 还没认人：先都显示，认完再收
-  if (p === 'transfer') return !!me.interconnect;    // 小米账号（绑了并且在线）
-  if (p === 'mixplay') return true;                  // 妙播页所有用户都能看（只读），只有管理员能改
-  if (p === 'remote') return true;                   // 设备控制：所有人可见，只能看到自己账号的设备
+  // 2026-12-27 用户要求：对应的功能开关关掉，入口就收起来（页面也进不去，防止空壳页）
+  if (p === 'transfer') return !!me.interconnect && navState.transfer;   // 互传开关 + 绑了小米账号
+  if (p === 'mixplay') return navState.mixplay;      // 妙播广播开关
+  if (p === 'fileshare' || p === 'backup') return navState.fileshare;    // 文件共享开关（含备份）
+  if (p === 'remote') return navState.remote;        // 设备控制开关
   if (p === 'users') return !!me.admin;              // 跨用户视图 → 管理员
-  return true;                                       // fileshare / backup / settings
+  return true;                                       // 设置永远能进（开关都在那里）
+}
+
+// 当前能进的第一个页面：入口被开关收起来时兜底落点（不再硬编码 transfer/fileshare）
+const NAV_ORDER = ['transfer', 'mixplay', 'fileshare', 'backup', 'remote', 'settings'];
+function firstAllowedPage() {
+  return NAV_ORDER.find((p) => navAllowed(p)) || 'settings';
 }
 function applyNavVisibility() {
   document.querySelectorAll('.nav').forEach((a) => {
@@ -141,7 +149,7 @@ function applyNavVisibility() {
 }
 function ensureVisiblePage() {
   const active = document.querySelector('.nav.active');
-  if (active && active.hidden) showPage('transfer');
+  if (active && active.hidden) showPage(firstAllowedPage());
 }
 
 function showPage(name) {
@@ -150,6 +158,8 @@ function showPage(name) {
   if (name === 'users' && me.loaded && !me.admin) name = me.interconnect ? 'transfer' : 'fileshare';
   // 多账号（2026-12-27）：互传给「绑了自己小米账号」的用户，妙播仍只给管理员。
   if (name === 'transfer' && me.loaded && !me.interconnect) name = 'fileshare';
+  // 功能开关关掉后入口会消失，直接开 #fileshare 这类旧链接也不能进空壳页
+  if (me.loaded && !navAllowed(name)) name = firstAllowedPage();
   // 妙播页所有用户都能进（只读），不再因为不是管理员被踢回文件管理
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
   document.querySelectorAll('.nav').forEach((x) => x.setAttribute('aria-current', x.dataset.page === name ? 'page' : 'false'));
@@ -172,7 +182,7 @@ function showPage(name) {
     // 互传页：进页面就拉设备与收发进度，不等轮询那 5 秒
     loadDevices().catch(() => {}); loadReceived().catch(() => {}); pollTransfer();
   }
-  if (name === 'settings') { loadLogging(); loadAccount(); loadMySmb(); }
+  if (name === 'settings') { loadLogging(); loadAccount(); }
   if (name === 'backup') {
     loadBackupInfo().catch(() => {});
     loadBkpAccountFilter().catch(() => {});   // 备份页只留一个账号下拉框
@@ -348,13 +358,15 @@ async function loadStatus() {
   const a = s.audio || {};
   $('#mixEnabled').checked = !!m.running;
   $('#mixEnabledLabel').textContent = m.running ? '启用' : '停用';
-  navState.mixplay = !!m.running;
+  // 按开关（enabled）判断：进程意外挂了入口仍在，用户还能进去看状态
+  navState.mixplay = m.enabled !== false;
   applyNavVisibility();
+  ensureVisiblePage();
   $('#mixStatus').innerHTML =
     `<div><span>接收服务</span><b>${m.running ? '运行中' : '未运行'}</b></div>` +
     `<div><span>当前接收状态</span><b>${esc(m.receive_status || '未知')}</b></div>` +
-    `<div><span>内部 Web</span><b>127.0.0.1:${esc(m.port || 18820)}</b></div>` +
-    `<div><span>audio 组</span><b class="${a.group_ready ? 'ok' : 'warn'}">${a.group_ready ? '已加入' : '未加入（无法出声）'}</b></div>`;
+    `<div class="admin-only"><span>内部 Web</span><b>127.0.0.1:${esc(m.port || 18820)}</b></div>` +
+    `<div class="admin-only"><span>audio 组</span><b class="${a.group_ready ? 'ok' : 'warn'}">${a.group_ready ? '已加入' : '未加入（无法出声）'}</b></div>`;
   if (s.hyperconnect) $('#recvPathLabel').textContent = '接收目录：' + (s.hyperconnect.receive_dir || '-');
 }
 
@@ -379,13 +391,21 @@ function syncSendArea() {
   if (area) area.classList.toggle('hidden', picked.length === 0);
 }
 
+// 小米互联回的是英文状态/类型（connected / pad …），界面上换成中文
+const DEV_STATE_CN = { connected: '已连接', disconnected: '未连接', offline: '离线',
+                       online: '在线', paused: '已暂停', connecting: '连接中' };
+const DEV_TYPE_CN = { phone: '手机', pad: '平板', tablet: '平板', pc: '电脑', laptop: '笔记本',
+                      tv: '电视', watch: '手表', speaker: '音箱', car: '车机', device: '设备' };
+
 function renderDevices() {
   const box = $('#deviceCards');
   if (!devices.length) {
+    // 排障要点（只在注释里）：设备要在线 = 用登录同一小米账号的手机打开「澎湃互联」
+    // 且与 NAS 同一局域网；右上角「重新发现」可重试。
     const sub = me.interconnect
-      ? ('已绑定小米账号' + (me.tail ? '（尾号 ' + me.tail + '）' : '') +
-         '，但该账号现在没有设备在线。请用登录这个账号的手机打开「澎湃互联」并连到同一局域网；点右上角「重新发现」可重试。')
-      : '请先在「设置」里扫码登录你的小米账号；然后确认手机与 NAS 在同一局域网，并已开启互联服务。';
+      ? ('账号已绑定' + (me.tail ? '（尾号 ' + me.tail + '）' : '') +
+         '，但没有设备在线。用登录这个账号的手机打开「澎湃互联」并连到同一局域网。')
+      : '请先在「设置」里扫码登录你的小米账号。';
     box.innerHTML = emptyState({ icon: '⇄', text: '未发现设备', sub: sub });
     sendTargets.clear();
     syncSendArea();
@@ -398,8 +418,9 @@ function renderDevices() {
     return `<div class="dev is-clickable${on ? ' is-active' : ''}" data-i="${i}">` +
       `<span class="dev-pick" title="勾选可同时发给多台"><input type="checkbox" data-pick="${i}"` +
       `${on ? ' checked' : ''} aria-label="选择 ${esc(name)}"><i></i></span>` +
-      `<div class="ico">▣</div><h4>${esc(name)}</h4>` +
-      `<p>${esc(d.connectionState || '在线')} · ${esc(d.type || 'device')}</p>` +
+      `<div class="ico">▣</div><h4 title="${esc(name)}">${esc(name)}</h4>` +
+      `<p>${esc(DEV_STATE_CN[d.connectionState] || d.connectionState || '在线')} · ` +
+      `${esc(DEV_TYPE_CN[d.type] || d.type || '设备')}</p>` +
       `<p class="tag">${cap.fileTransfer ? '可传文件' : '互联'}</p></div>`;
   }).join('');
 
@@ -559,9 +580,10 @@ async function loadAudio() {
   const w = (r.warnings || []).join('；');
   const ah = $('#audioHint');
   if (ah) {
-    ah.textContent = w
-      ? '枚举提示：' + w + '。若列表里没有声卡，请确认应用用户已加入 audio 组。'
-      : '只列系统默认声卡和每张物理卡的推荐 plughw 设备；勾选本机后可多选声卡。';
+    // 正常情况不显示（「只列默认声卡 + 每张物理卡推荐 plughw」属于实现细节）；
+    // 只有真的出问题时才给一句排障信息，并提示 audio 组这个根因。
+    ah.textContent = w ? ('声卡枚举异常：' + w + '。请确认应用用户已加入 audio 组。') : '';
+    ah.classList.toggle('hidden', !w);
   }
 }
 
@@ -804,15 +826,15 @@ $('#miplayOutputs').addEventListener('change', () => {
   updateMultiHint(!!(miplayOutputsData && miplayOutputsData.multiOutputSupported));
 });
 $('#familySelect').addEventListener('change', () => {
-  const want = $('#familySelect').value;
-  document.querySelectorAll('#miplayOutputs .out-home').forEach((group) => {
-    if (group.dataset.homeName !== want) {
-      group.querySelectorAll('.out-cb').forEach((el) => { el.checked = false; });
-    }
-  });
+  // 家庭下拉只是「看哪个家庭」的筛选，**不改任何已选输出**（2026-12-27 用户要求：
+  // 除了点「保存」，不要修改输出配置）。以前这里会把别的家庭的勾选框全取消，
+  // 一保存就把已存好的配置清空了。
   applyFamilyFilter();
   syncLocalAudioVisibility();
   updateMultiHint(!!(miplayOutputsData && miplayOutputsData.multiOutputSupported));
+  const hidden = Array.from(document.querySelectorAll('#miplayOutputs .out-cb:checked'))
+    .filter((el) => el.closest('.out-home') && el.closest('.out-home').classList.contains('hidden')).length;
+  if (hidden) toast('只切换查看的家庭，不改动已选的 ' + hidden + ' 个输出；要改请点「保存」');
 });
 
 function syncTransferSwitch(on) {
@@ -825,11 +847,21 @@ function syncTransferSwitch(on) {
 
 $('#remoteEnabled') && $('#remoteEnabled').addEventListener('change', async (e) => {
   const want = e.target.checked;
+  const el = e.target;
+  const lb = document.getElementById('remoteEnabledLabel');
+  // 开启要等设备控制服务起来（实测 6 秒多），期间给个「启动中」并锁住开关，不然像没反应
+  if (lb) lb.textContent = want ? '启动中…' : '关闭中…';
+  el.disabled = true;
   const r = await api('/api/settings/remote-enabled', {method: 'POST',
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: want})});
-  if (!r.ok) { toast(r.error || '设置失败', true); e.target.checked = !want; return; }
+  el.disabled = false;
+  if (!r.ok) {
+    toast(r.error || '设置失败', true);
+    el.checked = !want;
+    if (lb) lb.textContent = !want ? '启用' : '停用';
+    return;
+  }
   toast(r.message || '已保存');
-  const lb = document.getElementById('remoteEnabledLabel');
   if (lb) lb.textContent = want ? '启用' : '停用';
   navState.remote = want;
   applyNavVisibility();
@@ -1051,17 +1083,38 @@ async function loadDeleteMode() {
   if (!sel) return;
   try {
     const r = await api('/api/settings/delete-mode');
-    sel.value = (r && r.delete_mode) || 'trash';
+    sel.value = (r && r.delete_mode) || 'system';
   } catch (e) { /* 读失败保持默认 */ }
 }
 
-async function saveDeleteMode() {
+// 删除方式与 SMB 密码共用这一个保存：密码留空就只保存删除方式
+async function saveFsSettings() {
   const sel = document.getElementById('deleteMode');
-  if (!sel) return;
-  const r = await api('/api/settings/delete-mode', {method: 'POST',
+  const inp = document.getElementById('mySmbPass');
+  const btn = document.getElementById('fsSettingsSave');
+  const pw = (inp && inp.value) || '';
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+  const msgs = [];
+  let bad = false;
+  const r1 = await api('/api/settings/delete-mode', {method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({delete_mode: sel.value})});
-  toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
+    body: JSON.stringify({delete_mode: sel ? sel.value : 'system'})});
+  if (r1 && r1.ok) msgs.push('删除方式已保存');
+  else { bad = true; msgs.push('删除方式失败：' + ((r1 && r1.error) || '未知错误')); }
+  if (pw) {
+    const r2 = await api('/api/my-smb', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pw})});
+    if (inp) inp.value = '';
+    if (r2 && r2.ok) {
+      if (r2.verified) msgs.push('密码已保存并验证通过');
+      else { bad = true; msgs.push('密码已保存，但连不上：' + (r2.reason || '未知原因')); }
+    } else { bad = true; msgs.push('密码失败：' + ((r2 && r2.error) || '未知错误')); }
+    await loadMySmb();
+  }
+  if (btn) { btn.disabled = false; btn.textContent = label || '保存'; }
+  toast(msgs.join('；'), bad);
 }
 
 async function saveAccountScope(scope) {
@@ -1234,7 +1287,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227zzj';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227zzy';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -1405,9 +1458,13 @@ async function loadAccount() {
   const r = await api('/api/account/status');
   const a = r || {};
   lastAccount = a;
+  // 界面只显示尾号（跟妙播的「尾号 3853」一致），完整 ID 放 title 里备查
+  const rawAcct = String(a.displayName || a.userId || '-');
+  // 后端有时把 userId 当 displayName 返回，所以按「是不是纯数字 ID」判断，不只看有没有 displayName
+  const acctLabel = /^\d{6,}$/.test(rawAcct) ? '尾号 ' + rawAcct.slice(-4) : rawAcct;
   $('#accountStatus').innerHTML =
     `<div><span>登录状态</span><b class="${a.loggedIn ? 'ok' : 'warn'}">${a.loggedIn ? '已登录' : '未登录'}</b></div>` +
-    `<div><span>账号</span><b>${esc(a.displayName || a.userId || '-')}</b></div>` +
+    `<div><span>账号</span><b title="${esc(a.displayName || a.userId || '')}">${esc(acctLabel)}</b></div>` +
     `<div><span>证书</span><b class="${a.tokenAvailable ? 'ok' : 'warn'}">${a.tokenAvailable ? '已就绪' : '生成中/未就绪'}</b></div>` +
     `<div><span>本地会话</span><b>${a.localSession ? '有' : '无'}</b></div>`;
   // 本机同一时间只有一个活动小米会话：不属于本人时只说清楚归属，
@@ -1416,7 +1473,7 @@ async function loadAccount() {
     $('#accountStatus').innerHTML +=
       `<div><span>归属</span><b class="warn">本机当前登录的是另一个小米账号` +
       (a.boundTail ? `；你绑定的是尾号 ${esc(a.boundTail)}` : '；你还没有绑定自己的小米账号') +
-      `，退出/换绑要本机所有者操作</b></div>`;
+      `，退出/换绑要管理员操作</b></div>`;
   } else if (a.activeUnbound) {
     $('#accountStatus').innerHTML +=
       `<div><span>归属</span><b class="warn">本机当前登录的账号还没绑定到你的 fnOS 用户</b></div>`;
@@ -1790,7 +1847,7 @@ async function loadFileShare() {
   const total = (recv ? 1 : 0) + others.length;
   set('fsDirCount', total + ' 个软链接目录');
   if (!total) {
-    list.innerHTML = emptyState({ icon: '▤', text: '还没有软链接目录', sub: '点上方「＋ 添加软链接目录」选一个自己的文件夹（只授权给你自己）；可加多个，互相独立。备份目录本身不在这里——它就是软链接的挂载位置。' });
+    list.innerHTML = emptyState({ icon: '▤', text: '还没有软链接目录', sub: '点上方「＋ 添加」选一个自己的文件夹（只授权给你自己），可加多个、互相独立。' });
     return;
   }
   let dirHtml = recv
@@ -1804,11 +1861,6 @@ async function loadFileShare() {
       '<small class="dir-fixed">' + esc(meta) + '</small></span>' +
       '<button class="ghost dir-del" data-path="' + esc(x.path) + '" style="padding:4px 10px;font-size:12px">删除</button></div>';
   }).join('');
-  // 备份目录本身不参与软链接（否则自引用成环）：单独说明，不让用户以为丢了
-  (r.excluded || []).forEach((x) => {
-    dirHtml += '<div class="dir-row" style="opacity:.65"><span class="dir-path">⛓ ' + esc(x.path) +
-      '<small class="dir-fixed">' + esc(x.reason || '备份目录，不做软链接投影') + '</small></span></div>';
-  });
   list.innerHTML = dirHtml;
   list.querySelectorAll('.dir-del').forEach((b) => b.addEventListener('click', async () => {
     if (!(await uiConfirm({ title: '删除目录授权', body: '手机将无法再浏览这个目录：\n' + b.dataset.path, ok: '删除', danger: true }))) return;
@@ -2387,7 +2439,7 @@ $('#bkpTrashRefresh') && $('#bkpTrashRefresh').addEventListener('click', () => b
 bkpLoadMaint();
 bkpLoadSettings();
 loadDeleteMode();
-$('#saveDeleteMode') && $('#saveDeleteMode').addEventListener('click', saveDeleteMode);
+$('#fsSettingsSave') && $('#fsSettingsSave').addEventListener('click', saveFsSettings);
 bkpLoadReception();
 $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e) => {
   const next = !!e.target.checked;
@@ -2580,6 +2632,15 @@ function applyPermissions() {
     const line = el.closest ? el.closest('.switch-line') : null;
     if (line) line.classList.toggle('owner-only', !owner);
   });
+  // 只读提示以前塞在 CSS 的 content 里，措辞过时又没法统一 → 改成脚本写，且只对只读行加
+  document.querySelectorAll('.switch-line.readonly, .switch-line.owner-only').forEach((line) => {
+    const tip = line.querySelector('.switch-tip');
+    if (!tip || tip.querySelector('.ro-note')) return;
+    const note = document.createElement('span');
+    note.className = 'ro-note';
+    note.textContent = '· 仅管理员可改';
+    tip.appendChild(note);
+  });
   // 页面整段显隐：规则与 navAllowed() 完全一致（入口 + 整页一起收，hash 也进不去）
   ['transfer', 'mixplay', 'remote', 'users'].forEach((pg) => {
     const sec = document.getElementById(pg);
@@ -2588,7 +2649,7 @@ function applyPermissions() {
   applyNavVisibility();          // 入口按同一套规则重算，顺手清掉遗留的 hidden 类
   // 当前停在一个已经没权限的页面上就挪走（普通用户落到文件管理）
   const cur = currentPage();
-  if (cur && !navAllowed(cur)) showPage(me.interconnect ? 'transfer' : 'fileshare');
+  if (cur && !navAllowed(cur)) showPage(firstAllowedPage());
 }
 
 async function loadWhoami() {
@@ -2643,28 +2704,11 @@ async function loadMySmb() {
   const smbUser = r.smbUser || '（未设置）';
   const userEl = document.getElementById('mySmbUser');
   if (userEl) userEl.textContent = smbUser;
-  if (hint) hint.textContent = r.smbReady ? '已配置' : '未配置';
-  box.innerHTML =
-    '<div><span>手机能否连接</span><b class="' + (r.smbReady && r.verified ? 'ok' : 'warn') + '">' +
-      (!r.smbReady ? '缺密码' : (r.verified ? '已验证 · 可以连' : '连不上')) + '</b></div>' +
-    (r.reason ? '<div><span>原因</span><b class="warn">' + esc(r.reason) + '</b></div>' : '');
+  // 状态直接并进账号名后面，不再单独占一行 kv
+  if (hint) hint.textContent = !r.smbReady ? '缺密码' : (r.verified ? '已验证 · 可以连' : '连不上');
+  box.innerHTML = r.reason
+    ? '<div><span>原因</span><b class="warn">' + esc(r.reason) + '</b></div>' : '';
 }
-
-document.getElementById('mySmbSave') && document.getElementById('mySmbSave').addEventListener('click', async () => {
-  const inp = document.getElementById('mySmbPass');
-  const pw = (inp && inp.value) || '';
-  if (!pw) { toast('请先输入密码', true); return; }
-  const r = await api('/api/my-smb', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password: pw }),
-  });
-  if (inp) inp.value = '';
-  if (!r.ok) { toast(r.error || '保存失败', true); return; }
-  // 存完服务端已经真连过一次，直接给出结论
-  if (r.verified) toast('已保存并验证通过，手机下次连接即可用');
-  else toast('已保存，但连不上：' + (r.reason || '未知原因'), true);
-  await loadMySmb();
-});
 
 /* ── 用户映射（管理员）────────────────────────────────────────── */
 let umEditing = '';
@@ -2896,41 +2940,9 @@ document.addEventListener('click', async (e) => {
   await loadBackupInfo();
 });
 
-/* ── 首次使用引导：三个步骤，全部完成后自动消失，可手动关掉 ── */
-async function loadOnboard() {
-  const panel = document.getElementById('onboardPanel');
-  const list = document.getElementById('onboardList');
-  if (!panel || !list) return;
-  let off = false;
-  try { off = localStorage.getItem('mh-onboard-off') === '1'; } catch (e) { /* 隐私模式 */ }
-  if (off) { panel.classList.add('hidden'); return; }
-  const [acc, fs, dev] = await Promise.all([
-    api('/api/account/status'), api('/api/fileshare/info'), api('/api/devices')]);
-  const loggedIn = !!(acc && acc.loggedIn);
-  const dirs = (fs && fs.folders) || [];
-  const devs = (dev && dev.devices) || [];
-  const steps = [
-    { done: loggedIn, t: '登录小米账号',
-      s: loggedIn ? '已登录，手机才能发现本机' : '扫码登录后手机才能发现本机', href: '#settings', link: '去设置' },
-    { done: dirs.length > 0, t: '授权要共享的目录',
-      s: dirs.length ? ('已授权 ' + dirs.length + ' 个目录') : '在「文件管理」里把手机要浏览的目录授权给本应用', href: '#fileshare', link: '去文件管理' },
-    { done: devs.length > 0, t: '手机连上本机',
-      s: devs.length ? ('已发现 ' + devs.length + ' 台设备') : '手机打开澎湃互联，扫到本机后点连接', href: '#transfer', link: '看设备' },
-  ];
-  if (steps.every((x) => x.done)) { panel.classList.add('hidden'); return; }
-  list.innerHTML = steps.map((x) =>
-    '<li class="onboard-item' + (x.done ? ' done' : '') + '">' +
-      '<span class="onboard-ico">' + (x.done ? '✓' : '○') + '</span>' +
-      '<span class="onboard-body"><div class="onboard-t">' + esc(x.t) + '</div>' +
-      '<div class="onboard-s">' + esc(x.s) + ' · <a href="' + x.href + '">' + esc(x.link) + '</a></div></span>' +
-    '</li>').join('');
-  panel.classList.remove('hidden');
-}
-document.getElementById('onboardClose') && document.getElementById('onboardClose').addEventListener('click', () => {
-  try { localStorage.setItem('mh-onboard-off', '1'); } catch (e) { /* 忽略 */ }
-  const p = document.getElementById('onboardPanel');
-  if (p) p.classList.add('hidden');
-});
+/* 原「开始使用」引导卡（登录账号 / 授权目录 / 手机连上本机 三步）已按用户要求移除：
+   能装 NAS 的人不需要上手步骤。要恢复：把 index.html 的 onboardPanel 块、
+   loadOnboard() 与这段末尾的定时调用一起加回来即可（历史版本见 git）。 */
 
 /* ── 自动刷新：不设「刷新」按钮，前端自己转起来 ──────────────────────
    1 秒一跳，每个任务各有自己的间隔；只在「当前页 + 页面可见 + 焦点不在
@@ -3002,7 +3014,7 @@ function dumpNav() {
            mobile: isMobile(), navState: JSON.parse(JSON.stringify(navState)) };
 }
 window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersMap,
-                 loadAccountsBind, accBindConfirmText, isOwner, uiConfirm, emptyState, loadOnboard,
+                 loadAccountsBind, accBindConfirmText, isOwner, uiConfirm, emptyState,
                  dumpNav,
                  simulate(o) { me = Object.assign({}, me, o || {}, { loaded: true });
                                 applyPermissions(); applyNavVisibility(); return dumpNav(); } };
@@ -3015,7 +3027,6 @@ window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersM
   await loadStatus();
   await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadMySmb()]);
   applyPermissions();   // 上面几个 load 会重设按钮的 class，这里再压一次
-  setTimeout(() => { loadOnboard().catch(() => {}); }, 1200);   // 引导卡晚一点拉，别和首屏抢
   // 页面在后台时不轮询，回到前台立刻补一次（省电、省日志）
 
 })();

@@ -224,6 +224,19 @@ PERMISSIONS = {
 备份数据不动。任一步失败不回滚，结果里的 `warning` 会写明哪一步没成功。
 两个都认不出来（既没绑定关系、也解析不出 userId）时返回 400，不假装成功。
 
+## 6.3.1 审计补漏（2026-12-27 下午）
+
+- **设备归属过滤**：全局 `backup-state.json` 的 `devices[]` 与 HC 实时设备是整机一份，
+  `_linked_device_rows()` 并入「只在线、没备份过」的设备时按 `accountUid` 过滤；
+  `remember_devices()` 现在会记下 `accountUid`。绑定关系里也存了 `xiaomi.userId`
+  （`_backfill_binding_userids()` 启动时回填），用来判定「这台设备归谁」。
+- **`/api/hcsettings` 收回管理员**：它返回整机一份的 HC 设置，里面有别人的下载目录。
+- **日志设置**：GET 与 POST 都只给管理员（之前 GET 拦、POST 放行，能写不能读）。
+- **删掉 `_ADMIN_WRITE`**：`_is_owner()` 就是 fnOS 管理员，这层检查永远为真，已成死代码。
+- **设备控制**：非管理员除 `/api/devices`、`/api/connect` 外的 `/control/*` 接口，
+  要求「当前选中的设备属于自己」，避免别人连着时串会话。
+- **解绑时清妙播登录态**：若妙播正在用被解绑的账号，一并清掉它的 `xiaomi.cookie` 并重启。
+
 ## 6.4 设备控制（HyperClix）也按账号过滤（2026-12-27）
 
 设备控制页对所有人可见，但设备列表与「连接」都收在自己绑定的小米账号里：

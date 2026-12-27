@@ -23,6 +23,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
 import os
 import re
@@ -264,9 +267,6 @@ def hc_id_to_device_id(hc_id):
     备份目录名是 <型号>--sha256(base64url(DID))[:12]（实测对得上），
     而 HC 给的是 DID 字节的 hex，所以要反解成 base64url 再 sha256。
     """
-    import base64
-    import binascii
-    import hashlib
     try:
         raw = binascii.unhexlify(str(hc_id or "").strip())
     except (binascii.Error, ValueError):
@@ -339,6 +339,8 @@ def remember_devices(min_interval=30):
             for k in ("name", "model", "marketName", "osVersion"):
                 if d.get(k):
                     merged[k] = d[k]
+            if d.get("accountUid"):
+                merged["accountUid"] = str(d["accountUid"])   # 归属哪个小米账号（多用户隔离用）
             last = int(d.get("lastSeen") or now)
             merged["lastSeen"] = last
             merged["online"] = (bool(d.get("authenticated", True))
@@ -369,6 +371,34 @@ def _fresh_online(device, now=None):
     if not last or (now - last) > ONLINE_WINDOW:
         return False
     return bool(device.get("authenticated", True))
+
+
+def _scope_xiaomi_uid():
+    """当前数据范围的 fnOS 用户绑定的小米 userId（没绑返回空串）。"""
+    uid = get_scope()
+    if not uid:
+        return ""
+    try:
+        import users_map
+        row = users_map.get(uid) or {}
+        xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+        return str(xi.get("userId") or "").strip()
+    except Exception:
+        return ""
+
+
+def _device_owned(device, scope_uid="", xuid=""):
+    """这台设备是否属于当前数据范围（多用户隔离用）。
+
+    - 没有数据范围（后台线程 / 本机运维通道）：保持旧行为，一律并入；
+    - 有数据范围但没有绑定小米账号：**不并入**（认不出归属就别显示别人的设备）；
+    - 有范围有账号：只并入 accountUid 与之一致的设备。
+    """
+    if not scope_uid:
+        return True
+    if not xuid:
+        return False
+    return str((device or {}).get("accountUid") or "").strip() == xuid
 
 
 def _linked_device_rows(devdir, snap_devs, live_devs, account_folder=""):
@@ -433,8 +463,13 @@ def _linked_device_rows(devdir, snap_devs, live_devs, account_folder=""):
 
     # 链接过但没备份过（或备份已清）的设备也展示
     seen_ids = {row["device_id"] for row in rows}
+    scope_uid, xuid = get_scope(), _scope_xiaomi_uid()
     for key, device in list(live_by_id.items()) + list(snap_by_id.items()):
         if key in seen_ids:
+            continue
+        # 多用户（2026-12-27）：全局 backup-state.json 与 HC 实时设备是整机一份，
+        # 不能无条件并进任何人的列表，否则别人的设备名/ID/最后在线时间会串过来。
+        if not _device_owned(device, scope_uid, xuid):
             continue
         label = str(device.get("marketName") or device.get("model") or device.get("name") or "").strip()
         if not label or label in ("我的手机", "unknown", "未知设备"):

@@ -112,6 +112,8 @@ def _normalize(row):
             "tail": str(xi.get("tail") or ""),
             "boundAt": int(xi.get("boundAt") or 0),
         }
+        if xi.get("userId"):
+            out["xiaomi"]["userId"] = str(xi.get("userId"))   # 设备归属判定用
     smb = row.get("smb")
     if isinstance(smb, dict) and smb.get("user"):
         out["smb"] = {"user": str(smb.get("user") or ""),
@@ -210,7 +212,7 @@ def find_by_xiaomi(account_key):
     return None
 
 
-def bind(uid, username, account_key, tail=""):
+def bind(uid, username, account_key, tail="", user_id=""):
     """建立/校验绑定。
 
     返回 (ok, reason)：
@@ -238,12 +240,17 @@ def bind(uid, username, account_key, tail=""):
                 other_row.get("username") or other_uid)
     if bound == key:
         # 已绑同一账号：补一次 share 视图（管理员可能刚配好 SMB）
+        if user_id and not xi.get("userId"):
+            xi["userId"] = str(user_id)
+            row["xiaomi"] = xi
         row.setdefault("xiaomi", xi)
         users[uid] = row
         _save_user(uid, row)
         return True, ""
     row["username"] = username
     row["xiaomi"] = {"accountKey": key, "tail": str(tail or ""), "boundAt": _now()}
+    if user_id:
+        row["xiaomi"]["userId"] = str(user_id)
     users[uid] = row
     _save_user(uid, row)
     return True, ""
@@ -430,7 +437,7 @@ def import_legacy_storage(storage_json):
     return uid if ok else None
 
 
-def bind_account(account_key, uid, username="", tail=""):
+def bind_account(account_key, uid, username="", tail="", user_id=""):
     """管理员手动把某个小米账号绑到指定 fnOS 用户（账号 → 用户 方向）。
 
     和 bind(uid, ...) 的区别：那个是「这个用户第一次扫码时认领账号」，
@@ -459,6 +466,8 @@ def bind_account(account_key, uid, username="", tail=""):
     if username:
         row["username"] = username
     row["xiaomi"] = {"accountKey": key, "tail": str(tail or ""), "boundAt": _now()}
+    if user_id:
+        row["xiaomi"]["userId"] = str(user_id)
     users[uid] = row
     _save_user(uid, row)
     return True, ""
