@@ -182,7 +182,7 @@ function showPage(name) {
     // 互传页：进页面就拉设备与收发进度，不等轮询那 5 秒
     loadDevices().catch(() => {}); loadReceived().catch(() => {}); pollTransfer();
   }
-  if (name === 'settings') { loadLogging(); loadAccount(); }
+  if (name === 'settings') { loadLogging(); loadAccount(); loadMcp(); }
   if (name === 'backup') {
     loadBackupInfo().catch(() => {});
     loadBkpAccountFilter().catch(() => {});   // 备份页只留一个账号下拉框
@@ -868,6 +868,63 @@ $('#remoteEnabled') && $('#remoteEnabled').addEventListener('change', async (e) 
   ensureVisiblePage();
 });
 
+/* ── AI 接口（MCP）─────────────────────────────────────────────────
+   开关打开才监听 127.0.0.1:18083；秘钥 = 管理员全部权限，界面只给管理员看。 */
+let mcpInfo = null;
+async function loadMcp() {
+  const panel = document.getElementById('mcpPanel');
+  // 认人之前不拉（isAdmin 还是 false），面板本来就是 admin-only
+  if (!panel || !me.loaded || !me.admin) return;
+  let r = null;
+  try { r = await api('/api/mcp'); } catch (e) { r = null; }
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  if (!r || !r.ok) { setTxt('mcpState', '读取失败'); return; }
+  mcpInfo = r;
+  const cb = document.getElementById('mcpEnabled');
+  if (cb) cb.checked = !!r.enabled;
+  setTxt('mcpEnabledLabel', r.enabled ? '启用' : '停用');
+  const keyBox = document.getElementById('mcpKey');
+  if (keyBox) keyBox.value = r.key || '';
+  setTxt('mcpState', r.running ? '运行中' : (r.enabled ? '已启用但未监听' : '未启用'));
+  setTxt('mcpHint', '接入地址：' + (r.url || '') + (r.key ? '' : '（开启后自动生成秘钥）'));
+}
+$('#mcpEnabled') && $('#mcpEnabled').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  const el = e.target;
+  const lb = document.getElementById('mcpEnabledLabel');
+  if (lb) lb.textContent = want ? '启动中…' : '关闭中…';
+  el.disabled = true;
+  const r = await api('/api/settings/mcp-enabled', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: want})});
+  el.disabled = false;
+  if (!r.ok) {
+    toast(r.error || '设置失败', true);
+    el.checked = !want;
+    if (lb) lb.textContent = !want ? '启用' : '停用';
+    await loadMcp();
+    return;
+  }
+  toast(r.message || '已保存');
+  await loadMcp();
+});
+$('#mcpRegen') && $('#mcpRegen').addEventListener('click', async () => {
+  const ok = await uiConfirm({ title: '重新生成秘钥',
+    body: '旧秘钥立即失效，已经接入的 AI 客户端要改成新秘钥。',
+    ok: '重新生成', danger: true });
+  if (!ok) return;
+  const r = await api('/api/mcp', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action: 'regenerate'})});
+  if (!r.ok) { toast(r.error || '生成失败', true); return; }
+  toast('已生成新秘钥，旧的已失效');
+  await loadMcp();
+});
+$('#mcpCopy') && $('#mcpCopy').addEventListener('click', async () => {
+  const box = document.getElementById('mcpKey');
+  if (!box || !box.value) { toast('还没有秘钥，先开启接口', true); return; }
+  try { await navigator.clipboard.writeText(box.value); toast('已复制'); }
+  catch (e) { box.select(); toast('请手动复制（Ctrl+C）'); }
+});
+
 async function loadConfig() {
   const c = await api('/api/config');
   // 授权回调已回填的路径优先，别被配置读取覆盖（尤其是保存失败时用户还要手填兜底）。
@@ -1287,7 +1344,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227zzy';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227zzza';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -3027,6 +3084,7 @@ window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersM
   await loadStatus();
   await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadMySmb()]);
   applyPermissions();   // 上面几个 load 会重设按钮的 class，这里再压一次
+  loadMcp();            // 认完人再拉 AI 接口状态（面板 admin-only）
   // 页面在后台时不轮询，回到前台立刻补一次（省电、省日志）
 
 })();

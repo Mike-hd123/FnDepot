@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261227zzy">
+<link rel="stylesheet" href="style.css?v=20261227zzza">
 </head>
 <body>
 <div class="app">
@@ -424,6 +424,20 @@
         <pre id="logView" class="log-view hidden"></pre>
         <p class="note admin-only">日志在应用共享目录 <code>log/</code> 下，超保留天数自动清理。</p>
       </div>
+      <!-- AI 接口（MCP）：开关打开才监听 127.0.0.1:18083；持有秘钥 = 管理员全部权限 -->
+      <div class="panel admin-only" id="mcpPanel">
+        <div class="panel-head"><h3>AI 接口（MCP）</h3><span class="hint" id="mcpState">读取中…</span></div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="mcpEnabled"><span></span><b id="mcpEnabledLabel">停用</b></label>
+          <span class="switch-tip">AI 接入 · 持有秘钥即可读写本机（等同管理员）</span>
+        </div>
+        <div class="fs-inline">
+          <label>秘钥 <input id="mcpKey" type="text" readonly placeholder="开启后自动生成" autocomplete="off"></label>
+          <button id="mcpCopy" class="ghost" type="button">复制</button>
+          <button id="mcpRegen" class="ghost" type="button">重新生成</button>
+        </div>
+        <p class="note" id="mcpHint"></p>
+      </div>
     </section>
 
 
@@ -442,6 +456,6 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261227zzy"></script>
+<script type="module" src="app.js?v=20261227zzza"></script>
 </body>
 </html>

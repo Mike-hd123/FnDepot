@@ -388,4 +388,5 @@ body[data-owner="0"] .owner-nav{display:none}
 .fs-val{display:inline-block;padding:2px 8px;border-radius:8px;background:#eff6ff;color:var(--blue);font-size:13px}
 .panel-sec .kv{margin-top:10px}
 .panel-sec .kv:empty{display:none}
+#mcpPanel .fs-inline{margin-top:10px}
 .panel-sec .note{margin:8px 0 0}

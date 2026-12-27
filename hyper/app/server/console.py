@@ -36,6 +36,7 @@ import socketserver
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backup_info
 import backup_reception
+import mcp_service
 import trim_api
 import users_map
 
@@ -171,6 +172,11 @@ ENV_FILE = os.path.join(VAR_DIR, "env")
 DEVICE_NAME_FILE = os.path.join(VAR_DIR, "device-name")
 # 设备控制（HyperClix）是否启用：决定侧边栏入口是否展示、服务是否允许启动
 REMOTE_ENABLED_FILE = os.path.join(VAR_DIR, "remote-enabled.json")
+# AI 接口（MCP）：开关打开才监听 127.0.0.1:18083。持有秘钥 = 管理员全部权限
+# （mcp_service 调本机 API 时固定注入 X-Trim-Isadmin: true），所以秘钥等同 root。
+MCP_ENABLED_FILE = os.path.join(VAR_DIR, "mcp-enabled.json")
+MCP_SETTING = "/api/settings/mcp-enabled"
+MCP_API = "/api/mcp"
 MIXPLAY_CONF_DIR = os.environ.get("MIXPLAY_CONF_DIR") or \
     "/var/apps/mike-hyper/shares/mike-hyper/mixplay/config"
 MIXPLAY_CONFIG = os.path.join(MIXPLAY_CONF_DIR, "config.json")
@@ -2391,6 +2397,40 @@ def save_remote_enabled(enabled):
     return True, ("设备控制已开启" if enabled else "设备控制已关闭，侧边栏入口已隐藏")
 
 
+def read_mcp_enabled():
+    """AI 接口（MCP）开关；缺文件按关闭处理。"""
+    try:
+        with open(MCP_ENABLED_FILE, encoding="utf-8") as f:
+            return bool(json.load(f).get("enabled", False))
+    except Exception:
+        return False
+
+
+def save_mcp_enabled(enabled):
+    """AI 接口开关：开=起监听并确保有秘钥，关=停监听（秘钥保留但端口不再接受请求）。
+
+    和设备控制一样先动服务再落盘：起不来就不写开关文件，避免「界面开着但端口没开」。
+    """
+    if enabled:
+        ok, err = mcp_service.start(VAR_DIR, PORT)
+        if not ok:
+            return False, err
+    else:
+        try:
+            mcp_service.stop()
+        except Exception:
+            pass
+    try:
+        tmp = MCP_ENABLED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"enabled": bool(enabled)}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, MCP_ENABLED_FILE)
+    except Exception as e:
+        return False, "写入 AI 接口开关失败：%s" % e
+    return True, ("AI 接口已开启（秘钥 = 管理员权限，别外传）" if enabled else "AI 接口已关闭")
+
+
 def read_fs_broadcast_enabled():
     """文件共享广播开关；它同时决定「文件管理」与「备份信息」两个侧边栏入口。"""
     try:
@@ -4080,7 +4120,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False,
                                "error": "跨用户管理仅管理员可查看"}, 403)
         if p in ("/api/logs/download", "/api/logs", "/api/settings/logging",
-                 "/api/backup/log", "/api/accounts-bind", "/api/hcsettings") \
+                 "/api/backup/log", "/api/accounts-bind", "/api/hcsettings", MCP_API) \
                 and not self._is_admin():
             if self.gw.get("viaGateway"):
                 return self._json({"ok": False,
@@ -4225,6 +4265,21 @@ class Handler(BaseHTTPRequestHandler):
                 rows.append(row)
             return self._json({"ok": True, "users": rows,
                                "appUser": _app_user()})
+        if p == MCP_API:
+            # 只给管理员：这里会返回秘钥本身（等同管理员权限，界面上的开关也在设置页）
+            info = mcp_service.key_info(VAR_DIR)
+            st = mcp_service.status()
+            return self._json({
+                "ok": True,
+                "enabled": read_mcp_enabled(),
+                "running": bool(st.get("running")),
+                "url": st.get("url"),
+                "bind": st.get("bind"),
+                "port": st.get("port"),
+                "toolCount": st.get("tools"),
+                "key": info.get("key") or "",
+                "keyCreated": info.get("created") or 0,
+            })
         if p == "/api/status":
             data = service_status()
             data["remote"] = remote_status()
@@ -4971,6 +5026,27 @@ class Handler(BaseHTTPRequestHandler):
             if not ok:
                 return self._json({"ok": False, "error": msg}, 400)
             return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg})
+        if p == MCP_SETTING:
+            data = self._body_json()
+            ok, msg = save_mcp_enabled(bool(data.get("enabled")))
+            if not ok:
+                return self._json({"ok": False, "error": msg}, 400)
+            return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg,
+                               "key": mcp_service.key_info(VAR_DIR).get("key") or ""})
+        if p == MCP_API:
+            data = self._body_json()
+            action = str(data.get("action") or "regenerate")
+            if action not in ("regenerate", "set"):
+                return self._json({"ok": False, "error": "action 只支持 regenerate / set"}, 400)
+            try:
+                if action == "set":
+                    key = mcp_service.set_key(VAR_DIR, str(data.get("key") or ""))
+                else:
+                    key = mcp_service.regenerate_key(VAR_DIR)
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._json({"ok": True, "key": key,
+                               "message": "已生成新秘钥，旧的立即失效"})
         if p == BACKUP_ROOT_SETTING:
             data = self._body_json()
             ok, err = save_backup_root(str(data.get("path") or ""))
@@ -5339,6 +5415,11 @@ def main():
     srv.daemon_threads = True
     print("澎湃互联 Web console listening %s:%d (receive_dir=%s)" % (WEB_BIND, PORT, RECEIVE_DIR),
           flush=True)
+    # AI 接口（MCP）：开关是持久值，应用起来时自己恢复监听；关着就什么都不做
+    if read_mcp_enabled():
+        _mok, _merr = mcp_service.start(VAR_DIR, PORT)
+        app_log("info", "AI 接口（MCP）：%s" % (
+            "已监听 127.0.0.1:%d" % mcp_service.status().get("port") if _mok else _merr))
     try:
         srv.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
