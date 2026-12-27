@@ -120,8 +120,23 @@ def _normalize(row):
     return out
 
 
+_warned_profiles = set()
+
+
 def _read_profile(uid):
-    data = _read_json(paths.user_profile(uid))
+    p = paths.user_profile(uid)
+    data = _read_json(p)
+    if not isinstance(data, dict) and os.path.isfile(p) and p not in _warned_profiles:
+        # 2026-12-27 教训：档案文件在、但属主/权限不对（例如被 root 写成 0600）时，
+        # 读出来是 None → 这个用户看起来「没有绑定关系」，互传入口跟着消失，
+        # 界面和日志都没有任何提示。这里留一条痕，别再靠猜。
+        _warned_profiles.add(p)
+        msg = "用户档案读不出来（属主/权限或格式问题）：%s" % p
+        try:
+            import console
+            console.write_user_error(msg)
+        except Exception:
+            print("[users-map] " + msg, flush=True)
     return data if isinstance(data, dict) else None
 
 
@@ -211,6 +226,16 @@ def bind(uid, username, account_key, tail=""):
     bound = str(xi.get("accountKey") or "")
     if bound and bound != key:
         return False, "该用户已绑定其他小米账号（尾号 %s），请管理员先解绑" % (xi.get("tail") or "?")
+    # 反向也要唯一：一个 fnOS 账号 ↔ 一个小米账号。
+    # 否则同一个小米账号被两个用户各扫一次，就出现「一号多绑」，
+    # 两边都会把对方账号的设备当成自己的。
+    for other_uid, other_row in users.items():
+        if other_uid == uid:
+            continue
+        oxi = other_row.get("xiaomi") if isinstance(other_row.get("xiaomi"), dict) else {}
+        if oxi.get("accountKey") == key:
+            return False, "该小米账号已绑定 %s，请管理员先在那里解绑" % (
+                other_row.get("username") or other_uid)
     if bound == key:
         # 已绑同一账号：补一次 share 视图（管理员可能刚配好 SMB）
         row.setdefault("xiaomi", xi)

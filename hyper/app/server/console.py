@@ -800,6 +800,20 @@ def _cloud_account_paths(account_key=""):
             os.path.join(VAR_DIR, "accounts", account_key[:8], "identity"), False)
 
 
+def _scoped_cloud_key(uid, account_key, owner):
+    """云端登记按账号隔离：**所有人都只能用自己绑定的那个小米账号**（2026-12-27 口径）。
+
+    管理员也不例外 —— 管理员身份管的是系统/应用设置，不是别人的设备与云端登记。
+    参数 owner / account_key 保留只为兼容旧调用（不再有「指定任意账号」的例外）。
+    """
+    row = users_map.get(str(uid or "")) or {}
+    xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+    key = str(xi.get("accountKey") or "")
+    if not key:
+        return "", "你还没有绑定自己的小米账号"
+    return key, ""
+
+
 def _cloud_account_kcp_port(account_key=""):
     """副账号自己的 KCP 端口（同时在线实例的），主账号用环境变量里的那个。"""
     for x in load_backup_accounts():
@@ -810,7 +824,7 @@ def _cloud_account_kcp_port(account_key=""):
     return None
 
 
-def cloud_registration(action, account_key=""):
+def cloud_registration(action, account_key="", did=""):
     """云端注册管理：status 查询 / list 列设备 / publish 重新登记 / retire 注销。
 
     account_key 为空或等于主账号时走主账号会话；指定副账号时用该账号自己的
@@ -862,6 +876,9 @@ def cloud_registration(action, account_key=""):
         cmd = ["/usr/bin/python3", tool, "--session", session, "--identity", identity]
         if action == "status":
             cmd.append("--status")
+        elif did:
+            # 按 did 注销云端目录里的某一台（其它设备登记的记录），不动本机
+            cmd += ["--did", str(did)]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except Exception as e:
@@ -1330,7 +1347,8 @@ def _session_owner_ok(session, gw):
         return True
     if owner == uid:
         return True
-    return bool((gw or {}).get("admin")) and uid == "1000"
+    # 管理员即可（2026-12-27 口径统一，不再区分 uid 1000）
+    return bool((gw or {}).get("admin"))
 
 
 def account_poll(sid, gw=None):
@@ -1343,6 +1361,10 @@ def account_poll(sid, gw=None):
     state = s.poll()
     if state == "confirmed" and s.credentials:
         cred = s.credentials
+        try:
+            save_xiaomi_cred(cred)      # 供妙播「米家账号」切换用（0600，不落日志）
+        except Exception:
+            pass
         # 多账号（2026-12-27）：先看当前主账号是谁，决定这次扫码是「换主账号」还是「加副账号」。
         # 副账号只做互传——妙播/音箱/存储/备份这些是全局单例，仍归主账号，不能被副账号顶掉。
         cur = HC.call("interconnect.getAccountStatus", {}, timeout=6)
@@ -1700,11 +1722,13 @@ def _user_account_uid(uid):
 
 
 def _visible_devices(devices, uid):
-    """按账号过滤设备：本机所有者看全部，其他人只看自己账号的设备。"""
+    """按账号过滤设备：**所有人都只看自己绑定的那个小米账号的设备**（2026-12-27 口径）。
+
+    管理员也不例外 —— 管理员身份管的是系统/应用设置，不是别人的设备。
+    没绑小米账号（或账号没在线）就返回空列表。
+    """
     if not isinstance(devices, list):
         return []
-    if str(uid or "") == "1000":
-        return devices
     want = _user_account_uid(uid)
     if not want:
         return []
@@ -2357,6 +2381,79 @@ def save_backup_root(new_path):
     return True, "已保存；备份根切到 %s（账号目录自动匹配，重启应用后 SMB 共享生效）" % new_path
 
 
+# ── 多用户互传接收目录（2026-12-27）─────────────────────────────────────
+# 一个 fnOS 用户绑一个小米账号；HC 按小米账号分目录落盘，Web 按 fnOS 用户读。
+# 两边用同一份「fnOS 用户 → 小米账号 → 目录」的表，由 push_receive_dirs() 下发。
+def receive_dir_for(uid):
+    """该 fnOS 用户的互传接收目录：自己设过就用它，否则默认 /vol<N>/<uid>/download。"""
+    uid = str(uid or "")
+    if not uid:
+        return RECEIVE_DIR
+    try:
+        import user_settings
+        val = str(user_settings.get(uid, "receiveDir", "") or "").strip()
+    except Exception:
+        val = ""
+    if val.startswith("/"):
+        return val.rstrip("/") or val
+    return backup_info.user_receive_dir(uid)
+
+
+def _hc_account_map():
+    """小米账号 userId -> accountKey（HC 侧账号列表）。"""
+    out = {}
+    try:
+        res = HC.call("interconnect.listAccounts", {}, timeout=6)
+    except Exception:
+        res = {}
+    for item in (res.get("accounts") or []):
+        xu = str(item.get("userId") or "")
+        if xu:
+            out[xu] = _backup_account_key(xu)
+    return out
+
+
+def receive_dirs_map():
+    """fnOS 用户 → 他绑的小米账号 → 接收目录（给 HC 的整表）。"""
+    accounts = _hc_account_map()
+    key2uid = {k: u for u, k in accounts.items() if k}
+    out = {}
+    for uid, row in (users_map.load_map() or {}).items():
+        xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+        key = str(xi.get("accountKey") or "")
+        if not key:
+            continue
+        xu = key2uid.get(key)
+        if xu:
+            out[xu] = receive_dir_for(uid)
+    return out
+
+
+def push_receive_dirs():
+    """把每个 fnOS 用户的接收目录下发给 HC（失败只记日志，下次再推）。"""
+    dirs = receive_dirs_map()
+    if not dirs:
+        return False
+    try:
+        res = HC.call("interconnect.setReceiveDirs", {"dirs": dirs}, timeout=8)
+    except Exception:
+        return False
+    if res.get("_error"):
+        write_user_error("接收目录表下发 HC 失败：%s" % res.get("_error"))
+        return False
+    return True
+
+
+def _receive_dirs_sync_loop():
+    """HC 重启后重新下发接收目录表（设置本身在 Web 侧，HC 只是消费者）。"""
+    while True:
+        try:
+            push_receive_dirs()
+        except Exception:
+            pass
+        time.sleep(300)
+
+
 def save_receive_dir(new_dir, uid=None):
     """更新 RECEIVE_DIR 并热更新 HC；不重启 Web（否则会掐断当前请求）。
 
@@ -2367,6 +2464,11 @@ def save_receive_dir(new_dir, uid=None):
     new_dir = (new_dir or "").strip()
     if not new_dir.startswith("/") or not re.match(r"^/\S+$", new_dir):
         return False, "接收目录必须是绝对路径"
+    # 多用户（2026-12-27）：带 uid 就存到该用户自己的设置里，并整表下发给 HC。
+    # 只能选自己空间里的目录（/vol<N>/<uid>/…），否则等于把别人的目录收进来。
+    if uid:
+        if not backup_info._owned_by(new_dir, uid):
+            return False, "接收目录要在你自己的空间里（/vol<N>/%s/…）" % uid
     try:
         os.makedirs(new_dir, exist_ok=True)
         probe = os.path.join(new_dir, ".write-test.%d" % os.getpid())
@@ -2377,6 +2479,18 @@ def save_receive_dir(new_dir, uid=None):
         err = "接收目录不可写：%s" % e
         write_user_error(err)
         return False, err
+    if uid:
+        try:
+            import user_settings
+            user_settings.put(uid, "receiveDir", new_dir.rstrip("/") or new_dir)
+        except Exception as e:
+            return False, "保存设置失败：%s" % e
+        try:
+            users_map.add_folder(uid, new_dir)
+        except Exception:
+            pass
+        push_receive_dirs()
+        return True, ""
     try:
         os.makedirs(VAR_DIR, exist_ok=True)
         lines = []
@@ -2902,6 +3016,282 @@ def sync_miplay_targets():
     return True, added, ""
 
 
+# 扫码得到的 userId/passToken，按小米 userId 各存一份（0600）。
+# 妙播「米家账号」下拉用它在多个账号之间切换加载（2026-12-27）。
+XIAOMI_CRED_DIR = os.path.join(VAR_DIR, "xiaomi-credentials")
+
+
+def save_xiaomi_cred(cred):
+    """把一次扫码得到的 userId/passToken 存下来（不打印、不写日志）。"""
+    uid = str((cred or {}).get("userId") or "").strip()
+    pt = str((cred or {}).get("passToken") or "").strip()
+    if not uid or not pt:
+        return False
+    try:
+        os.makedirs(XIAOMI_CRED_DIR, exist_ok=True)
+        path = os.path.join(XIAOMI_CRED_DIR, uid + ".json")
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"userId": uid, "passToken": pt, "at": int(time.time())}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def load_xiaomi_creds():
+    """已保存的账号凭证清单（不含 passToken 明文）。"""
+    out = []
+    try:
+        names = os.listdir(XIAOMI_CRED_DIR)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(XIAOMI_CRED_DIR, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(d, dict) or not d.get("userId") or not d.get("passToken"):
+            continue
+        out.append({"userId": str(d.get("userId")),
+                    "tail": str(d.get("userId"))[-4:],
+                    "at": int(d.get("at") or 0)})
+    return out
+
+
+def _miplay_current_account():
+    """妙播 config.json 里 xiaomi.cookie 的 userId（没有返回空串）。"""
+    try:
+        with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        cookie = str(((cfg.get("xiaomi") or {}).get("cookie")) or "")
+        for part in cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "userId":
+                return v.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _known_xiaomi_uids():
+    """所有已知的小米 userId（HC 主/副账号、备份账号目录、妙播凭证库）。"""
+    out = []
+    try:
+        r = HC.call("interconnect.listAccounts", {}, timeout=6)
+        for a in r.get("accounts") or []:
+            uid = str(a.get("userId") or "").strip()
+            if uid:
+                out.append(uid)
+    except Exception:
+        pass
+    for base in (os.path.join(VAR_DIR, "backup-accounts"), XIAOMI_CRED_DIR):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(base, name)
+            if name.endswith(".json"):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        uid = str((json.load(f) or {}).get("userId") or "").strip()
+                    if uid:
+                        out.append(uid)
+                except Exception:
+                    pass
+            elif os.path.isdir(path):
+                try:
+                    with open(os.path.join(path, "session.json"), "r", encoding="utf-8") as f:
+                        uid = str((json.load(f) or {}).get("userId") or "").strip()
+                    if uid:
+                        out.append(uid)
+                except Exception:
+                    pass
+    seen, rows = set(), []
+    for uid in out:
+        if uid and uid not in seen:
+            seen.add(uid)
+            rows.append(uid)
+    return rows
+
+
+def _account_key_userid(account_key):
+    """accountKey（sha256 派生的账号标识）→ 小米 userId，找不到返回空串。"""
+    key = str(account_key or "")
+    if not key:
+        return ""
+    for uid in _known_xiaomi_uids():
+        try:
+            if _backup_account_key(uid) == key:
+                return uid
+        except Exception:
+            continue
+    return ""
+
+
+def _main_account_user_id():
+    try:
+        r = HC.call("interconnect.getAccountStatus", {}, timeout=6)
+        return str(r.get("userId") or "") if r.get("loggedIn") else ""
+    except Exception:
+        return ""
+
+
+def unbind_mi_account(account_key):
+    """解绑一个小米账号（2026-12-27 用户定的口径）：
+
+    1) 注销该账号在小米云端的本机登记（miconnect_retire）；
+    2) 退出该小米账号的登录状态（主账号整机登出，副账号只登出它自己）；
+    3) 解除 fnOS 账号 ↔ 小米账号 的绑定（备份数据不动）。
+    """
+    key = str(account_key or "")
+    if not key:
+        return {"ok": False, "error": "缺少小米账号标识"}
+    xuid = _account_key_userid(key)
+    retire = {"ok": False, "error": "没找到这个账号的云端会话"}
+    try:
+        retire = cloud_registration("retire", key, "")
+    except Exception as exc:
+        retire = {"ok": False, "error": str(exc)[:120]}
+    logout = {"ok": False, "error": "没找到这个账号的小米 userId"}
+    if xuid:
+        try:
+            if xuid == _main_account_user_id():
+                logout = account_logout()
+            else:
+                r = HC.call("interconnect.syncAccount",
+                            {"loggedIn": False, "userId": xuid}, timeout=10)
+                logout = {"ok": "_error" not in r, "error": r.get("_error", "")}
+        except Exception as exc:
+            logout = {"ok": False, "error": str(exc)[:120]}
+    uid = ""
+    try:
+        uid = users_map.unbind_account(key)
+    except Exception as exc:
+        return {"ok": False, "error": "解除绑定失败：%s" % exc}
+    if not uid and not xuid:
+        # 既没有绑定关系、也认不出是哪个小米账号：不要假装成功
+        return {"ok": False, "error": "没找到这个小米账号的绑定关系或登录态"}
+    # 顺带把妙播凭证库里这个账号也清掉（避免下拉里留一个登不上的账号）
+    if xuid:
+        try:
+            os.remove(os.path.join(XIAOMI_CRED_DIR, xuid + ".json"))
+        except OSError:
+            pass
+    try:
+        sync_secondary_smb_state()
+    except Exception:
+        pass
+    warn = []
+    if not retire.get("ok"):
+        warn.append("云端登记没注销成功：%s" % (retire.get("error") or "未知"))
+    if not logout.get("ok"):
+        warn.append("登录态没退成功：%s" % (logout.get("error") or "未知"))
+    return {"ok": True, "unbound": uid, "userId": xuid,
+            "retired": bool(retire.get("ok")), "loggedOut": bool(logout.get("ok")),
+            "warning": "；".join(warn),
+            "note": "已解绑并退出该小米账号、注销本机在云端的登记；备份数据未删除"}
+
+
+def miplay_accounts():
+    """妙播可选的米家账号：扫过码的账号 + 当前正在加载的那个。
+
+    只回账号尾号与「绑在哪个 fnOS 用户」（昵称），不回任何目录/凭据。
+    """
+    cur = _miplay_current_account()
+    # 当前 config 里的 cookie 也存一份（切换账号后要能切回来）
+    try:
+        with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        parts = {}
+        for part in str(((cfg.get("xiaomi") or {}).get("cookie")) or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k and v:
+                parts[k] = v
+        if parts.get("userId") and parts.get("passToken"):
+            save_xiaomi_cred({"userId": parts["userId"], "passToken": parts["passToken"]})
+    except Exception:
+        pass
+    rows = []
+    seen = set()
+    for x in load_xiaomi_creds():
+        uid = x["userId"]
+        seen.add(uid)
+        rows.append({"userId": uid, "tail": uid[-4:], "current": uid == cur,
+                     "hasCred": True})
+    if cur and cur not in seen:
+        rows.append({"userId": cur, "tail": cur[-4:], "current": True, "hasCred": True})
+    return {"ok": True, "current": cur, "accounts": rows}
+
+
+def set_miplay_account(user_id):
+    """切换妙播加载的米家账号：写 cookie → 重启 → 按该账号重建音箱列表 → 再重启。"""
+    user_id = str(user_id or "").strip()
+    cred = None
+    for x in load_xiaomi_creds():
+        if x["userId"] == user_id:
+            break
+    else:
+        x = None
+    path = os.path.join(XIAOMI_CRED_DIR, user_id + ".json") if user_id else ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        cred = {"userId": str(d.get("userId") or ""), "passToken": str(d.get("passToken") or "")}
+    except Exception:
+        cred = None
+    if not cred or not cred["userId"] or not cred["passToken"]:
+        return {"ok": False, "error": "这个小米账号还没有保存登录态：请先用它扫码登录一次"}
+    try:
+        with open(MIXPLAY_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except Exception:
+        cfg = {}
+    cfg["xiaomi"] = dict(cfg.get("xiaomi") or {},
+                         cookie="userId=%s; passToken=%s" % (cred["userId"], cred["passToken"]))
+    # 音箱列表按账号重建：先清空，后面用该账号的云端设备重新填
+    cfg["targets"] = []
+    try:
+        tmp = MIXPLAY_CONFIG + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, MIXPLAY_CONFIG)
+    except Exception:
+        return {"ok": False, "error": "写入妙播配置失败"}
+    ok, err = restart_mixplay()
+    if not ok:
+        return {"ok": False, "error": "妙播重启失败：%s" % err}
+    # 等妙播起来后拉该账号的音箱
+    added = []
+    for _ in range(6):
+        time.sleep(3)
+        try:
+            ok2, added, err2 = sync_miplay_targets()
+        except Exception as exc:
+            ok2, added, err2 = False, [], str(exc)
+        if ok2:
+            break
+    else:
+        return {"ok": True, "userId": user_id, "added": added,
+                "warning": "账号已切换，但音箱列表没拉到：%s" % (err2 or "未知")}
+    return {"ok": True, "userId": user_id, "added": added,
+            "message": "已切换米家账号，加载到 %d 台音箱" % len(added or [])}
+
+
 def sync_account_to_miplay(cred):
     """把 userId/passToken 写入内置 妙播 config.json 的 xiaomi.cookie 并重启子服务。
 
@@ -3161,7 +3551,7 @@ def service_status():
         "uptime_s": int(time.time() - START_TIME),
         "web": {"running": 1 if web_port else 0, "port": PORT, "listen": WEB_BIND},
         "hyperconnect": {"running": hc_running, "socket": HC_SOCKET,
-                         "receive_dir": RECEIVE_DIR,
+                         "receive_dir": receive_dir_for(backup_info.get_scope()),
                          "scope": ACCOUNT_SCOPE,
                          "error": HC.last_error},
         "mixplay": {"running": 1 if (mix_pid or mp_port) else 0,
@@ -3212,6 +3602,10 @@ def list_received(receive_dir=None):
 _ADMIN_ONLY_API_PREFIX = ("/api/devices", "/api/transfers", "/api/ping", "/api/refresh",
                           "/api/send", "/api/audio", "/api/miplay", "/api/hcsettings")
 
+# 只读也放给所有人（2026-12-27 用户拍板）：妙播页所有用户都能看，只有管理员能改。
+# 写操作（保存输出设备、改显示名、同步设备）仍不在 _POST_USER_ALLOWED 里 → 403。
+_READ_ONLY_FOR_ALL = ("/api/miplay/outputs", "/api/audio/devices")
+
 
 def _admin_only_api(path):
     return str(path or "").startswith(_ADMIN_ONLY_API_PREFIX)
@@ -3253,22 +3647,24 @@ class Handler(BaseHTTPRequestHandler):
         return os.environ.get("MH_DEFAULT_UID", "1000")
 
     def _is_owner(self):
-        """本机所有者：uid 1000 的管理员。
+        """管理权限（2026-12-27 口径统一）：**fnOS 管理员即可**，不再区分 uid 1000。
 
-        用于设备级/跨用户的功能 —— 妙播设置、小米账号绑定、用户映射。
-        其他管理员（例如家里的另一个 admin）只能管自己那份数据。
-        本机直连（没有网关 header）沿用 do_POST 的既有约定 —— 视作运维通道，
-        否则命令行调试会被自己挡住。
+        用户定的规则：
+          · 和系统/应用有关的（设备名、功能开关、账号范围、用户映射、账号绑定、日志、
+            远程协助、妙播）→ 跟 fnOS 账号走：管理员能做，普通用户不能；
+          · 和数据有关的（文件管理、备份、接收目录、SMB 凭据、删除方式…）→ 每个
+            fnOS 账号各存一份，任何人只能读写自己那份（由 _scope_uid 定死）。
+        本机直连（没有网关 header）沿用既有约定 —— 视作运维通道。
         """
         if not self.gw.get("viaGateway"):
             return True
-        return bool(self.gw.get("admin")) and str(self.gw.get("uid") or "") == "1000"
+        return bool(self.gw.get("admin"))
 
     def _scope_container(self):
         return backup_info.user_container(self._scope_uid())
 
     def _scope_receive_dir(self):
-        return backup_info.user_receive_dir(self._scope_uid())
+        return receive_dir_for(self._scope_uid())
 
     def _is_admin(self):
         return bool(getattr(self, "gw", {}).get("admin"))
@@ -3355,9 +3751,54 @@ class Handler(BaseHTTPRequestHandler):
             rest += "?" + raw.query
         return rest
 
+    def _remote_own_ips(self):
+        """当前用户绑定的小米账号名下设备的 IP 集合（设备控制按账号过滤用）。
+
+        HyperClix 自己用局域网发现列设备，不认识小米账号；这里用 HC 的
+        listDevices（带 accountUid / addr）把「这台设备归谁」对回来。
+        """
+        try:
+            res = HC.call("interconnect.listDevices", {}, timeout=8)
+            devs = res.get("devices") if isinstance(res.get("devices"), list) else (HC.devices_cache or [])
+        except Exception:
+            devs = HC.devices_cache or []
+        ips = set()
+        for d in _visible_devices(devs or [], self._scope_uid()):
+            addr = str(d.get("addr") or "")
+            if not addr:
+                continue
+            ip = addr.rsplit(":", 1)[0] if addr.count(":") == 1 else addr
+            ip = ip.strip("[]")
+            if ip:
+                ips.add(ip)
+        return ips
+
     def _proxy_remote_http(self, rest):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
+        path_only = rest.split("?")[0]
+        # 设备控制按账号隔离（2026-12-27）：只能连自己绑定的小米账号名下的设备
+        if self.command == "POST" and path_only == "/api/connect":
+            try:
+                req = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                req = {}
+            # 设备控制里必须有你绑定的小米账号的登录态：HyperClix 是拿自己账号库里
+            # 「第一个账号」去连手机的，没有你的账号就会拿别人的去连（2026-12-27）
+            try:
+                xuid = _user_account_uid(self._scope_uid())
+            except Exception:
+                xuid = ""
+            if not xuid:
+                return self._json({"ok": False,
+                                   "error": "你还没有绑定自己的小米账号，不能使用设备控制"}, 403)
+            if not any(str(a).startswith(xuid + "-") for a in _remote_accounts()):
+                return self._json({"ok": False,
+                                   "error": "设备控制里还没有你小米账号（尾号 %s）的登录态，"
+                                            "需要先用这个账号在设备控制里登录一次" % xuid[-4:]}, 403)
+            if str(req.get("ip") or "") not in self._remote_own_ips():
+                return self._json({"ok": False,
+                                   "error": "这台设备不属于你绑定的那个小米账号"}, 403)
         headers = {}
         for key, value in self.headers.items():
             if key.lower() in {"host", "content-length", "connection", "upgrade",
@@ -3374,6 +3815,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             conn.close()
             return self._json({"ok": False, "error": "设备控制服务未运行"}, 502)
+        # 设备列表按账号过滤：HyperClix 的局域网发现会把附近所有手机都列出来
+        if self.command == "GET" and path_only == "/api/devices" and resp.status == 200:
+            try:
+                arr = json.loads(data.decode("utf-8"))
+            except Exception:
+                arr = None
+            if isinstance(arr, list):
+                own = self._remote_own_ips()
+                arr = [x for x in arr if str(x.get("ip") or "") in own]
+                data = json.dumps(arr).encode("utf-8")
         try:
             self.send_response(resp.status, resp.reason)
             for key, value in resp.getheaders():
@@ -3417,7 +3868,8 @@ class Handler(BaseHTTPRequestHandler):
         # 这两个功能用的是「本机当前登录的那一个小米账号」的会话，不按 fnOS 用户分，
         # 放给普通用户等于让他看到别人账号的设备，先整块收起来。
         # 2026-12-27 多账号：绑定了自己小米账号的普通用户，也能用互传（只看自己账号的设备）
-        if _admin_only_api(p) and not self.gw.get("admin") \
+        if _admin_only_api(p) and p not in _READ_ONLY_FOR_ALL \
+                and not self.gw.get("admin") \
                 and not _user_account_uid(self._scope_uid()):
             return self._json({"ok": False, "adminOnly": True,
                                "error": "设备互传与妙播需要绑定你自己的小米账号（当前身份：%s）"
@@ -3444,12 +3896,23 @@ class Handler(BaseHTTPRequestHandler):
             # 绝不回显 smb 里的 password：只告诉前端「配好了没」
             safe = ({k: v for k, v in row.items() if k != "smb"} if row else None)
             scope_uid = self._scope_uid()
+            # 互传能不能用：只看「有没有绑自己的小米账号并且在线」——管理员也不例外
+            ic = bool(_user_account_uid(scope_uid))
+            if ic:
+                reason = ""
+            elif not row:
+                reason = "profile-unreadable" if uid else "no-user"
+            elif not ((row.get("xiaomi") or {}).get("accountKey")):
+                reason = "no-binding"
+            else:
+                reason = "account-offline"
             return self._json({
                 "ok": True,
                 "user": gw,
                 "mapped": safe,
-                # 多账号：普通用户绑了自己的小米账号后也能用互传（只看自己账号的设备）
-                "interconnect": bool(self._is_admin() or _user_account_uid(scope_uid)),
+                "interconnect": ic,
+                # 互传不可用时的原因，前端据此给引导（没绑定/档案读不出来/账号离线）
+                "interconnectReason": reason,
                 "smbReady": bool(users_map.smb(uid)) if uid else False,
                 "share": users_map.hyper_share(uid) if uid else None,
                 # 数据目录：用户授权进来的那个（没授权就是空），以及该 uid 的默认位置。
@@ -3476,35 +3939,91 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/accounts-bind":
             # 小米账号 → fnOS 用户 的绑定视图（管理员）。数据来自 backup-accounts.json，
             # 也就是「扫过码的账号」清单；未绑定的小米账号也要列出来，好让管理员给它指定用户。
+            # 2026-12-27：账号绑定 + 用户映射合成一张表 —— 只给「飞牛账号 ↔ 小米账号」
+            # 的绑定关系与解绑按钮；不显示任何目录（数据根 / 授权目录 / 共享路径）。
             bind = users_map.account_bindings()
             cur_key = _storage_account_key()
+            by_uid = {}
+            for key, b in (bind or {}).items():
+                by_uid[str(b.get("uid") or "")] = dict(b, accountKey=key)
             rows = []
+            for u in users_map.view():
+                uid = str(u.get("uid") or "")
+                b = by_uid.get(uid) or {}
+                rows.append({
+                    "uid": uid,
+                    "username": str(u.get("username") or ""),
+                    "bound": bool(b.get("accountKey")),
+                    "accountKey": str(b.get("accountKey") or ""),
+                    "tail": str(b.get("tail") or str(b.get("accountKey") or "")[:8]),
+                    "boundAt": str(b.get("boundAt") or ""),
+                    "smbReady": bool(u.get("smbReady")),
+                    "isCurrent": bool(cur_key) and str(b.get("accountKey") or "") == cur_key,
+                })
+            # 「列全部账号」：映射表里没有的 fnOS 账号（从没登录过）也列出来，标成未绑定
+            seen_uid = {r["uid"] for r in rows}
+            try:
+                for u in users_map.fnos_users():
+                    uid = str(u.get("uid") or "")
+                    if uid and uid not in seen_uid:
+                        seen_uid.add(uid)
+                        rows.append({
+                            "uid": uid, "username": str(u.get("username") or ""),
+                            "bound": False, "accountKey": "", "tail": "",
+                            "boundAt": "", "smbReady": False, "isCurrent": False,
+                        })
+            except Exception:
+                pass
+            rows.sort(key=lambda r: int(r["uid"]) if str(r["uid"]).isdigit() else 0)
+            # 所有账号（含没有绑定、没有备份数据的）：未绑定的单独列出来，管理员一眼能看到
+            known = []
+            seen = set()
             for x in load_backup_accounts():
                 key = str(x.get("accountKey") or "")
-                b = bind.get(key) or {}
-                rows.append({
-                    "accountKey": key,
-                    "tail": key[:8],
-                    "displayName": str(x.get("displayName") or ""),
-                    "uidLast4": str(x.get("uidLast4") or ""),
-                    "folder": str(x.get("folder") or ""),
-                    "count": int(x.get("count") or 0),
-                    "firstAt": str(x.get("firstAt") or ""),
-                    "lastAt": str(x.get("lastAt") or ""),
-                    "boundUid": b.get("uid", ""),
-                    "boundUser": b.get("username", ""),
-                    "boundAt": b.get("boundAt", ""),
-                    "dataRoot": b.get("dataRoot", ""),
-                    "isCurrent": bool(cur_key) and key == cur_key,
-                })
-            return self._json({"ok": True, "accounts": rows,
-                               "users": users_map.fnos_users(),
-                               "mapped": users_map.view()})
+                if key and key not in seen:
+                    seen.add(key)
+                    known.append({"accountKey": key, "tail": key[:8],
+                                  "displayName": str(x.get("displayName") or ""),
+                                  "count": int(x.get("count") or 0),
+                                  "lastAt": str(x.get("lastAt") or "")})
+            for uid in _known_xiaomi_uids():
+                try:
+                    key = _backup_account_key(uid)
+                except Exception:
+                    continue
+                if key and key not in seen:
+                    seen.add(key)
+                    known.append({"accountKey": key, "tail": key[:8],
+                                  "displayName": "", "count": 0, "lastAt": ""})
+            for key, b in (bind or {}).items():
+                if key and key not in seen:
+                    seen.add(key)
+                    known.append({"accountKey": key, "tail": str(b.get("tail") or key[:8]),
+                                  "displayName": "", "count": 0, "lastAt": ""})
+            bound_keys = {r["accountKey"] for r in rows if r["accountKey"]}
+            unbound = [k for k in known if k["accountKey"] not in bound_keys]
+            for k in unbound:
+                k["isCurrent"] = bool(cur_key) and k["accountKey"] == cur_key
+            return self._json({"ok": True, "users": rows, "unbound": unbound})
         if p == "/api/users-map":
             # 映射表只给管理员看：里面有小米账号标识
             if not self._is_admin():
                 return self._json({"ok": False, "error": "仅管理员可查看用户映射"}, 403)
-            return self._json({"ok": True, "users": users_map.view(),
+            # 2026-12-27：管理员只看绑定与状态，不下发别人设置的目录（数据根 / 授权目录 / 共享路径）
+            me_uid = str(self._scope_uid())
+            rows = []
+            for row in users_map.view():
+                row = dict(row)
+                if str(row.get("uid") or "") != me_uid:
+                    share = dict(row.get("share") or {}) if isinstance(row.get("share"), dict) else None
+                    if share is not None:
+                        share.pop("path", None)
+                        share.pop("pathRaw", None)
+                    row["share"] = share
+                    row["folders"] = []
+                    row["dataRoot"] = ""
+                rows.append(row)
+            return self._json({"ok": True, "users": rows,
                                "appUser": _app_user()})
         if p == "/api/status":
             data = service_status()
@@ -3516,8 +4035,15 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/devices":
             res = HC.call("interconnect.listDevices", {}, timeout=10)
             devices = res.get("devices") if isinstance(res.get("devices"), list) else HC.devices_cache
-            # 多账号：普通用户只看自己账号的设备，别把别人账号的机器列出来
-            devices = _visible_devices(devices or [], self._scope_uid())
+            raw = list(devices or [])
+            # 多账号：只看自己绑定的那个小米账号的设备（管理员也不例外）
+            devices = _visible_devices(raw, self._scope_uid())
+            # 排障用：本机直连（无网关头 = 运维通道）加 ?unfiltered=1 看未过滤的原始列表，
+            # 用来核对「这台设备到底被算到哪个账号名下」。
+            if (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("unfiltered")
+                    or [""])[0] in ("1", "true") and not self.gw.get("viaGateway"):
+                return self._json({"ok": "_error" not in res, "devices": raw,
+                                   "error": res.get("_error", ""), "unfiltered": True})
             return self._json({"ok": "_error" not in res, "devices": devices,
                                "error": res.get("_error", "")})
         if p == "/api/transfers":
@@ -3535,6 +4061,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": "_error" not in res, "result": res})
         if p == "/api/audio/devices":
             return self._json(enumerate_audio_devices())
+        if p == "/api/miplay/accounts":
+            if not self._is_admin():
+                return self._json({"ok": False, "error": "仅管理员可切换妙播加载的米家账号"}, 403)
+            return self._json(miplay_accounts())
         if p == "/api/miplay/outputs":
             try:
                 return self._json(miplay_outputs())
@@ -3552,7 +4082,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"version": VERSION, "port": PORT,
                                "receive_dir": self._scope_receive_dir(),
                                "account_scope": ACCOUNT_SCOPE,
-                               "default_receive_dir": DEFAULT_RECEIVE_DIR,
+                               "default_receive_dir": backup_info.user_receive_dir(self._scope_uid()),
                                "mixplay_port": int(MIXPLAY_PORT),
                                "mixplay_bind": "127.0.0.1", "web_bind": WEB_BIND,
                                "device_name": read_device_name(),
@@ -3608,7 +4138,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": "_error" not in res, "settings": res.get("settings", {}),
                                "error": res.get("_error", "")})
         if p == "/api/remote/status":
-            return self._json(remote_status())
+            st = remote_status()
+            accounts = list(st.get("accounts") or [])
+            if not self._is_owner():
+                st = dict(st, accounts=[])     # 账号目录只给管理员看
+            try:
+                xuid = _user_account_uid(self._scope_uid())
+                st["accountReady"] = bool(xuid) and any(
+                    str(a).startswith(xuid + "-") for a in accounts)
+            except Exception:
+                st["accountReady"] = False
+            return self._json(st)
         if p == "/api/logs":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             try:
@@ -3646,7 +4186,11 @@ class Handler(BaseHTTPRequestHandler):
                                "levels": list(LOG_LEVELS), "keep_options": list(LOG_KEEP_DAYS)})
         if p == "/api/cloud-registration/status":
             qs = urllib.parse.parse_qs(parsed.query)
-            out = cloud_registration("status", (qs.get("accountKey") or [""])[0])
+            key, err = _scoped_cloud_key(self._scope_uid(), (qs.get("accountKey") or [""])[0],
+                                         self._is_owner())
+            if err:
+                return self._json({"ok": False, "error": err})
+            out = cloud_registration("status", key)
             try:
                 out["heartbeat"] = cloud_heartbeat_status()
             except Exception:
@@ -3654,7 +4198,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(out)
         if p == "/api/cloud-registration/devices":
             qs = urllib.parse.parse_qs(parsed.query)
-            return self._json(cloud_registration("list", (qs.get("accountKey") or [""])[0]))
+            key, err = _scoped_cloud_key(self._scope_uid(), (qs.get("accountKey") or [""])[0],
+                                         self._is_owner())
+            if err:
+                return self._json({"ok": False, "error": err, "devices": []})
+            return self._json(cloud_registration("list", key))
         if p == "/api/fileshare/info":
             out = {"available": False, "folders": [], "rows": [], "reason": "", "broadcast": {}}
             try:
@@ -3785,23 +4333,31 @@ class Handler(BaseHTTPRequestHandler):
                           "/api/fileshare/claim", "/api/diag/client",
                           # 2026-12-26 口径：这些设置按 fnOS 用户单独存，普通用户可改自己的那份
                           "/api/fileshare/revoke", "/api/backup/settings",
-                          "/api/settings/logging", "/api/settings/delete-mode")
+                          # 定时维护「立即执行」只动自己容器
+                          "/api/backup/schedule",
+                          "/api/settings/logging", "/api/settings/delete-mode",
+                          # 云端登记按小米账号隔离：绑了自己账号的用户能登记/注销自己那份
+                          "/api/cloud-registration",
+                          # 迁移旧备份路径：只作用于该 fnOS 用户自己的容器
+                          "/api/backup/migrate",
+                          # 互传接收目录：普通用户改自己那份（后端校验只能选自己空间里的目录）
+                          "/api/settings/receive-dir")
 
     # 设备级 / 全局配置的写操作：只有本机所有者（uid 1000 的管理员）能改。
     # 数据类操作（备份批次删除/恢复/清理、取消自己目录的授权）仍按管理员放行 ——
     # 它们只作用于自己的容器（scope 已按 uid 隔离）。
-    _OWNER_WRITE = (
+    _ADMIN_WRITE = (
         "/api/remote/start", "/api/remote/stop",
-        "/api/backup/schedule",
         "/api/backup/accounts",
         "/api/device-name",
-        "/api/settings/receive-dir", "/api/settings/account-scope",
+        # 接收目录 2026-12-27 起按 fnOS 用户各存一份，不在本表（普通用户也能改自己那份）
+        "/api/settings/account-scope",
         "/api/settings/backup-root", "/api/settings/fs-broadcast",
         "/api/settings/remote-enabled",
-        "/api/cloud-registration",
         "/api/accounts-bind", "/api/users-map", "/api/accounts/import",
         "/api/audio/device",
         "/api/miplay/outputs", "/api/miplay/sync-devices", "/api/miplay/name",
+        "/api/miplay/account",
     )
 
     def do_POST(self):
@@ -3809,6 +4365,10 @@ class Handler(BaseHTTPRequestHandler):
         self.gw = self._gateway_user()
         backup_info.set_scope(self._scope_uid())
         p = urllib.parse.urlparse(self.path).path
+        # 设备控制（/control/*）走反代：按账号隔离在 _proxy_remote_http 里做，
+        # 所以必须排在前面的通用白名单闸之前（2026-12-27 开放给所有人时补）。
+        if self._dispatch_remote():
+            return
         # 互传 / 妙播先只给管理员：/api/send、/api/refresh 原来在普通用户白名单里，
         # 这里先拦，免得绕过界面直接给「别人的设备」发文件。
         # 2026-12-27 多账号：绑定了自己小米账号的普通用户，也能用互传（只看自己账号的设备）
@@ -3825,13 +4385,11 @@ class Handler(BaseHTTPRequestHandler):
             }, 403)
         # 设备级 / 全局配置：只有 uid 1000 的管理员能改（2026-12-26）。
         # 其他管理员只能管自己的数据，改不了全机设置。
-        if p in self._OWNER_WRITE and not self._is_owner():
+        if p in self._ADMIN_WRITE and not self._is_owner():
             return self._json({
                 "ok": False,
                 "error": "这是设备级设置，仅本机所有者（uid 1000）的管理员可修改",
             }, 403)
-        if self._dispatch_remote():
-            return
         if p == "/api/remote/start":
             ok, err = remote_start()
             return self._json({"ok": ok, "error": err, "remote": remote_status()},
@@ -3890,11 +4448,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({
                         "ok": False, "needConfirm": True,
                         "error": "解绑前需要确认备份数据已妥善处理"}, 400)
-                uid = users_map.unbind_account(key)
-                return self._json({
-                    "ok": True, "unbound": uid,
-                    "note": "只解除绑定，备份数据不会删除；该数据仍在原 fnOS 用户目录下",
-                })
+                res = unbind_mi_account(key)
+                return self._json(res, 200 if res.get("ok") else 400)
             uid = str(d.get("uid") or "")
             if not uid:
                 return self._json({"ok": False, "error": "缺少 fnOS 用户"}, 400)
@@ -3951,8 +4506,30 @@ class Handler(BaseHTTPRequestHandler):
                 err = str(exc)
             return self._json({"ok": True, "migrated": moved, "warning": err,
                                "users": users_map.view()})
+        if p == "/api/backup/migrate":
+            # 旧布局（带账号层 / 老路径）迁移：只动当前 fnOS 用户自己那份数据
+            uid = self._scope_uid()
+            out = backup_info.migrate_legacy(uid)
+            if out.get("moved"):
+                try:
+                    sync_storage_to_identity()      # 存储配置跟着对齐
+                except Exception:
+                    pass
+                try:
+                    users_map.sync_share(uid)       # 共享段跟着重写
+                except Exception:
+                    pass
+            return self._json(out)
         if p == "/api/backup/settings":
-            return self._json(backup_info.update_settings(self._body_json()))
+            data = self._body_json()
+            # 定时维护是全局一份设置：只有管理员能改（普通用户改自己那份仍放行）
+            if isinstance(data, dict) and ("scheduleEnabled" in data or "scheduleTime" in data) \
+                    and not self._is_owner():
+                return self._json({
+                    "ok": False,
+                    "error": "定时维护是全局设置，只有管理员能改；执行时按用户逐个维护，各人保留份数互不影响",
+                    "settings": backup_info.settings_view()}, 403)
+            return self._json(backup_info.update_settings(data))
         if p == "/api/backup/restore-cross":
             d = self._body_json()
             return self._json(backup_info.restore_from_device(
@@ -3985,13 +4562,12 @@ class Handler(BaseHTTPRequestHandler):
                 str(data.get("account") or "")))
         if p == "/api/send":
             data = self._body_json()
-            # 多账号：只能给自己账号的设备发（管理员不限）
-            if str(self._scope_uid()) != "1000":
-                allowed = {str(d.get("id") or "")
-                           for d in _visible_devices(HC.devices_cache or [], self._scope_uid())}
-                wanted = [str(x) for x in (data.get("deviceIds") or [])] + [str(data.get("deviceId") or "")]
-                if any(w and w not in allowed for w in wanted):
-                    return self._json({"ok": False, "error": "目标设备不属于你的小米账号"}, 403)
+            # 只能给自己账号的设备发（管理员也不例外）
+            allowed = {str(d.get("id") or "")
+                       for d in _visible_devices(HC.devices_cache or [], self._scope_uid())}
+            wanted = [str(x) for x in (data.get("deviceIds") or [])] + [str(data.get("deviceId") or "")]
+            if any(w and w not in allowed for w in wanted):
+                return self._json({"ok": False, "error": "目标设备不属于你的小米账号"}, 403)
             # 多设备：deviceIds 数组。单个 deviceId 继续支持，脚本和老调用方还在用。
             ids = []
             for x in (data.get("deviceIds") or []):
@@ -4053,8 +4629,9 @@ class Handler(BaseHTTPRequestHandler):
                 if HC.ensure():
                     res = HC.call("interconnect.refreshFileTransferDiscovery", {}, timeout=6)
                     warning = res.get("_error", "")
+            # 多账号：回给前端的设备列表也要按账号过滤，别把别人账号的设备带出去
             return self._json({"ok": True, "result": res, "warning": warning,
-                               "devices": HC.devices_cache})
+                               "devices": _visible_devices(HC.devices_cache, self._scope_uid())})
         if p == "/api/audio/device":
             data = self._body_json()
             enabled = bool(data.get("enabled", True))
@@ -4082,6 +4659,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": err}, 500)
             return self._json({"ok": True, "devices": devices, "enabled": enabled,
                                "localEnabled": local_enabled, "message": msg})
+        if p == "/api/miplay/account":
+            data = self._body_json()
+            res = set_miplay_account(str((data or {}).get("userId") or ""))
+            return self._json(res, 200 if res.get("ok") else 400)
         if p == "/api/miplay/outputs":
             data = self._body_json()
             outputs = data.get("outputs") if isinstance(data, dict) else None
@@ -4192,7 +4773,11 @@ class Handler(BaseHTTPRequestHandler):
             if action not in ("publish", "retire"):
                 return self._json({"ok": False, "error": "未知动作"}, 400)
             # 带账号才动得到副账号那一份登记，不带就是主账号
-            res = cloud_registration(action, str(data.get("accountKey") or ""))
+            key, err = _scoped_cloud_key(self._scope_uid(), str(data.get("accountKey") or ""),
+                                         self._is_owner())
+            if err:
+                return self._json({"ok": False, "error": err})
+            res = cloud_registration(action, key, str(data.get("did") or ""))
             return self._json(res, 200 if res.get("ok") else 400)
         if p == FS_BROADCAST_SETTING:
             data = self._body_json()
@@ -4488,6 +5073,9 @@ def main():
     LOG_STATE["level"], LOG_STATE["keep_days"] = load_logging_config()
     prune_logs(force=True)
     threading.Thread(target=_log_maintenance, name="log-prune", daemon=True).start()
+    # 多用户（2026-12-27）：启动后把「fnOS 用户 → 小米账号 → 接收目录」整表下发给 HC，
+    # 之后每 5 分钟对账一次（HC 重启也不会丢）。
+    threading.Thread(target=_receive_dirs_sync_loop, name="receive-dirs", daemon=True).start()
     app_log("info", "启动：日志等级=%s 保留=%d 天" % (LOG_STATE["level"], LOG_STATE["keep_days"]))
     ensure_default_mixplay_name()
     start_speaker_stream()

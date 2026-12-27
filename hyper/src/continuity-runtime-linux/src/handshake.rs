@@ -15,15 +15,24 @@ use base64::{
 use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub struct SessionConfig {
     pub data_dir: PathBuf,
     pub receive_dir: PathBuf,
+    /// 每个小米账号自己的接收目录（键 = 小米账号 uid）。
+    /// 2026-12-27 多用户：一个 fnOS 用户绑一个小米账号，接收目录按用户分，
+    /// 所以这里必须是共享可写的表——会话是长连接、按对端地址复用，
+    /// 用值拷贝的话改了设置老会话还往旧目录写。
+    pub receive_dirs: Arc<RwLock<HashMap<String, PathBuf>>>,
     pub session: account::Session,
     pub mitalk_id: Option<String>,
     /// 除主账号外的已登录账号（2026-12-27 多账号）。
@@ -33,6 +42,15 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
+    /// 该小米账号的接收目录：表里有就用表里的，没有就回落到全局默认。
+    pub fn receive_dir_for(&self, account_uid: &str) -> PathBuf {
+        self.receive_dirs
+            .read()
+            .ok()
+            .and_then(|m| m.get(account_uid).cloned())
+            .unwrap_or_else(|| self.receive_dir.clone())
+    }
+
     /// 本机所有可用于握手的账号，主账号排在最前。
     /// 主账号证书不全（还没登记）时自动跳过，副账号同理。
     pub fn local_accounts(&self) -> Vec<account::AccountRef> {
@@ -592,6 +610,9 @@ fn sync_target_as(
     stop: &AtomicBool,
     on_event: &dyn Fn(SyncEvent),
 ) -> anyhow::Result<()> {
+    // 多用户（2026-12-27）：收到的文件落到「这个小米账号所属 fnOS 用户」的目录里。
+    // 没配过就回落到全局默认（老行为不变）。
+    let receive_dir = cfg.receive_dir_for(&account.uid);
     let identity: account::DeviceIdentity =
         serde_json::from_slice(&std::fs::read(cfg.data_dir.join("device.json"))?)?;
     let did = URL_SAFE_NO_PAD.decode(&identity.did)?;
@@ -1110,7 +1131,7 @@ fn sync_target_as(
                                 local_ip,
                                 target.ip(),
                                 req.transfer_key,
-                                cfg.receive_dir.clone(),
+                                receive_dir.clone(),
                             )?;
                             if file_service.is_some_and(crate::file_channel::clipboard_service) {
                                 let offer = clipboard_offer

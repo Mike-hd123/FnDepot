@@ -477,6 +477,8 @@ fn load_session_config(args: &Args) -> anyhow::Result<Arc<SessionConfig>> {
     Ok(Arc::new(SessionConfig {
         data_dir,
         receive_dir,
+        // 妙播不接收文件，接收目录表留空（回落到 receive_dir）
+        receive_dirs: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         session,
         mitalk_id: args.mitalk_id.clone(),
         accounts,

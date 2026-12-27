@@ -504,6 +504,175 @@ def _legacy_root(configured):
     return None
 
 
+# ── 旧布局检测与迁移（2026-12-27）─────────────────────────────────────
+# 我们应用的备份目录从来只有两层，**没有 backups/ 那一级**（那是澎湃备份的布局）：
+#   旧：<备份根>/小米账号-<尾号>-<key8>/device/<设备>--<id>/   （带账号层）
+#   新：<备份根>/device/<设备>--<id>/                        （一人一目录，去掉账号层）
+# 备份页打开时检测一次，提示用户点按钮迁移。
+_LAYOUT_RELS = ("device", "guicang-devices", ".guicang-devices")
+_migration_cache = {}     # root -> (ts, view)；备份页每 10s 轮询，别每次都扫大目录
+
+
+def _has_entries(path):
+    try:
+        for _ in os.scandir(path):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _device_stats(devdir, budget=2.0):
+    """设备目录数 / 文件数 / 字节数（带时间预算，别让大目录卡住轮询）。"""
+    devices = files = size = 0
+    try:
+        for d in os.scandir(devdir):
+            if not d.is_dir(follow_symlinks=False):
+                continue
+            devices += 1
+            one_size, one_files = _device_size(d.path, budget_seconds=budget)
+            size += one_size
+            files += one_files
+    except OSError:
+        pass
+    return devices, files, size
+
+
+def _user_backup_root(uid):
+    """该用户应该放备份的根：备份设置里的 path（必须在自己的空间里），否则默认容器。"""
+    try:
+        import user_settings
+        p = str(user_settings.backup_root(uid) or "").rstrip("/")
+    except Exception:
+        p = ""
+    if p and _owned_by(p, uid):
+        return p
+    return user_container(uid)
+
+
+def _bound_account_key(uid):
+    """该 fnOS 用户当前绑定的小米账号 accountKey（没有返回空串）。"""
+    try:
+        import users_map
+        row = users_map.get(str(uid or "")) or {}
+        xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
+        return str(xi.get("accountKey") or "")
+    except Exception:
+        return ""
+
+
+def _legacy_layouts(root):
+    """root 下属于旧布局的数据：带账号层的目录 + 无账号层的老路径。"""
+    items = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return items
+    for name in names:
+        if not name.startswith("小米账号-"):
+            continue
+        acc = os.path.join(root, name)
+        if not os.path.isdir(acc):
+            continue
+        for rel in _LAYOUT_RELS:
+            devdir = os.path.join(acc, rel)
+            if os.path.isdir(devdir) and _has_entries(devdir):
+                devices, files, size = _device_stats(devdir)
+                items.append({
+                    "kind": "account", "path": acc, "deviceDir": devdir, "name": name,
+                    "accountKey": name.rsplit("-", 1)[-1],
+                    "tail": name[len("小米账号-"):][:4],
+                    "devices": devices, "files": files, "size": size,
+                    "sizeHuman": _human(size),
+                })
+                break
+    # 无账号层的旧路径：<root>/guicang-devices 是老名字；<root>/device 就是新布局，不算旧
+    for rel in _LAYOUT_RELS[1:]:
+        devdir = os.path.join(root, rel)
+        if os.path.isdir(devdir) and _has_entries(devdir):
+            devices, files, size = _device_stats(devdir)
+            items.append({
+                "kind": "flat", "path": root, "deviceDir": devdir, "name": rel,
+                "accountKey": "", "tail": "",
+                "devices": devices, "files": files, "size": size,
+                "sizeHuman": _human(size),
+            })
+            break
+    return items
+
+
+def migration_view(uid=None, fresh=False):
+    """旧路径检测结果：needed=是否需要迁移，items 逐条（isCurrentAccount 决定能不能迁）。"""
+    uid = str(uid or get_scope() or "")
+    if not uid:
+        return {"needed": False, "items": [], "root": "", "target": ""}
+    root = _user_backup_root(uid)
+    now = time.time()
+    hit = _migration_cache.get(root)
+    if hit and not fresh and now - hit[0] < 60:
+        return hit[1]
+    bound = _bound_account_key(uid)
+    items = _legacy_layouts(root)
+    for it in items:
+        # 无账号层的老路径没有账号标识，只能按当前账号处理
+        it["isCurrentAccount"] = (it["kind"] == "flat") or (bool(bound) and it["accountKey"] == bound)
+    view = {
+        "needed": bool(items),
+        "root": root,
+        "target": os.path.join(root, "device"),
+        "bound": bool(bound),
+        "items": items,
+        "migratable": [it for it in items if it["isCurrentAccount"]],
+        "others": [it for it in items if not it["isCurrentAccount"]],
+    }
+    _migration_cache[root] = (now, view)
+    return view
+
+
+def migrate_legacy(uid=None):
+    """把旧布局里的设备目录挪进 <root>/device（只挪当前绑定账号那份，别人的不碰）。"""
+    uid = str(uid or get_scope() or "")
+    if not uid:
+        return {"ok": False, "error": "缺少用户范围"}
+    view = migration_view(uid, fresh=True)
+    if not view.get("needed"):
+        return {"ok": True, "moved": [], "skipped": [], "note": "没有检测到旧路径数据"}
+    target = view["target"]
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "error": "建目标目录失败：%s" % exc}
+    moved, skipped, errors = [], [], []
+    for it in view["items"]:
+        if not it["isCurrentAccount"]:
+            skipped.append({"path": it["path"],
+                            "reason": "不是当前绑定的小米账号，未迁移（请为该账号建子账号后再备份）"})
+            continue
+        try:
+            entries = [d for d in os.scandir(it["deviceDir"]) if d.is_dir(follow_symlinks=False)]
+        except OSError as exc:
+            errors.append({"path": it["deviceDir"], "error": str(exc)})
+            continue
+        for d in entries:
+            dst = os.path.join(target, d.name)
+            if os.path.exists(dst):
+                skipped.append({"path": d.path, "reason": "目标已有同名设备目录"})
+                continue
+            try:
+                os.rename(d.path, dst)
+                moved.append({"name": d.name, "from": d.path, "to": dst})
+            except OSError as exc:
+                errors.append({"path": d.path, "error": str(exc)})
+        for p in (it["deviceDir"], os.path.dirname(it["deviceDir"])):
+            try:
+                os.rmdir(p)
+            except OSError:
+                pass
+    _migration_cache.pop(view["root"], None)
+    return {"ok": not errors, "moved": moved, "skipped": skipped, "errors": errors,
+            "target": target, "root": view["root"]}
+
+
 def _find_backup_root():
     """定位备份根，返回 (base, 账号目录, 设备目录)。
 
@@ -851,6 +1020,8 @@ def overview():
         # 只回本用户空间里的路径；别的用户的路径（往往就是 uid 1000 的容器）不给
         "configured_path": conf_path,
         "legacy": legacy,
+        # 2026-12-27：旧布局（带账号层 / 老路径）检测，备份页据此提示「需要迁移」
+        "migration": migration_view(scope_uid),
         "retention": settings.get("retention") if state_ok else None,
         "schedule_enabled": bool(settings.get("scheduleEnabled")) if state_ok else False,
         "schedule_time": (settings.get("scheduleTime") or "") if state_ok else "",
@@ -1311,6 +1482,43 @@ def _settings_global():
     return cfg, st
 
 
+# 2026-12-27 口径（用户拍板）：定时维护是**全局一份**设置，只有管理员能改；
+# 到点执行时按 fnOS 用户逐个跑，每个用户按自己的「保留份数」清自己容器里的批次。
+SCHEDULE_KEYS = ("scheduleEnabled", "scheduleTime")
+
+
+def _save_global_schedule(patch):
+    """写全局定时维护配置（backup-state.json 的 settings）。返回 (changed, error)。"""
+    patch = patch if isinstance(patch, dict) else {}
+    cfg = _read_json(OWN_STATE_JSON) or {}
+    st = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
+    want = {}
+    for k in SCHEDULE_KEYS:
+        if k not in patch:
+            continue
+        try:
+            val = bool(patch[k]) if k == "scheduleEnabled" else str(patch[k] or "").strip()
+        except (TypeError, ValueError):
+            continue
+        if k == "scheduleTime" and val:
+            try:
+                hh, mm = [int(x) for x in val.split(":")[:2]]
+            except (TypeError, ValueError):
+                return {}, "定时维护时间格式应为 HH:MM"
+            if not (0 <= hh < 24 and 0 <= mm < 60):
+                return {}, "定时维护时间格式应为 HH:MM"
+            val = "%02d:%02d" % (hh, mm)
+        if st.get(k) != val:
+            want[k] = val
+    if not want:
+        return {}, ""
+    st = dict(st)
+    st.update(want)
+    cfg["settings"] = st
+    _write_state(cfg)
+    return want, ""
+
+
 def _settings():
     """(配置, 设置)。
 
@@ -1324,6 +1532,8 @@ def _settings():
             import user_settings
             over = user_settings.load(uid).get("backup")
             if isinstance(over, dict):
+                # 定时维护是全局一份：用户设置里就算还留着旧值也不生效，一律以全局为准
+                over = {k: v for k, v in over.items() if k not in SCHEDULE_KEYS}
                 merged = dict(st)
                 merged.update(over)
                 st = merged
@@ -1482,12 +1692,19 @@ def schedule_status():
             nxt = _stamp(int(cand))
         except (TypeError, ValueError):
             nxt = ""
+    try:
+        users = len(_fnos_uids())
+    except Exception:
+        users = 0
     return {"enabled": enabled, "time": when, "next_run": nxt,
             "last_run": last_run,
             "last_run_human": _stamp(last_run),
             "last_result": last_result,
-            "note": ("定时维护：到点按「保留份数」把多出的批次移入回收站、"
-                     "清理过期回收站条目。真正的备份由手机端发起，本机无法主动触发。")}
+            # 配置全局一份（仅管理员可改）；执行时按 fnOS 用户逐个跑
+            "scope": "global", "per_user_run": True, "users": users,
+            "note": ("定时维护是全局设置（仅管理员可改）：到点后按 fnOS 用户逐个执行——"
+                     "每个用户按自己的「保留份数」清理自己容器里的批次，多出的进回收站、"
+                     "过期回收站条目一并清理。真正的备份由手机端发起，本机无法主动触发。")}
 
 
 def run_scheduled(force=False):
@@ -1668,9 +1885,16 @@ def relink_projection(uid=""):
 
 
 def update_settings(patch):
-    """允许改的字段白名单，其余忽略。"""
+    """允许改的字段白名单，其余忽略。
+
+    定时维护（scheduleEnabled / scheduleTime）写全局一份，其他人看到的是同一份配置；
+    其余字段（备份根 / 保留份数 / 跨设备恢复 / 显示名）仍按 fnOS 用户各存一份。
+    """
+    patch = patch if isinstance(patch, dict) else {}
+    sched_changed, sched_err = _save_global_schedule(patch)
+    if sched_err:
+        return {"ok": False, "error": sched_err, "settings": settings_view()}
     allowed = {"crossDeviceRestore": bool, "retention": int,
-               "scheduleEnabled": bool, "scheduleTime": str,
                "displayName": str, "path": str}
     uid = get_scope()
     if uid:
@@ -1714,6 +1938,8 @@ def update_settings(patch):
                     relink_projection(uid)
                 except Exception:
                     pass
+            if sched_changed:
+                changed = dict(changed); changed.update(sched_changed)
             if changed:
                 op_log("settings", ", ".join("%s=%s" % (k, v) for k, v in changed.items()))
             return {"ok": True, "changed": changed, "settings": settings_view()}
@@ -1731,6 +1957,8 @@ def update_settings(patch):
         if st.get(k) != val:
             st[k] = val
             changed[k] = val
+    if sched_changed:
+        changed = dict(changed); changed.update(sched_changed)
     cfg["settings"] = st
     _write_state(cfg)
     if changed:

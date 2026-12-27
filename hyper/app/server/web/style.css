@@ -323,8 +323,7 @@ body[data-role="user"] .admin-only { display: none !important; }
 .topbar-right{margin-left:auto;display:flex;align-items:center;gap:10px;min-width:0}
 .chips{display:flex;align-items:center;gap:8px;min-width:0;overflow:auto;scrollbar-width:none}
 .chips::-webkit-scrollbar{display:none}
-.svc{display:flex;align-items:center;gap:7px;padding:6px 10px;border-radius:99px;background:#f8fafc;border:1px solid var(--line);text-decoration:none;color:var(--ink);transition:.15s;white-space:nowrap}
-.svc:hover{border-color:var(--blue2);background:#eff6ff}
+.svc{display:flex;align-items:center;gap:7px;padding:6px 10px;border-radius:99px;background:#f8fafc;border:1px solid var(--line);text-decoration:none;color:var(--ink);transition:.15s;white-space:nowrap;cursor:default}
 .svc-ico{display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#e5e7eb;color:#6b7280;flex:none}
 .svc.on .svc-ico{background:#dcfce7;color:#16a34a;box-shadow:none}
 .svc.off .svc-ico{background:#e5e7eb;color:#6b7280}
@@ -391,3 +390,18 @@ body[data-owner="0"] .owner-nav{display:none}
 .bkp-dev-meta p{overflow-wrap:anywhere}
 /* 卡片本身是 <button>，继承全局 button{white-space:nowrap} 会把多行内容挤成一行 */
 .bkp-dev,.bkp-record{white-space:normal}
+
+/* 文件服务设置：一个面板里分三段（软链接 / 删除方式 / SMB 账号），用细分隔线精简排布 */
+.panel-sec{padding:14px 0;border-top:1px solid var(--line)}
+.panel-sec:first-of-type{padding-top:2px;border-top:0}
+.panel-sec:last-of-type{padding-bottom:0}
+.panel-sec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+.panel-sec-head b{font-size:13px;color:var(--ink)}
+.panel-sec-head .hint{font-weight:400}
+.sec-actions{display:flex;align-items:center;gap:8px;margin:0}
+.fs-inline{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
+.fs-inline label{flex:1 1 200px;min-width:0;margin:0}
+.fs-inline .primary{flex:none}
+.fs-val{display:inline-block;padding:2px 8px;border-radius:8px;background:#eff6ff;color:var(--blue);font-size:13px}
+.panel-sec .kv{margin-top:10px}
+.panel-sec .note{margin:8px 0 0}

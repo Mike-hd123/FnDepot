@@ -15,7 +15,7 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -175,6 +175,9 @@ struct AccountEntry {
 struct RuntimeState {
     data_dir: PathBuf,
     download_dir: PathBuf,
+    /// 每个小米账号自己的接收目录（uid -> 路径），持久化在 data_dir/receive-dirs.json。
+    /// 2026-12-27 多用户：Web 侧算好「fnOS 用户 → 小米账号 → 目录」后整表下发。
+    receive_dirs: Arc<RwLock<HashMap<String, PathBuf>>>,
     privacy_agreed: bool,
     logged_in: bool,
     user_id: Option<String>,
@@ -240,6 +243,9 @@ impl RuntimeState {
                     "selected": selected,
                     "sameAccount": d.same_account,
                     "accountUid": d.account_uid,
+                    // 对端地址（ip:port）：设备控制按账号过滤要用它把「HyperClix 自己发现的
+                    // 局域网设备」映射回小米账号归属（2026-12-27）
+                    "addr": d.addr.to_string(),
                     "history": true,
                     // 账号范围放开到「附近所有设备」时，不同账号的对端依然可以互传文件，
                     // 只是剪贴板/镜像/键鼠等仅同账号能力由下面的 capabilities 收敛掉。
@@ -263,6 +269,36 @@ impl RuntimeState {
                 })
             })
             .collect()
+    }
+}
+
+/// 每个小米账号的接收目录表（uid -> 路径）。文件不存在/解析失败返回空表，
+/// 行为回落到全局 download_dir（老布局不变）。
+fn load_receive_dirs(data_dir: &Path) -> HashMap<String, PathBuf> {
+    let path = data_dir.join("receive-dirs.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&text) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter(|(uid, p)| !uid.is_empty() && Path::new(p).is_absolute())
+        .map(|(uid, p)| (uid, PathBuf::from(p)))
+        .collect()
+}
+
+fn save_receive_dirs(data_dir: &Path, dirs: &HashMap<String, PathBuf>) {
+    let path = data_dir.join("receive-dirs.json");
+    let out: HashMap<String, String> = dirs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.to_string_lossy().into_owned()))
+        .collect();
+    if let Ok(text) = serde_json::to_string_pretty(&out) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -581,6 +617,7 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                 session_opt,
                 data_dir,
                 receive_dir,
+                receive_dirs,
                 mitalk_id,
                 cached_snapshot,
                 manual_ips,
@@ -598,6 +635,7 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                     g.session.clone(),
                     g.data_dir.clone(),
                     g.download_dir.clone(),
+                    g.receive_dirs.clone(),
                     g.mitalk_id.clone(),
                     g.cached_endpoints.clone(),
                     g.manual_probe_ips.clone(),
@@ -740,6 +778,8 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                     let cfg = SessionConfig {
                         data_dir: data_dir.clone(),
                         receive_dir: receive_dir.clone(),
+                        // 会话按对端地址复用，表是共享的 → 改了设置老会话也立刻用新目录
+                        receive_dirs: receive_dirs.clone(),
                         session: session.clone(),
                         mitalk_id: mitalk_id.clone(),
                         // 副账号（accounts/<uid>/）：证书齐、session 对得上才算
@@ -1902,6 +1942,33 @@ fn handle_rpc(
             }
             Ok(json!({ "accepted": true }))
         }
+        // 多用户（2026-12-27）：接收目录按小米账号分。Web 侧把「fnOS 用户 → 小米账号 → 目录」
+        // 算好后整表下发；这里只校验、落盘、热更新。会话按对端地址复用，
+        // 表是 Arc<RwLock<..>> 共享的，所以老会话也能立刻用上新目录。
+        "interconnect.setReceiveDirs" => {
+            let Some(dirs) = params.get("dirs").and_then(Value::as_object) else {
+                return Ok(json!({ "accepted": false, "reason": "Missing dirs object" }));
+            };
+            let mut next: HashMap<String, PathBuf> = HashMap::new();
+            for (uid, val) in dirs {
+                let Some(text) = val.as_str() else { continue };
+                let p = PathBuf::from(text.trim());
+                if uid.is_empty() || !p.is_absolute() {
+                    continue;
+                }
+                let _ = std::fs::create_dir_all(&p);
+                next.insert(uid.clone(), p);
+            }
+            {
+                let g = state.lock().unwrap();
+                let data_dir = g.data_dir.clone();
+                save_receive_dirs(&data_dir, &next);
+                if let Ok(mut map) = g.receive_dirs.write() {
+                    *map = next.clone();
+                }
+            }
+            return Ok(json!({ "accepted": true, "count": next.len() }));
+        }
         "interconnect.getNetworkStatus" => {
             let lan = !mi_continuity_linux::mdns::local_ipv4_interfaces().is_empty();
             Ok(json!({
@@ -2232,6 +2299,7 @@ fn main() {
     let wireless_mirror_profile = load_wireless_profile(&ddir);
     let state = Arc::new(Mutex::new(RuntimeState {
         accounts: load_account_entries(&ddir),
+        receive_dirs: Arc::new(RwLock::new(load_receive_dirs(&ddir))),
         data_dir: ddir,
         download_dir: dl_dir,
         privacy_agreed: true,
@@ -2384,6 +2452,7 @@ mod tests {
             accounts: std::collections::BTreeMap::new(),
             data_dir: PathBuf::from("/tmp/hc-test-data"),
             download_dir: PathBuf::from("/tmp/hc-test-dl"),
+            receive_dirs: Arc::new(RwLock::new(HashMap::new())),
             privacy_agreed: true,
             logged_in: true,
             user_id: Some("123".into()),

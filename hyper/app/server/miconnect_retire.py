@@ -121,12 +121,34 @@ def retire(session_data, identity_dir):
     return "removed"
 
 
+def retire_did(session_data, did):
+    """注销云端目录里的指定设备（别的机器登记过的幽灵设备）。
+
+    本机自己那条仍然走 retire()（用 identity 里的 did）。
+    """
+    did = str(did or "")
+    if not did:
+        raise RuntimeError("missing_did")
+    if did not in type20_dids(session_data):
+        return "already_absent"
+    payload = {"bizCode": 1, "deviceType": 20, "did": did, "originDid": did}
+    http, response = signed_call(requests.Session(), session_data["cUserId"],
+                                 session_data["serviceToken"], session_data["ssecurity"],
+                                 DELETE_URI, payload)
+    if http != 200 or not isinstance(response, dict) or response.get("code") != 0:
+        raise RuntimeError("deletion_failed: code=%s" % (response.get("code") if isinstance(response, dict) else "?"))
+    if did in type20_dids(session_data):
+        raise RuntimeError("deletion_unconfirmed")
+    return "removed"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--session", required=True, help="miconnect 会话文件路径")
     ap.add_argument("--identity", required=True, help="lyra-identity 目录")
     ap.add_argument("--status", action="store_true", help="只读：查看本机是否已登记在云端目录")
     ap.add_argument("--list", action="store_true", help="只读：列出云端目录里的存储设备（标注本机）")
+    ap.add_argument("--did", default="", help="注销云端目录里这一台（按 did），不动本机那条")
     args = ap.parse_args()
     try:
         session_data = read_session(args.session)
@@ -137,6 +159,9 @@ def main():
             did = read_identity(args.identity)[0]
             dids = type20_dids(session_data)
             print(json.dumps({"registered": did in dids, "did": did, "type20_total": len(dids)}))
+            return 0
+        if args.did:
+            print(json.dumps({"cloudDevice": retire_did(session_data, args.did)}))
             return 0
         result = retire(session_data, args.identity)
         print(json.dumps({"cloudDevice": result}))

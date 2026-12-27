@@ -1,8 +1,16 @@
 # 澎湃互联 数据面与账号权限隔离（1.3.0-2 起）
 
-> 口径：**一个 fnOS 用户 = 一份独立的文件管理列表 / 备份根 / 设置 / SMB 段**；
-> 小米账号只作为「身份」挂在用户身上，**同一时间本机只有一个活动小米会话**，
-> 谁能看到这个会话由绑定关系决定。管理员也不例外（管理员只多出设备级设置与跨用户管理）。
+> 口径：**一个 fnOS 用户 = 一份独立的文件管理列表 / 备份根 / 接收目录 / 设置 / SMB 段**；
+> 小米账号只作为「设备与云能力的来源」挂在用户身上：**一个 fnOS 账号 ↔ 一个小米账号**，
+> HC 可以同时持有多个账号的会话（每个账号一份证书，按对端证书挑能对上的那个回应）。
+>
+> 2026-12-27 口径（用户拍板）：
+> - **跟连接设备有关的**（互传 / 妙播 / 远程控制）→ 看小米账号：互传只显示自己账号的设备；
+> - **跟系统、应用有关的**（设备名、功能开关、账号范围、用户管理、日志）→ 看 fnOS 账号：
+>   管理员能做，普通用户不能；
+> - **跟数据有关的**（文件管理、备份、接收目录、删除方式、SMB 凭据、日志级别）→ 每个
+>   fnOS 账号各存一份，任何人只能读写自己那份；
+> - 角色只有两级：**fnOS 管理员** / **普通用户**（不再区分 uid 1000）。
 
 ## 1. 四层归属
 
@@ -25,7 +33,9 @@
 $VAR/
 ├── users/<uid>/                 # ★ 一个 fnOS 用户 = 一个目录，自包含
 │   ├── profile.json             # schemaVersion / username / folders[] / xiaomi? / smb?
-│   └── settings.json            # schemaVersion / backup / logging / deleteMode
+│   └── settings.json            # schemaVersion / backup(path,retention,crossDeviceRestore,last_run,last_result) /
+│                                #   receiveDir / logging / deleteMode
+│                                #   定时维护的 scheduleEnabled/scheduleTime **不在这里**（全局一份，见 2.3）
 ├── accounts/<tail8>/            # 小米会话（按账号 key，不是按人）
 ├── shares/<uid>.conf            # samba include 链挂载点（%Y 展开），生成物不算数据源
 ├── logs/                        # 全部日志（2026-12-27 起）：hc/mixplay/lyra-*/remote/
@@ -51,7 +61,8 @@ $VAR/
 | 备份根（= SMB 共享根） | `user-settings/<uid>.json → backup.path` | 未设置 → 回落 `folders[0]` → 再回落 `/vol<N>/<uid>/hyper`；未设置且默认位置不存在时接口返回空 + `suggestedPath` |
 | 备份数据 | `<备份根>/<账号目录>/device/<设备>--<id>/` | 目录即隔离，跨账号不回退 |
 | 互传接收目录 | `/vol<N>/<uid>/download` | 常驻列表，不可取消 |
-| 备份/日志/删除方式/保留份数/定时维护 | `users/<uid>/settings.json` | 调度线程按用户各跑一遍，last_run 各自记 |
+| 备份/日志/删除方式/保留份数/跨设备恢复 | `users/<uid>/settings.json` | 调度线程按用户各跑一遍，last_run/last_result 各自记 |
+| 定时维护配置（开关+时间） | `backup-state.json → settings.scheduleEnabled/scheduleTime` | **全局一份，仅管理员可改**（见 2.3） |
 | SMB 共享段 | `shares/<uid>.conf` | `path` = 该用户备份根；`valid users` = 该用户；由 `smb-xiaomi.conf` 的 `%Y` 链挂载 |
 | SMB 凭据 | `users/<uid>/profile.json → smb` | 0600，接口不回显密码 |
 | 小米账号绑定 | `users/<uid>/profile.json → xiaomi` | `accountKey` + 尾号；决定「当前会话是不是我的」 |
@@ -75,41 +86,71 @@ $VAR/
 
 - **软链接列表**：`/api/fileshare/info` 的 `rows` 只给「非备份根相关」的授权目录；备份根本身（含其上级/下级）进 `excluded` 并在界面以灰色说明行展示，不做软链接投影（否则自引用成环）。`POST /api/fileshare/claim` 对备份根相关路径直接拒绝。
 
-## 3. 小米账号会话归属（单会话模型）
+### 2.3 定时维护（全局一份，执行按用户逐个）
 
-本机同一时间只有一个活动小米会话（core 侧单会话），所以「是否登录」分两层判定：
+- 配置：`scheduleEnabled` / `scheduleTime` 存 `backup-state.json` 的 `settings`，
+  **全机一份，只有管理员能改**（`POST /api/backup/settings` 带这两个字段而调用方非管理员 → 403）。
+- 执行：调度线程 `run_scheduled_all()` 遍历 `users_map.fnos_users()`，**一个用户一个用户地跑**
+  `run_scheduled()`；每个用户按自己的「保留份数」清理自己容器里的批次，互不影响。
+- 结果：`last_run` / `last_result` 记在 `users/<uid>/settings.json → backup`，所以
+  `GET /api/backup/schedule` 的 `enabled/time` 对所有人相同，`last_run/last_result` 各是各的。
+- 兼容：用户设置里残留的旧 `scheduleEnabled/scheduleTime` 一律被忽略（`_settings()` 里剔除），以全局为准。
 
-1. 会话层：HC 里有没有活动登录；
-2. 归属层：活动会话的 `accountKey` 是否等于该 uid 绑定的那个。
+## 3. 小米账号归属（多账号模型）
 
-| 情况 | `/api/account/status` 返回 |
-|---|---|
-| 绑定 = 活动会话 | `loggedIn=true, own=true`，带 `userId/displayName` |
-| 绑定 ≠ 活动会话 | `loggedIn=false, own=false, activeIsOther=true, boundTail=<自己的尾号>`，**不下发别人的 userId/昵称** |
-| 未绑定但有活动会话 | `loggedIn=false, activeUnbound=true` |
-| 本机所有者（uid 1000） | 保持全量视图，用于运维与换绑 |
+HC 可以同时持有多份小米会话（主账号在 `data_dir/`，副账号在 `accounts/<小米uid>/`），
+握手时按对端证书挑「能对上的那个账号」回应。归属判定看**绑定关系**，不看谁是管理员：
 
-- 扫码会话（`/api/account/qr*`）记录发起人 `owner_uid`：别人拿到 sid 也看不到二维码、拿不到轮询结果（返回 `forbidden`）。
-- 退出登录（`/api/account/logout`）：只有活动会话的归属者或本机所有者能退，否则 403。
+| 情况 | `/api/account/status` | `/api/whoami.interconnect` |
+|---|---|---|
+| 绑定的账号已登录 | `loggedIn=true, own=true`，带 `userId/displayName` | `true` |
+| 绑定了但没在线 | `loggedIn=false, own=false, boundTail=<自己的尾号>` | `false` + `interconnectReason=account-offline` |
+| 没绑定 | `bound=false` | `false` + `interconnectReason=no-binding` |
+| 档案读不出来 | 等同未绑定（会写一条错误日志） | `false` + `interconnectReason=profile-unreadable` |
 
-## 4. 接口权限矩阵（网关身份）
+**绑定规则（一一对应，换绑必须走解绑）**
 
-| 接口 | 普通用户 | 管理员（非 1000） | 本机所有者（1000 管理员） |
-|---|---|---|---|
-| `GET /api/whoami`、`/api/status`、`/api/config` | ✅（收敛后） | ✅ | ✅ |
-| `GET /api/fileshare/info` | ✅ 自己 | ✅ 自己 | ✅ 自己 |
-| `GET /api/backup/{info,settings,schedule,records,trash,reception,device,batch}` | ✅ 自己容器 | ✅ 自己容器 | ✅ 自己容器 |
-| `GET /api/account/status` | ✅ 自己归属 | ✅ 自己归属 | ✅ 全量 |
-| `POST /api/fileshare/{claim,revoke}`、`/api/backup/settings`、`/api/settings/{logging,delete-mode}`、`/api/my-smb` | ✅ 自己的 | ✅ 自己的 | ✅ |
-| `GET /api/users-map`、`/api/accounts-bind` | 403 | 403 | ✅ |
-| `GET /api/logs`、`/api/logs/download`、`/api/backup/log` | 403 | ✅ | ✅ |
-| `POST /api/users-map`、`/api/accounts-bind`、`/api/backup/schedule`、`/api/settings/{backup-root,receive-dir,account-scope,fs-broadcast,remote-enabled}`、`/api/device-name`、`/api/cloud-registration`、`/api/miplay/*` | 403 | 403 | ✅ |
-| `/api/devices`、`/api/transfers`、`/api/send`、`/api/audio`、`/api/miplay`、`/api/hcsettings` | 403 | ✅ | ✅ |
+1. 一个 fnOS 账号最多绑一个小米账号，一个小米账号最多绑一个 fnOS 账号（`users_map.bind` /
+   `bind_account` 双向校验，任一侧冲突都拒绝并说明「请管理员先解绑」）。
+2. 绑定只发生在**用户自己扫码登录**的那一刻（登录回调里自动 `bind`）；
+   管理员在「用户管理」里只能**解绑**，不能替人绑。
+3. 换绑流程：管理员解绑 → 用户自己在「设置 → 小米账号」扫码重新绑定。
+4. 扫码会话记录发起人 `owner_uid`：别人拿到 sid 也看不到二维码、拿不到轮询结果。
+5. 退出登录：只有会话归属者或管理员能退。
+
+**设备可见性**：`/api/devices`、`/api/send` 一律按「你自己绑定的那个小米账号」过滤
+（`_visible_devices`），管理员也不例外 —— 管理员身份管的是系统/应用设置，不是别人的设备。
+
+**设备控制（HyperClix）也按账号过滤**（2026-12-27）：HyperClix 自己用局域网发现列设备、
+不认识小米账号，所以在反代层做映射 —— HC 的 `interconnect.listDevices` 现在带 `addr`（ip:port），
+`/control/api/devices` 的响应按「自己账号设备的 IP」过滤，`POST /control/api/connect` 的 ip
+不在自己账号名下直接 403；HyperClix 账号库里没有该用户小米账号的登录态时也拒绝连接
+（它是拿自己账号库里第一个账号去连手机的，放过去等于用别人的账号）。
+
+## 4. 接口权限矩阵（2026-12-27 口径）
+
+| 接口 | 普通用户 | 管理员 |
+|---|---|---|
+| `GET /api/whoami`、`/api/status`、`/api/config` | ✅（收敛到自己） | ✅ |
+| `GET /api/fileshare/info`、`/api/backup/{info,settings,schedule,records,trash,reception,device,batch}` | ✅ 自己容器 | ✅ |
+| `GET /api/account/status` | ✅ 自己归属 | ✅（带 admin 全量视图） |
+| `GET /api/devices`、`/api/transfers`、`/api/received` | ✅ 只看自己账号 | ✅ 只看自己账号 |
+| `POST /api/send`、`/api/refresh` | ✅ 只能发给自己账号的设备 | ✅ 同上 |
+| `POST /api/fileshare/{claim,revoke}`、`/api/backup/settings`、`/api/backup/schedule`、`/api/settings/{logging,delete-mode,receive-dir}`、`/api/my-smb`、`/api/cloud-registration`、`/api/backup/migrate`、`/api/account/{qr,logout}` | ✅ 自己那份 | ✅ |
+| `POST /api/backup/settings` 带 `scheduleEnabled`/`scheduleTime` | 403（全局设置，仅管理员） | ✅ |
+| `GET /api/miplay/outputs`、`GET /api/audio/devices` | ✅ 只读（妙播页对所有人可见；家庭下拉是筛选，所有人可用） | ✅ |
+| `GET /api/miplay/accounts`、`POST /api/miplay/account` | 403（妙播加载哪个米家账号仅管理员可切） | ✅ |
+| `GET /api/accounts-bind`、`/api/users-map` | 403 | ✅ 只回绑定关系与状态，**不下发任何目录** |
+| `POST /api/accounts-bind {unbind,confirm}` | 403 | ✅ 解绑＝注销云端登记 + 退出该小米账号登录 + 解除绑定（备份数据不删） |
+| `GET /api/remote/status`、`/control/*`（设备控制反代） | ✅ 只列/只连自己绑定账号的设备（`accountReady=false` 时禁止连接） | ✅ 同样只列自己账号的设备 |
+| `POST /api/remote/{start,stop}` | 403（设备控制服务启停是设备级） | ✅ |
+| `GET /api/users-map`、`/api/accounts-bind`、`/api/logs`、`/api/backup/log`、`/api/accounts/archived` | 403 | ✅ |
+| `POST /api/users-map`、`/api/accounts-bind`（解绑）、`/api/device-name`、`/api/settings/{backup-root,account-scope,fs-broadcast,remote-enabled}`、`/api/remote/{start,stop}`、`/api/miplay/*`、`/api/audio/device`、`/api/accounts/import` | 403 | ✅ |
 
 ## 5. 兼容与迁移
 
 - `users-map.json` 的 `dataRoot` 降级为 `folders[0]`，老代码只读 `dataRoot` 的行为不变。
-- `user-settings/<uid>.json` 缺失时回落全局旧键（`backup-state.json` 的 `settings`、`logging.json`、`lyra-settings.json`），升级后行为不变。
+- `users/<uid>/settings.json` 缺失时回落全局旧键（`backup-state.json` 的 `settings`、`logging.json`、`lyra-settings.json`），升级后行为不变。
 - 首次升级不搬家：旧数据目录原样保留；新用户走 `/vol<N>/<uid>/hyper` 默认容器。
 
 ## 6. 验证清单（双身份，网关头直连 18081）
