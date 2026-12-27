@@ -1343,6 +1343,11 @@ def account_poll(sid, gw=None):
     state = s.poll()
     if state == "confirmed" and s.credentials:
         cred = s.credentials
+        # 多账号（2026-12-27）：先看当前主账号是谁，决定这次扫码是「换主账号」还是「加副账号」。
+        # 副账号只做互传——妙播/音箱/存储/备份这些是全局单例，仍归主账号，不能被副账号顶掉。
+        cur = HC.call("interconnect.getAccountStatus", {}, timeout=6)
+        primary_uid = str(cur.get("userId") or "") if cur.get("loggedIn") else ""
+        secondary = bool(primary_uid) and str(cred.get("userId") or "") != primary_uid
         res = HC.call("interconnect.syncAccount", {
             "loggedIn": True,
             "userId": cred["userId"],
@@ -1350,6 +1355,19 @@ def account_poll(sid, gw=None):
             "passToken": cred["passToken"],
             "nickName": cred.get("nickName") or None,
         }, timeout=12)
+        if secondary:
+            with ACCOUNT_LOCK:
+                ACCOUNT_SESSIONS.pop(sid, None)
+            return {
+                "state": "confirmed",
+                "userId": cred["userId"],
+                "displayName": cred.get("nickName") or cred["userId"],
+                "accepted": "_error" not in res,
+                "error": res.get("_error", ""),
+                "secondary": True,
+                "note": "已作为副账号加入互传；妙播/音箱/备份仍归主账号",
+            }
+        # —— 以下副作用只对主账号执行 ——
         # 复用同一份小米登录：把 userId/passToken 写入内置 妙播 并重启子服务使其生效。
         # 不打印/不回显凭证；同步失败不影响 HC 登录结果。
         mp_ok, mp_warning = sync_account_to_miplay(cred)
@@ -1412,7 +1430,7 @@ def account_poll(sid, gw=None):
     return {"state": state}
 
 
-def account_status(uid=None):
+def account_status(uid=None, admin=False):
     """小米账号状态：按 fnOS 用户判定归属（2026-12-27 口径）。
 
     本机同一时间只有一个活动小米会话（core 侧单会话），所以「是否登录」分两层：
@@ -1425,9 +1443,17 @@ def account_status(uid=None):
     res = HC.call("interconnect.getAccountStatus", {}, timeout=8)
     err = res.get("_error", "")
     logged_in = bool(res.get("loggedIn"))
+    # 多账号（2026-12-27）：列表里可能带着别人的 userId，默认只给个数，
+    # 管理员（本机所有者）才拿全量，与账号归属隔离口径一致。
+    try:
+        listed = HC.call("interconnect.listAccounts", {}, timeout=6)
+        accounts = listed.get("accounts") or []
+    except Exception:
+        accounts = []
     out = {
         "ok": not err,
         "loggedIn": logged_in,
+        "extraAccounts": int(res.get("extraAccounts") or max(0, len(accounts) - 1)),
         "userId": res.get("userId") or "",
         "displayName": res.get("displayName") or "",
         "tokenAvailable": bool(res.get("tokenAvailable")),
@@ -1457,6 +1483,9 @@ def account_status(uid=None):
         # 别人的会话信息一律不下发
         out.update({"loggedIn": False, "userId": "", "displayName": "",
                     "tokenAvailable": False, "localSession": False})
+    # 多账号明细只给本机所有者（管理员）；普通用户只看到 extraAccounts 这个数
+    if admin:
+        out["accounts"] = accounts
     return out
 
 
@@ -3478,7 +3507,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "name": read_device_name(),
                                "default": default_device_name()})
         if p == "/api/account/status":
-            return self._json(account_status(self._scope_uid()))
+            return self._json(account_status(self._scope_uid(), admin=self._is_admin()))
+        if p == "/api/accounts":
+            if not self._is_admin():
+                return self._json({"ok": False, "error": "仅管理员可查看多账号列表"}, 403)
+            res = HC.call("interconnect.listAccounts", {}, timeout=8)
+            return self._json({"ok": "_error" not in res,
+                               "accounts": res.get("accounts") or [],
+                               "error": res.get("_error", "")})
         if p == "/api/account/qr-image":
             sid = (urllib.parse.parse_qs(parsed.query).get("sid") or [""])[0]
             with ACCOUNT_LOCK:

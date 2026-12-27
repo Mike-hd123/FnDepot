@@ -1108,7 +1108,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227v';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227w';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -1295,7 +1295,20 @@ async function loadAccount() {
     $('#accountStatus').innerHTML +=
       `<div><span>归属</span><b class="warn">本机当前登录的账号还没绑定到你的 fnOS 用户</b></div>`;
   }
-  $('#accountLogin').textContent = a.loggedIn ? '重新登录' : '扫码登录';
+  // 多账号（2026-12-27）：管理员能看到全部账号；副账号只做互传
+  if (Array.isArray(a.accounts) && a.accounts.length) {
+    const rows = a.accounts.map((x) => {
+      const tag = x.primary ? '主账号' : '副账号';
+      const st = x.tokenAvailable ? '已就绪' : (x.error ? '未就绪' : '生成中');
+      return `<div><span>${esc(x.displayName || x.userId || '-')} · ${tag}</span>` +
+             `<b class="${x.tokenAvailable ? 'ok' : 'warn'}">${st}</b></div>`;
+    }).join('');
+    $('#accountStatus').innerHTML += rows;
+  } else if (a.extraAccounts) {
+    $('#accountStatus').innerHTML +=
+      `<div><span>副账号</span><b>${a.extraAccounts} 个（互传在线）</b></div>`;
+  }
+  $('#accountLogin').textContent = a.loggedIn ? '扫码登录/添加账号' : '扫码登录';
   if (a.error) $('#accountStatus').innerHTML += `<div><span>错误</span><b class="warn">${esc(a.error)}</b></div>`;
   renderAccountUI(a);
 }
@@ -1322,9 +1335,9 @@ $('#accountLogin').addEventListener('click', async () => {
   if (lastAccount && lastAccount.loggedIn) {
     const who = lastAccount.displayName || lastAccount.userId || '当前账号';
     const ok = await uiConfirm({
-      title: '切换本机的小米账号',
-      body: '本机同一时间只服务一个小米账号。登录后，本机当前账号会从「' + who + '」切成你扫码的账号，'
-          + '原来那台手机的连接会断开（会话会留档，重新登录可切回）。继续？',
+      title: '扫码登录小米账号',
+      body: '扫的如果是当前账号「' + who + '」，会刷新它的登录；'
+          + '如果是另一个小米账号，会作为副账号加入互传（副账号只做互传，妙播/音箱/备份仍归主账号）。继续？',
       ok: '继续扫码登录',
     });
     if (!ok) return;
