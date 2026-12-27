@@ -157,6 +157,19 @@ fn fallback_endpoints_from_cache(
     out
 }
 
+/// 一个已登录的小米账号（2026-12-27 多账号）。
+/// 主账号仍走 RuntimeState 顶层的 logged_in/user_id/session/certs_ready；
+/// 副账号放这里，证书在 accounts/<uid>/。
+#[derive(Clone, Default)]
+struct AccountEntry {
+    c_user_id: Option<String>,
+    pass_token: Option<String>,
+    nick_name: Option<String>,
+    session: Option<account::Session>,
+    certs_ready: bool,
+    certs_error: Option<String>,
+}
+
 struct RuntimeState {
     data_dir: PathBuf,
     download_dir: PathBuf,
@@ -169,6 +182,8 @@ struct RuntimeState {
     session: Option<account::Session>,
     certs_ready: bool,
     certs_error: Option<String>,
+    /// 副账号（uid -> 状态）；主账号不在这里
+    accounts: std::collections::BTreeMap<String, AccountEntry>,
     mitalk_id: Option<String>,
     republish_sessions: bool,
     discovered: HashMap<SocketAddr, DiscoveredEndpoint>,
@@ -330,6 +345,84 @@ fn emit_devices(state: &Arc<Mutex<RuntimeState>>, tx: &mpsc::Sender<Vec<u8>>) {
         "interconnect.fileTransferDeviceListChanged",
         json!({ "devices": devices }),
     );
+}
+
+
+/// 启动时把 accounts/<uid>/ 里已登记好的副账号读进状态（证书齐全才算）。
+/// 副账号后台登记：换 serviceToken → 领 lv2 证书 → 领设备证书（device.json 共享）。
+fn enroll_secondary_background(state: Arc<Mutex<RuntimeState>>, uid: String) {
+    let prepared = {
+        let g = state.lock().unwrap();
+        g.accounts.get(&uid).and_then(|entry| {
+            entry
+                .pass_token
+                .clone()
+                .map(|pt| (entry.c_user_id.clone(), pt, g.data_dir.clone()))
+        })
+    };
+    let Some((c_user_id, pass_token, data_dir)) = prepared else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let dir = account::account_dir(&data_dir, &uid);
+        let record_error = |state: &Arc<Mutex<RuntimeState>>, text: String| {
+            eprintln!("[Continuity] secondary account enrollment failed: {text}");
+            if let Ok(mut g) = state.lock() {
+                if let Some(entry) = g.accounts.get_mut(&uid) {
+                    entry.certs_error = Some(text);
+                }
+            }
+        };
+        let session = match account::login_with_passtoken(
+            &uid,
+            c_user_id.as_deref(),
+            &pass_token,
+            "miconnect",
+        ) {
+            Ok(session) => session,
+            Err(err) => {
+                record_error(&state, format!("{err:#}"));
+                return;
+            }
+        };
+        if let Err(err) = account::account_certificate(&session, &dir.join("lv2-cert.pem")) {
+            record_error(&state, format!("{err:#}"));
+            return;
+        }
+        if let Err(err) = account::device_certificate_for(&session, &data_dir, &dir) {
+            record_error(&state, format!("{err:#}"));
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&session) {
+            let _ = private::save(&dir.join("session.json"), &bytes);
+        }
+        if let Ok(mut g) = state.lock() {
+            if let Some(entry) = g.accounts.get_mut(&uid) {
+                entry.session = Some(session);
+                entry.certs_ready = true;
+                entry.certs_error = None;
+            }
+            g.force_mdns_refresh = true;
+            g.republish_sessions = true;
+        }
+    });
+}
+
+fn load_account_entries(data_dir: &std::path::Path) -> std::collections::BTreeMap<String, AccountEntry> {
+    let mut out = std::collections::BTreeMap::new();
+    for item in account::list_accounts(data_dir) {
+        if let Ok(session) = account::read_session(&item.session_file()) {
+            out.insert(
+                item.uid.clone(),
+                AccountEntry {
+                    session: Some(session),
+                    certs_ready: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    out
 }
 
 fn enroll_account_background(state: Arc<Mutex<RuntimeState>>) {
@@ -635,6 +728,8 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                         receive_dir: receive_dir.clone(),
                         session: session.clone(),
                         mitalk_id: mitalk_id.clone(),
+                        // 副账号（accounts/<uid>/）：证书齐、session 对得上才算
+                        accounts: account::list_accounts(&data_dir),
                     };
                     let fallback_model = ep.model.clone().unwrap_or_else(|| "Xiaomi Device".into());
                     let fallback_type = device_type_str(u64::from(ep.device_type)).to_owned();
@@ -1085,6 +1180,7 @@ fn handle_rpc(
                 "interconnect.getPlatformStatus",
                 "interconnect.getAccountStatus",
                 "interconnect.syncAccount",
+                "interconnect.listAccounts",
                 "interconnect.acceptPrivacyConsent",
                 "interconnect.withdrawPrivacyConsent",
                 "interconnect.listDevices",
@@ -1122,24 +1218,13 @@ fn handle_rpc(
                 "userId": g.user_id,
                 "displayName": g.nick_name.clone().or_else(|| g.user_id.clone()),
                 "tokenAvailable": g.certs_ready,
+                // 多账号（2026-12-27）：主账号 + 已登记的副账号个数
+                "extraAccounts": g.accounts.values().filter(|a| a.certs_ready).count(),
                 "source": "native-host"
             }))
         }
         "interconnect.syncAccount" => {
             let logged_in = params.get("loggedIn").and_then(Value::as_bool).unwrap_or(false);
-            if !logged_in {
-                let mut g = state.lock().unwrap();
-                g.logged_in = false;
-                g.user_id = None;
-                g.c_user_id = None;
-                g.pass_token = None;
-                g.session = None;
-                g.certs_ready = false;
-                g.devices.clear();
-                drop(g);
-                emit_devices(state, tx);
-                return Ok(json!({ "accepted": true }));
-            }
             let uid = params
                 .get("userId")
                 .and_then(Value::as_str)
@@ -1156,6 +1241,68 @@ fn handle_rpc(
                 .get("nickName")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+
+            if !logged_in {
+                // 多账号（2026-12-27）：带 userId 且不是主账号 → 只登出这个副账号；
+                // 不带 userId（或就是主账号）→ 整机登出，保持老行为。
+                let secondary = {
+                    let g = state.lock().unwrap();
+                    match (uid.as_deref(), g.user_id.as_deref()) {
+                        (Some(want), Some(primary)) if want == primary => None,
+                        (Some(want), _) if !want.is_empty() => Some(want.to_owned()),
+                        _ => None,
+                    }
+                };
+                if let Some(want) = secondary {
+                    let dir = {
+                        let mut g = state.lock().unwrap();
+                        g.accounts.remove(&want);
+                        account::account_dir(&g.data_dir, &want)
+                    };
+                    let _ = std::fs::remove_dir_all(&dir);
+                    emit_devices(state, tx);
+                    return Ok(json!({ "accepted": true, "loggedOut": want }));
+                }
+                let mut g = state.lock().unwrap();
+                g.logged_in = false;
+                g.user_id = None;
+                g.c_user_id = None;
+                g.pass_token = None;
+                g.session = None;
+                g.certs_ready = false;
+                g.accounts.clear();
+                g.devices.clear();
+                drop(g);
+                emit_devices(state, tx);
+                return Ok(json!({ "accepted": true }));
+            }
+
+            // 登录：userId 与主账号不同 → 作为副账号登记到 accounts/<uid>/
+            let primary = {
+                let g = state.lock().unwrap();
+                g.user_id.clone().filter(|v| !v.is_empty())
+            };
+            let is_secondary = match (uid.as_deref(), primary.as_deref()) {
+                (Some(want), Some(cur)) => want != cur,
+                (Some(_), None) => false,
+                _ => false,
+            };
+            if is_secondary {
+                let want = uid.clone().unwrap_or_default();
+                if !account::is_valid_uid(&want) {
+                    return Ok(json!({ "accepted": false, "reason": "Invalid account id" }));
+                }
+                {
+                    let mut g = state.lock().unwrap();
+                    let entry = g.accounts.entry(want.clone()).or_default();
+                    entry.c_user_id = c_uid;
+                    entry.pass_token = pt;
+                    entry.nick_name = nick;
+                }
+                enroll_secondary_background(state.clone(), want.clone());
+                return Ok(json!({ "accepted": true, "account": want, "primary": false }));
+            }
+
             let changed = {
                 let mut g = state.lock().unwrap();
                 let c = g.user_id != uid || g.pass_token != pt || !g.certs_ready;
@@ -1170,6 +1317,28 @@ fn handle_rpc(
                 enroll_account_background(state.clone());
             }
             Ok(json!({ "accepted": true }))
+        }
+        "interconnect.listAccounts" => {
+            let g = state.lock().unwrap();
+            let mut list = Vec::new();
+            if g.logged_in {
+                list.push(json!({
+                    "userId": g.user_id,
+                    "displayName": g.nick_name.clone().or_else(|| g.user_id.clone()),
+                    "tokenAvailable": g.certs_ready,
+                    "primary": true
+                }));
+            }
+            for (uid, item) in &g.accounts {
+                list.push(json!({
+                    "userId": uid,
+                    "displayName": item.nick_name.clone().unwrap_or_else(|| uid.clone()),
+                    "tokenAvailable": item.certs_ready,
+                    "primary": false,
+                    "error": item.certs_error
+                }));
+            }
+            Ok(json!({ "accounts": list }))
         }
         "interconnect.acceptPrivacyConsent" => {
             {
@@ -2027,6 +2196,7 @@ fn main() {
     let mitalk_id = load_mitalk_id(&ddir);
     let wireless_mirror_profile = load_wireless_profile(&ddir);
     let state = Arc::new(Mutex::new(RuntimeState {
+        accounts: load_account_entries(&ddir),
         data_dir: ddir,
         download_dir: dl_dir,
         privacy_agreed: true,
@@ -2174,6 +2344,7 @@ mod tests {
             },
         );
         let state = RuntimeState {
+            accounts: std::collections::BTreeMap::new(),
             data_dir: PathBuf::from("/tmp/hc-test-data"),
             download_dir: PathBuf::from("/tmp/hc-test-dl"),
             privacy_agreed: true,

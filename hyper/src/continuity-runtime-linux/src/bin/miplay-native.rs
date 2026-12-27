@@ -472,11 +472,14 @@ fn load_session_config(args: &Args) -> anyhow::Result<Arc<SessionConfig>> {
         "[miplay-native] session loaded from {} (credentials never logged)",
         session_path.display()
     );
+    // 妙播本身只按主账号跑；副账号列表照样带进去，握手时按对端账号挑证书。
+    let accounts = account::list_accounts(&data_dir);
     Ok(Arc::new(SessionConfig {
         data_dir,
         receive_dir,
         session,
         mitalk_id: args.mitalk_id.clone(),
+        accounts,
     }))
 }
 

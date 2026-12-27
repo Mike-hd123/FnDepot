@@ -26,6 +26,31 @@ pub struct SessionConfig {
     pub receive_dir: PathBuf,
     pub session: account::Session,
     pub mitalk_id: Option<String>,
+    /// 除主账号外的已登录账号（2026-12-27 多账号）。
+    /// 主账号的证书仍在 data_dir 根目录，副账号在 accounts/<uid>/；
+    /// 握手时按对端证书里的账号指纹挑一个能对上的账号回应。
+    pub accounts: Vec<account::AccountRef>,
+}
+
+impl SessionConfig {
+    /// 本机所有可用于握手的账号，主账号排在最前。
+    /// 主账号证书不全（还没登记）时自动跳过，副账号同理。
+    pub fn local_accounts(&self) -> Vec<account::AccountRef> {
+        let mut out = Vec::new();
+        let primary = account::AccountRef {
+            uid: self.session.user_id.clone(),
+            dir: self.data_dir.clone(),
+        };
+        if account::is_valid_uid(&primary.uid) && primary.ready() {
+            out.push(primary);
+        }
+        for item in &self.accounts {
+            if !out.iter().any(|a| a.uid == item.uid) && item.ready() {
+                out.push(item.clone());
+            }
+        }
+        out
+    }
 }
 
 /// 互传账号范围（对应手机端「可发现范围」的三档）。
@@ -190,27 +215,70 @@ fn certificate_key(cert: &x509_cert::Certificate) -> anyhow::Result<p256::ecdsa:
     )?)
 }
 
+/// 验证对端凭据，并判断它对上本机哪个账号。
+///
+/// 多账号（2026-12-27）：`accounts` 是本机所有已登录账号。每个账号各有一份 lv2 证书，
+/// 逐个当锚点试：issuer 对得上的那份才用来验签。账号归属不看锚点，而是用
+/// 「对端 did + 本账号 uid」重算指纹跟对端证书 CN 第 2 段比对——相等当且仅当同账号
+/// （对端是用它自己的 did + 它自己的 uid 算的 CN）。
 fn verify_credential(
     credential: &[u8],
-    anchor: &[u8],
-    uid: &str,
+    accounts: &[account::AccountRef],
     peer_type: u64,
     server_public: &[u8],
     client_public: &[u8],
-) -> anyhow::Result<(p256::ecdsa::VerifyingKey, bool)> {
+) -> anyhow::Result<(p256::ecdsa::VerifyingKey, Option<account::AccountRef>)> {
     use p256::ecdsa::{Signature, signature::Verifier};
     use x509_cert::der::{Decode, DecodePem, Encode};
     let cert = x509_cert::Certificate::from_der(nested(credential, &[1])?)?;
-    let anchor = x509_cert::Certificate::from_pem(anchor)?;
-    anyhow::ensure!(
-        cert.tbs_certificate.issuer == anchor.tbs_certificate.subject,
-        "Peer certificate issuer mismatch"
-    );
     anyhow::ensure!(
         cert.signature_algorithm == cert.tbs_certificate.signature
             && cert.signature_algorithm.oid.to_string() == "1.2.840.10045.4.3.2",
         "Unsupported peer certificate signature algorithm"
     );
+    let signature = cert
+        .signature
+        .as_bytes()
+        .ok_or_else(|| anyhow::anyhow!("Invalid certificate signature bits"))?;
+    let signature = Signature::from_der(signature)?;
+    let signed = cert.tbs_certificate.to_der()?;
+
+    // 逐账号当锚点：issuer 对得上才验签，验过的第一份就是可信锚点。
+    let mut issuer_seen = false;
+    let mut trusted: Option<(account::AccountRef, x509_cert::Certificate)> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+    for item in accounts {
+        let Ok(bytes) = std::fs::read(item.lv2_cert()) else {
+            continue;
+        };
+        let Ok(anchor) = x509_cert::Certificate::from_pem(&bytes) else {
+            continue;
+        };
+        if cert.tbs_certificate.issuer != anchor.tbs_certificate.subject {
+            continue;
+        }
+        issuer_seen = true;
+        match certificate_key(&anchor) {
+            Ok(key) => match key.verify(&signed, &signature) {
+                Ok(()) => {
+                    trusted = Some((item.clone(), anchor));
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(anyhow::anyhow!(
+                        "Peer certificate signature verification failed: {err}"
+                    ))
+                }
+            },
+            Err(err) => last_err = Some(err),
+        }
+    }
+    anyhow::ensure!(issuer_seen, "Peer certificate issuer mismatch");
+    let Some((trusted_account, anchor)) = trusted else {
+        return Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("Peer certificate signature verification failed")));
+    };
+
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     for item in [&cert, &anchor] {
         let validity = &item.tbs_certificate.validity;
@@ -220,16 +288,6 @@ fn verify_credential(
             "Certificate is outside its validity period"
         );
     }
-    let signature = cert
-        .signature
-        .as_bytes()
-        .ok_or_else(|| anyhow::anyhow!("Invalid certificate signature bits"))?;
-    certificate_key(&anchor)?
-        .verify(
-            &cert.tbs_certificate.to_der()?,
-            &Signature::from_der(signature)?,
-        )
-        .map_err(|_| anyhow::anyhow!("Peer certificate signature verification failed"))?;
     let common_names: Vec<_> = cert
         .tbs_certificate
         .subject
@@ -247,15 +305,19 @@ fn verify_credential(
     );
     let did = URL_SAFE_NO_PAD.decode(parts[2])?;
     anyhow::ensure!((4..=128).contains(&did.len()), "Invalid certificate DID");
-    let expected_hash =
-        URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}{uid}", parts[2]).as_bytes()));
-    let same_account = parts[1] == expected_hash;
+
+    // 归属判定：对端 CN 第 2 段 == sha256(对端 did + 本账号 uid) 即为同账号。
+    let matched = accounts
+        .iter()
+        .find(|item| item.matches_peer_hash(parts[2], parts[1]))
+        .cloned();
+    let same_account = matched.is_some();
     match account_scope() {
         SCOPE_OFF => anyhow::bail!("Interconnect is disabled by account scope"),
         // 「附近所有设备」：不同账号也放行，但下游按 same_account=false 收敛能力。
         SCOPE_ALL_DEVICES => {}
         _ => anyhow::ensure!(
-            parts[1] == expected_hash,
+            same_account,
             "Peer certificate belongs to a different account"
         ),
     }
@@ -264,7 +326,8 @@ fn verify_credential(
     certificate_key(&cert)?
         .verify(&signed, &Signature::from_der(nested(credential, &[2])?)?)
         .map_err(|_| anyhow::anyhow!("Peer ephemeral-key signature verification failed"))?;
-    Ok((certificate_key(&cert)?, same_account))
+    let _ = trusted_account;
+    Ok((certificate_key(&cert)?, matched))
 }
 
 fn verify_finished(
@@ -311,7 +374,7 @@ fn client_finished(
     secret: &SecretKey,
     reply: &[u8],
     info: &[u8],
-) -> anyhow::Result<(Vec<u8>, p256::ecdsa::VerifyingKey, bool)> {
+) -> anyhow::Result<(Vec<u8>, p256::ecdsa::VerifyingKey, bool, Option<String>)> {
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
     use x509_cert::der::{DecodePem, Encode};
     let notify = nested(reply, &[2, 1, 5, 7, 2, 6, 3])?;
@@ -325,16 +388,27 @@ fn client_finished(
         .decrypt(Nonce::from_slice(&encrypted[..12]), &encrypted[12..])
         .map_err(|_| anyhow::anyhow!("Peer credential GCM verification failed"))?;
     let client_public = secret.public_key().to_encoded_point(false);
-    let (peer_key, peer_same_account) = verify_credential(
+    let accounts = cfg.local_accounts();
+    anyhow::ensure!(
+        !accounts.is_empty(),
+        "No local account certificate available for handshake"
+    );
+    let (peer_key, peer_account) = verify_credential(
         &credential,
-        &std::fs::read(cfg.data_dir.join("lv2-cert.pem"))?,
-        &cfg.session.user_id,
+        &accounts,
         number(info, 5)?,
         server_public,
         client_public.as_bytes(),
     )?;
+    let peer_same_account = peer_account.is_some();
+    // 用「对端所属账号」的证书回应：对端会拿它的 uid 重算指纹来验我们，
+    // 拿错账号的证书会被判成不同账号。对不上时退回主账号（SCOPE_ALL 下的旧行为）。
+    let responder = peer_account
+        .clone()
+        .or_else(|| accounts.first().cloned())
+        .expect("accounts is not empty");
     let own_cert =
-        x509_cert::Certificate::from_pem(&std::fs::read(cfg.data_dir.join("device-cert.pem"))?)?;
+        x509_cert::Certificate::from_pem(&std::fs::read(responder.device_cert())?)?;
     let signing = SigningKey::from_slice(&STANDARD.decode(&identity.private_key)?)?;
     anyhow::ensure!(
         certificate_key(&own_cert)? == *signing.verifying_key(),
@@ -370,6 +444,7 @@ fn client_finished(
         frame(17, &message(2, &message(1, &logical)))?,
         peer_key,
         peer_same_account,
+        peer_account.map(|item| item.uid),
     ))
 }
 
@@ -417,6 +492,7 @@ fn sync_auth(uid: &str, salt: &[u8; 8], connection_nonce: u32, hello: &[u8]) -> 
 
 fn networking_probe(
     cfg: &SessionConfig,
+    account: &account::AccountRef,
     identity: &account::DeviceIdentity,
     key: &[u8; 32],
 ) -> anyhow::Result<Vec<u8>> {
@@ -428,7 +504,7 @@ fn networking_probe(
     device.extend(message(37, local_name.as_bytes()));
     device.extend(integer(2, 14));
     let device_id: String = did.iter().map(|b| format!("{b:02X}")).collect();
-    let account_id: String = Sha256::digest(cfg.session.user_id.as_bytes())
+    let account_id: String = Sha256::digest(account.uid.as_bytes())
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect();
@@ -442,8 +518,7 @@ fn networking_probe(
     for service in crate::networking::Service::local_services_with_mitalk(cfg.mitalk_id.as_deref()) {
         device.extend(message(14, &service.encode()?));
     }
-    let certificate =
-        x509_cert::Certificate::from_pem(&std::fs::read(cfg.data_dir.join("device-cert.pem"))?)?;
+    let certificate = x509_cert::Certificate::from_pem(&std::fs::read(account.device_cert())?)?;
     let challenge = private::random::<32>()?;
     let signing = SigningKey::from_slice(&STANDARD.decode(&identity.private_key)?)?;
     let signature: Signature = signing.sign(&challenge);
@@ -465,8 +540,54 @@ fn networking_probe(
     encrypted_payload(key, &plaintext)
 }
 
+/// 连接一台已发现的对端设备。
+///
+/// 多账号（2026-12-27）：局域网里只看得见对端的 did，看不出它属于哪个小米账号，
+/// 所以按「主账号 → 其它账号」逐个试；对端账号对不上（或干脆不回应）就换下一个。
+/// 命中后本次连接全程用那个账号的身份与证书。
 pub fn sync_target(
     cfg: &SessionConfig,
+    target: SocketAddr,
+    stop: &AtomicBool,
+    on_event: &dyn Fn(SyncEvent),
+) -> anyhow::Result<()> {
+    let accounts = cfg.local_accounts();
+    anyhow::ensure!(
+        !accounts.is_empty(),
+        "No local account certificate available for handshake"
+    );
+    let total = accounts.len();
+    let mut last_err: Option<anyhow::Error> = None;
+    for (index, account) in accounts.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match sync_target_as(cfg, account, target, stop, on_event) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if index + 1 < total && looks_like_account_mismatch(&err) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No account left to try")))
+}
+
+/// 这个失败是不是「账号对不上」，值得换下一个账号重试。
+fn looks_like_account_mismatch(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("different account")
+        || text.contains("issuer mismatch")
+        || text.contains("Peer credential GCM verification failed")
+        || text.contains("Phone authentication timed out")
+}
+
+fn sync_target_as(
+    cfg: &SessionConfig,
+    account: &account::AccountRef,
     target: SocketAddr,
     stop: &AtomicBool,
     on_event: &dyn Fn(SyncEvent),
@@ -484,7 +605,7 @@ pub fn sync_target(
     let random = private::random::<32>()?;
     let hello = client_hello(key.public_key().to_encoded_point(false).as_bytes(), &random);
     let auth = sync_auth(
-        &cfg.session.user_id,
+        &account.uid,
         &private::random()?,
         u32::from_be_bytes(private::random()?),
         &hello,
@@ -573,7 +694,7 @@ pub fn sync_target(
                 let inner = crate::file_channel::sync_reply_for_service(
                     active_key.as_ref().unwrap(),
                     &signing,
-                    &cfg.session.user_id,
+                    &account.uid,
                     crate::file_channel::PHONE_SHARE_SERVICE,
                 )?;
                 let mut logical = integer(1, 2);
@@ -730,7 +851,7 @@ pub fn sync_target(
             info = Some(device.to_vec());
         }
         if !finished_sent && nested(&reply[4..], &[2, 1, 5, 7, 2, 6, 3]).is_ok() {
-            let (finished, verified_peer, peer_same_account) = client_finished(
+            let (finished, verified_peer, peer_same_account, peer_account_uid) = client_finished(
                 cfg,
                 &identity,
                 &key,
@@ -740,6 +861,8 @@ pub fn sync_target(
             )?;
             peer_key = Some(verified_peer);
             same_account = peer_same_account;
+            // 对端所属账号（多账号下用来把事件/文件归到对应账号）
+            let _ = peer_account_uid.as_deref();
             transport.send(&finished)?;
             finished_sent = true;
             server_notify = Some(reply[4..].to_vec());
@@ -838,7 +961,7 @@ pub fn sync_target(
                     let inner = crate::file_channel::sync_reply_for_service(
                         session_key,
                         &signing,
-                        &cfg.session.user_id,
+                        &account.uid,
                         incoming.service,
                     )?;
                     let mut response = integer(1, 2);
@@ -943,7 +1066,7 @@ pub fn sync_target(
                     let mut ack = integer(1, 3);
                     ack.extend(message(4, &[]));
                     transport.send(&logical_encrypted(&reply[4..], session_key, &ack)?)?;
-                    transport.send(&networking_probe(cfg, &identity, session_key)?)?;
+                    transport.send(&networking_probe(cfg, account, &identity, session_key)?)?;
                     network_ready = true;
                     on_event(SyncEvent::Connected);
                 }

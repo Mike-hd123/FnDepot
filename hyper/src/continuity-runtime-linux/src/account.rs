@@ -336,7 +336,18 @@ pub fn device_csr(identity: &DeviceIdentity, uid: &str) -> anyhow::Result<String
 }
 
 pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result<()> {
-    let path = directory.join("device.json");
+    device_certificate_for(session, directory, directory)
+}
+
+/// 多账号：device.json（did + 私钥）留在数据根目录共享，证书写进账号自己的目录。
+/// 每个账号各登记一张证书，CN 里的账号指纹不同，握手时按对端账号挑。
+pub fn device_certificate_for(
+    session: &Session,
+    identity_dir: &Path,
+    cert_dir: &Path,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(cert_dir)?;
+    let path = identity_dir.join("device.json");
     let identity: DeviceIdentity = if path.exists() {
         serde_json::from_slice(&std::fs::read(&path)?)?
     } else {
@@ -350,7 +361,7 @@ pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result
         identity
     };
     let csr = device_csr(&identity, &session.user_id)?;
-    private::save(&directory.join("device.csr"), csr.as_bytes())?;
+    private::save(&cert_dir.join("device.csr"), csr.as_bytes())?;
     let mut body = serde_json::to_vec(
         &json!({"did":identity.did,"deviceType":14,"csr":csr,"uniDid":"","preDid":"","preUid":0}),
     )?;
@@ -361,7 +372,7 @@ pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result
         &body,
     )?;
     private::save(
-        &directory.join("device-cert.pem"),
+        &cert_dir.join("device-cert.pem"),
         string(&result["result"], "cert")?.as_bytes(),
     )
 }
@@ -391,4 +402,89 @@ pub fn read_session_for(path: &Path, sid: &str) -> anyhow::Result<Session> {
         session.sid
     );
     Ok(session)
+}
+
+// ── 多账号（2026-12-27）────────────────────────────────────────────────
+// 一个进程同时持有多个小米账号：主账号沿用数据根目录（session.json /
+// lv2-cert.pem / device-cert.pem，老布局不动），副账号各占 accounts/<uid>/。
+// device.json（did + 私钥）留在根目录共享——同一台设备对不同账号分别登记证书，
+// CN 里的账号指纹是 base64url(sha256(did + uid))，所以每账号一份证书即可。
+
+/// 账号指纹：证书 CN 第 2 段就是它，握手时用来判断对端是否同账号。
+pub fn expected_account_hash(did: &str, uid: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{did}{uid}").as_bytes()))
+}
+
+/// uid 只能是纯数字，避免拿它拼路径时被穿越。
+pub fn is_valid_uid(uid: &str) -> bool {
+    !uid.is_empty() && uid.len() <= 32 && uid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 一个已登录账号的证书位置。
+#[derive(Clone, Debug)]
+pub struct AccountRef {
+    pub uid: String,
+    pub dir: std::path::PathBuf,
+}
+
+impl AccountRef {
+    pub fn lv2_cert(&self) -> std::path::PathBuf {
+        self.dir.join("lv2-cert.pem")
+    }
+
+    pub fn device_cert(&self) -> std::path::PathBuf {
+        self.dir.join("device-cert.pem")
+    }
+
+    pub fn session_file(&self) -> std::path::PathBuf {
+        self.dir.join("session.json")
+    }
+
+    /// 证书齐了才算这个账号能在握手时被选出来。
+    pub fn ready(&self) -> bool {
+        self.lv2_cert().is_file() && self.device_cert().is_file()
+    }
+
+    /// 对端证书 CN 第 2 段是不是本账号：用「对端 did + 本账号 uid」重算指纹。
+    /// 相等当且仅当对端 uid == 本账号 uid（对端用自己 did + 自己 uid 算的 CN）。
+    pub fn matches_peer_hash(&self, peer_did: &str, peer_hash: &str) -> bool {
+        expected_account_hash(peer_did, &self.uid) == peer_hash
+    }
+}
+
+/// 副账号目录：accounts/<uid>/。
+pub fn account_dir(data_dir: &Path, uid: &str) -> std::path::PathBuf {
+    data_dir.join("accounts").join(uid)
+}
+
+/// 扫出所有可用副账号（目录名是 uid、证书齐全、session 里的 uid 对得上）。
+pub fn list_accounts(data_dir: &Path) -> Vec<AccountRef> {
+    let root = data_dir.join("accounts");
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let uid = entry.file_name().to_string_lossy().into_owned();
+        if !is_valid_uid(&uid) {
+            continue;
+        }
+        let account = AccountRef {
+            uid,
+            dir: entry.path(),
+        };
+        if !account.ready() {
+            continue;
+        }
+        // session 对不上（比如目录是从别处拷来的）就不算，免得拿错账号的证书去握手。
+        match read_session(&account.session_file()) {
+            Ok(session) if session.user_id == account.uid => out.push(account),
+            _ => {}
+        }
+    }
+    out.sort_by(|a, b| a.uid.cmp(&b.uid));
+    out
 }
