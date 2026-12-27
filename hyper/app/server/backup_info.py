@@ -247,11 +247,51 @@ def _snapshot_devices():
     return [d for d in raw if isinstance(d, dict)] if isinstance(raw, list) else []
 
 
+# 实时在线设备的补充来源。旧版 lyra 栈会写 connection-status.json，但连接现在由
+# HyperConnect 管，那个文件早就不更新了（实测 2026-12-27：devices 为空），于是备份页
+# 明明连着却显示「未连接」。console.py 启动时注入一个 provider 把 HC 的实时设备列表接进来。
+_LIVE_PROVIDER = {"fn": None}
+
+
+def set_live_provider(fn):
+    """注册实时设备来源（返回 connection-status.json 同构的 dict 列表）。"""
+    _LIVE_PROVIDER["fn"] = fn
+
+
+def hc_id_to_device_id(hc_id):
+    """HyperConnect 的设备 id（DID 的十六进制）→ 备份目录用的 id。
+
+    备份目录名是 <型号>--sha256(base64url(DID))[:12]（实测对得上），
+    而 HC 给的是 DID 字节的 hex，所以要反解成 base64url 再 sha256。
+    """
+    import base64
+    import binascii
+    import hashlib
+    try:
+        raw = binascii.unhexlify(str(hc_id or "").strip())
+    except (binascii.Error, ValueError):
+        return ""
+    if not raw:
+        return ""
+    did = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return hashlib.sha256(did.encode("ascii")).hexdigest()[:12]
+
+
 def _live_devices():
-    """connection-status.json 的 devices[]（当前在线，id=sha256(DID)[:12]）。"""
+    """当前在线的设备（id=sha256(DID)[:12]）：旧版文件 + 注入的实时来源。"""
     conn = _read_json(_conn_path()) or {}
     raw = conn.get("devices")
-    return [d for d in raw if isinstance(d, dict)] if isinstance(raw, list) else []
+    rows = [d for d in raw if isinstance(d, dict)] if isinstance(raw, list) else []
+    fn = _LIVE_PROVIDER.get("fn")
+    if fn is not None:
+        try:
+            extra = fn()
+        except Exception:
+            extra = []
+        for d in (extra or []):
+            if isinstance(d, dict) and d.get("id"):
+                rows.append(d)
+    return rows
 
 
 def _device_id_of(dirname):

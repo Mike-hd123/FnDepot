@@ -1184,6 +1184,79 @@ HC = HCClient()
 START_TIME = time.time()
 
 
+def _human_account_uids():
+    """真人 fnOS 账号：主组是 Users 的那些。
+
+    应用自建的服务账号（例如云微的 wechat-selkies）有自己的同名主组，
+    它们不该出现在「用户管理」里（也绑不了小米账号）。
+    读不到 /etc/passwd 时返回 None 表示不过滤。
+    """
+    try:
+        users_gid = None
+        with open("/etc/group", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split(":")
+                if len(parts) >= 3 and parts[0] == "Users" and parts[2].isdigit():
+                    users_gid = int(parts[2])
+                    break
+        out = set()
+        with open("/etc/passwd", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split(":")
+                if len(parts) < 7 or not parts[2].isdigit():
+                    continue
+                n = int(parts[2])
+                if n < 1000 or n >= 60000:
+                    continue
+                if users_gid is not None and parts[3].isdigit() and int(parts[3]) != users_gid:
+                    continue          # 应用服务账号：主组不是 Users
+                out.add(parts[2])
+        return out
+    except Exception:
+        return None
+
+
+def _backup_live_from_hc():
+    """把 HyperConnect 的实时设备列表喂给备份页（HC 的 id 要换算成备份目录的 id）。
+
+    备份页的「已连接」原来只看旧版 lyra 栈写的 connection-status.json，那个文件早就
+    不再更新了，于是手机明明连着也显示「未连接」。这里接上 HC 的实时状态。
+    """
+    out = []
+    try:
+        r = HC.call("interconnect.listDevices", {}, timeout=8)
+    except Exception:
+        return out
+    if not isinstance(r, dict) or r.get("_error"):
+        return out
+    now = int(time.time())
+    for d in r.get("devices") or []:
+        if not isinstance(d, dict):
+            continue
+        if not (d.get("online") or str(d.get("connectionState") or "") == "connected"):
+            continue
+        did = backup_info.hc_id_to_device_id(d.get("id"))
+        if not did:
+            continue
+        out.append({
+            "id": did,
+            "deviceId": did,
+            "name": str(d.get("name") or d.get("modelName") or ""),
+            "model": str(d.get("modelName") or d.get("name") or ""),
+            "marketName": str(d.get("marketName") or ""),
+            "osVersion": "",
+            "lastSeen": now,
+            "authenticated": True,
+            "online": True,
+            "accountUid": str(d.get("accountUid") or ""),
+            "addr": str(d.get("addr") or ""),
+        })
+    return out
+
+
+backup_info.set_live_provider(_backup_live_from_hc)
+
+
 # ---------- 小米账号：应用内二维码登录（不依赖其它应用） ----------
 def _account_device_id():
     try:
@@ -3974,6 +4047,9 @@ class Handler(BaseHTTPRequestHandler):
                         })
             except Exception:
                 pass
+            human = _human_account_uids()
+            if human is not None:
+                rows = [r for r in rows if r["uid"] in human or r["bound"]]
             rows.sort(key=lambda r: int(r["uid"]) if str(r["uid"]).isdigit() else 0)
             # 所有账号（含没有绑定、没有备份数据的）：未绑定的单独列出来，管理员一眼能看到
             known = []
