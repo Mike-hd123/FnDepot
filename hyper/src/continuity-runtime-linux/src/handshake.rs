@@ -640,6 +640,8 @@ fn sync_target_as(
     let mut peer_key = None;
     // 对端证书的账号指纹是否与本机一致；「附近所有设备」下会因对端不同账号而为 false。
     let mut same_account = true;
+    // 多账号：对端命中了本机哪个账号（没命中为 None）
+    let mut peer_account: Option<String> = None;
     let mut network_ready = false;
 
     let mut file_connection: Option<(u8, u32)> = None;
@@ -861,8 +863,7 @@ fn sync_target_as(
             )?;
             peer_key = Some(verified_peer);
             same_account = peer_same_account;
-            // 对端所属账号（多账号下用来把事件/文件归到对应账号）
-            let _ = peer_account_uid.as_deref();
+            peer_account = peer_account_uid;
             transport.send(&finished)?;
             finished_sent = true;
             server_notify = Some(reply[4..].to_vec());
@@ -1136,6 +1137,7 @@ fn sync_target_as(
                         // 账号范围「附近所有设备」时，不同账号的对端也会走到这里；
                         // 把真实结论带给上层，剪贴板/镜像等仅同账号能力据此收敛。
                         peer.same_account = same_account;
+                        peer.account_uid = peer_account.clone();
                         let summary: Vec<String> = peer
                             .services
                             .iter()

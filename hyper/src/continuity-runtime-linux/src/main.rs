@@ -30,6 +30,8 @@ struct DeviceEntry {
     addr: SocketAddr,
     online: bool,
     same_account: bool,
+    /// 多账号：对端属于本机哪个账号（命中本机某个账号时是它的 uid）
+    account_uid: Option<String>,
     can_share: bool,
     model_name: String,
 }
@@ -237,6 +239,7 @@ impl RuntimeState {
                     "adbReady": adb_ready,
                     "selected": selected,
                     "sameAccount": d.same_account,
+                    "accountUid": d.account_uid,
                     "history": true,
                     // 账号范围放开到「附近所有设备」时，不同账号的对端依然可以互传文件，
                     // 只是剪贴板/镜像/键鼠等仅同账号能力由下面的 capabilities 收敛掉。
@@ -778,6 +781,7 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                                             addr,
                                             online: true,
                                             same_account: peer.same_account,
+                                            account_uid: peer.account_uid.clone(),
                                             can_share: peer.can_share_files(),
                                             model_name: fm.clone(),
                                         };
@@ -2357,6 +2361,7 @@ mod tests {
                 addr: addr1,
                 online: true,
                 same_account: true,
+            account_uid: None,
                 can_share: true,
                 model_name: "Alpha".into(),
             },
@@ -2370,6 +2375,7 @@ mod tests {
                 addr: addr2,
                 online: true,
                 same_account: true,
+            account_uid: None,
                 can_share: true,
                 model_name: "Beta".into(),
             },

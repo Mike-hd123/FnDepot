@@ -1431,20 +1431,18 @@ def account_poll(sid, gw=None):
 
 
 def account_status(uid=None, admin=False):
-    """小米账号状态：按 fnOS 用户判定归属（2026-12-27 口径）。
+    """小米账号状态（2026-12-27 多账号口径）。
 
-    本机同一时间只有一个活动小米会话（core 侧单会话），所以「是否登录」分两层：
-      ① 会话层：HC 里有没有活动登录；
-      ② 归属层：活动会话的 accountKey 是否等于该 fnOS 用户绑定的那个。
-    两层都成立才算「这个用户已登录」；否则只告诉他自己绑的是哪个尾号，
-    以及「本机当前登录的是另一个账号」，**不暴露别人的 userId / 昵称**。
+    HC 现在能同时持有多个小米账号会话，所以「是否登录」按 fnOS 用户的绑定来判：
+      · 他绑定的 accountKey 能在 HC 的账号列表里找到 → 他自己的账号在线（own=True），
+        并且只把他自己那个账号的 userId / 昵称给他；
+      · 找不到 → 只回「你绑定的是尾号 xxxx」，绝不下发别人的 userId。
     本机所有者（uid 1000 管理员）保持全量视图，用于运维与换绑。
     """
     res = HC.call("interconnect.getAccountStatus", {}, timeout=8)
     err = res.get("_error", "")
     logged_in = bool(res.get("loggedIn"))
-    # 多账号（2026-12-27）：列表里可能带着别人的 userId，默认只给个数，
-    # 管理员（本机所有者）才拿全量，与账号归属隔离口径一致。
+    # 多账号：列表里带着别人的 userId，默认只给个数，管理员才拿全量。
     try:
         listed = HC.call("interconnect.listAccounts", {}, timeout=6)
         accounts = listed.get("accounts") or []
@@ -1463,27 +1461,38 @@ def account_status(uid=None, admin=False):
     uid = str(uid or "")
     if not uid:
         return out
-    try:
-        active_key = _storage_account_key()
-    except Exception:
-        active_key = ""
     row = users_map.get(uid) or {}
     xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
     bound_key = str(xi.get("accountKey") or "")
-    mine = bool(bound_key) and bound_key == active_key and logged_in
+    mine_row = None
+    for item in accounts:
+        xu = str(item.get("userId") or "")
+        if xu and bound_key and _backup_account_key(xu) == bound_key:
+            mine_row = item
+            break
+    own = bool(mine_row) and bool((mine_row or {}).get("tokenAvailable"))
     out.update({
-        "own": mine,
+        "own": own,
         "bound": bool(bound_key),
         "boundTail": str(xi.get("tail") or ""),
-        # 本机当前活动会话不属于本人时，前端据此提示「换绑/退出要管理员操作」
-        "activeIsOther": bool(logged_in and active_key and bound_key and active_key != bound_key),
-        "activeUnbound": bool(logged_in and active_key and not bound_key),
+        # 多账号下「本机是别人的账号」不再阻断，保留字段只为前端兼容
+        "activeIsOther": False,
+        "activeUnbound": False,
+        # 互传能不能用：管理员不限，普通用户要求自己的账号已在 HC 里
+        "interconnect": bool(admin or own),
     })
-    if not mine:
-        # 别人的会话信息一律不下发
+    if mine_row is not None:
+        out.update({
+            "loggedIn": True,
+            "userId": str(mine_row.get("userId") or ""),
+            "displayName": str(mine_row.get("displayName") or mine_row.get("userId") or ""),
+            "tokenAvailable": bool(mine_row.get("tokenAvailable")),
+            "localSession": True,
+        })
+    elif not admin:
         out.update({"loggedIn": False, "userId": "", "displayName": "",
                     "tokenAvailable": False, "localSession": False})
-    # 多账号明细只给本机所有者（管理员）；普通用户只看到 extraAccounts 这个数
+    # 多账号明细只给本机所有者（管理员）
     if admin:
         out["accounts"] = accounts
     return out
@@ -1664,6 +1673,44 @@ def _storage_account_key():
         return ""
 
 
+
+def _hc_account_uids():
+    """HC 当前持有的小米账号 userId 列表（主 + 副，多账号）。"""
+    res = HC.call("interconnect.listAccounts", {}, timeout=6)
+    return [str(a.get("userId") or "") for a in (res.get("accounts") or []) if a.get("userId")]
+
+
+def _user_account_uid(uid):
+    """这个 fnOS 用户绑定的那个小米账号 userId（必须已经在 HC 里登录）；没有返回空串。
+
+    绑定关系记在 users/<uid>/profile.json 的 xiaomi.accountKey，而 accountKey 是
+    sha256("guicang/storage-account/v1\0" + 小米userId) 算出来的，所以能反查。
+    """
+    uid = str(uid or "")
+    if not uid:
+        return ""
+    row = users_map.get(uid) or {}
+    key = str((row.get("xiaomi") or {}).get("accountKey") or "")
+    if not key:
+        return ""
+    for xuid in _hc_account_uids():
+        if xuid and _backup_account_key(xuid) == key:
+            return xuid
+    return ""
+
+
+def _visible_devices(devices, uid):
+    """按账号过滤设备：本机所有者看全部，其他人只看自己账号的设备。"""
+    if not isinstance(devices, list):
+        return []
+    if str(uid or "") == "1000":
+        return devices
+    want = _user_account_uid(uid)
+    if not want:
+        return []
+    return [d for d in devices if str(d.get("accountUid") or "") == want]
+
+
 def _probe_smb(uid):
     """用映射表里存下的凭据真连一次 SMB，判断手机到底能不能连上。
 
@@ -1679,6 +1726,9 @@ def _probe_smb(uid):
         return False, "还没填过 SMB 密码"
     share = users_map.hyper_share(uid)
     if not share:
+        # 没设数据根时本来就不会有共享段，别把「你还没设备份目录」说成「系统没开共享」
+        if not (users_map.get(uid) or {}).get("dataRoot") and not users_map.folders(uid):
+            return False, "你还没设备份目录（设完会自动开 %s 共享）" % users_map.HYPER_SHARE
         return False, "系统里还没有 %s 共享（fnOS 共享设置里没开）" % users_map.HYPER_SHARE
     try:
         with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
@@ -3366,9 +3416,11 @@ class Handler(BaseHTTPRequestHandler):
         # 互传 / 妙播先只给管理员（2026-12-26 用户拍板）：前端隐藏入口，后端也拦。
         # 这两个功能用的是「本机当前登录的那一个小米账号」的会话，不按 fnOS 用户分，
         # 放给普通用户等于让他看到别人账号的设备，先整块收起来。
-        if _admin_only_api(p) and not self.gw.get("admin"):
+        # 2026-12-27 多账号：绑定了自己小米账号的普通用户，也能用互传（只看自己账号的设备）
+        if _admin_only_api(p) and not self.gw.get("admin") \
+                and not _user_account_uid(self._scope_uid()):
             return self._json({"ok": False, "adminOnly": True,
-                               "error": "设备互传与妙播暂时只对管理员开放（当前身份：%s）"
+                               "error": "设备互传与妙播需要绑定你自己的小米账号（当前身份：%s）"
                                         % (self.gw.get("name") or "未识别")}, 403)
         if self._dispatch_remote():
             return
@@ -3391,10 +3443,13 @@ class Handler(BaseHTTPRequestHandler):
             row = users_map.get(uid) if uid else None
             # 绝不回显 smb 里的 password：只告诉前端「配好了没」
             safe = ({k: v for k, v in row.items() if k != "smb"} if row else None)
+            scope_uid = self._scope_uid()
             return self._json({
                 "ok": True,
                 "user": gw,
                 "mapped": safe,
+                # 多账号：普通用户绑了自己的小米账号后也能用互传（只看自己账号的设备）
+                "interconnect": bool(self._is_admin() or _user_account_uid(scope_uid)),
                 "smbReady": bool(users_map.smb(uid)) if uid else False,
                 "share": users_map.hyper_share(uid) if uid else None,
                 # 数据目录：用户授权进来的那个（没授权就是空），以及该 uid 的默认位置。
@@ -3461,7 +3516,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/devices":
             res = HC.call("interconnect.listDevices", {}, timeout=10)
             devices = res.get("devices") if isinstance(res.get("devices"), list) else HC.devices_cache
-            return self._json({"ok": "_error" not in res, "devices": devices or [],
+            # 多账号：普通用户只看自己账号的设备，别把别人账号的机器列出来
+            devices = _visible_devices(devices or [], self._scope_uid())
+            return self._json({"ok": "_error" not in res, "devices": devices,
                                "error": res.get("_error", "")})
         if p == "/api/transfers":
             res = HC.call("interconnect.getFileTransferStatus", {}, timeout=6)
@@ -3754,9 +3811,11 @@ class Handler(BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path).path
         # 互传 / 妙播先只给管理员：/api/send、/api/refresh 原来在普通用户白名单里，
         # 这里先拦，免得绕过界面直接给「别人的设备」发文件。
-        if _admin_only_api(p) and not self.gw.get("admin"):
+        # 2026-12-27 多账号：绑定了自己小米账号的普通用户，也能用互传（只看自己账号的设备）
+        if _admin_only_api(p) and not self.gw.get("admin") \
+                and not _user_account_uid(self._scope_uid()):
             return self._json({"ok": False, "adminOnly": True,
-                               "error": "设备互传与妙播暂时只对管理员开放（当前身份：%s）"
+                               "error": "设备互传与妙播需要绑定你自己的小米账号（当前身份：%s）"
                                         % (self.gw.get("name") or "未识别")}, 403)
         # 分权：经网关来的非管理员，只放行白名单；本机直连（无网关 header）视作运维通道。
         if p not in self._POST_USER_ALLOWED and self.gw.get("viaGateway") and not self.gw.get("admin"):
@@ -3926,6 +3985,13 @@ class Handler(BaseHTTPRequestHandler):
                 str(data.get("account") or "")))
         if p == "/api/send":
             data = self._body_json()
+            # 多账号：只能给自己账号的设备发（管理员不限）
+            if str(self._scope_uid()) != "1000":
+                allowed = {str(d.get("id") or "")
+                           for d in _visible_devices(HC.devices_cache or [], self._scope_uid())}
+                wanted = [str(x) for x in (data.get("deviceIds") or [])] + [str(data.get("deviceId") or "")]
+                if any(w and w not in allowed for w in wanted):
+                    return self._json({"ok": False, "error": "目标设备不属于你的小米账号"}, 403)
             # 多设备：deviceIds 数组。单个 deviceId 继续支持，脚本和老调用方还在用。
             ids = []
             for x in (data.get("deviceIds") or []):

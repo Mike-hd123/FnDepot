@@ -133,6 +133,9 @@ pub struct Peer {
     /// 对端证书里的账号指纹是否与本机一致。账号范围设为「附近所有设备」时，
     /// 不同账号的对端也能连上，但这里会是 false，剪贴板/镜像等仅同账号能力随之下线。
     pub same_account: bool,
+    /// 多账号（2026-12-27）：对端属于本机的哪个账号（命中本机某个账号时填它的 uid）。
+    /// 控制台按它把设备归到对应的 fnOS 用户，避免跨用户看到别人的设备。
+    pub account_uid: Option<String>,
 }
 
 impl Peer {
@@ -191,6 +194,7 @@ pub fn peer(payload: &[u8]) -> Option<Peer> {
         device_type: device_type?,
         services,
         same_account: true,
+        account_uid: None,
     })
 }
 

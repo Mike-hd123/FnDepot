@@ -28,7 +28,7 @@ let devices = [];
 let sendTargets = new Set();   // 选中的设备 id：点卡片=单选，勾选框=多选
 let audioDevices = [];
 let audioSelected = [];
-let me = { uid: '', name: '', admin: false, viaGateway: false, smbReady: false, loaded: false };
+let me = { uid: '', name: '', admin: false, viaGateway: false, smbReady: false, interconnect: false, loaded: false };
 let trimApp = null;
 let trimAppPromise = null;
 let qrTimer = null;
@@ -105,6 +105,9 @@ function applyNavVisibility() {
   document.querySelectorAll('.nav').forEach((a) => {
     const p = a.dataset.page;
     if (p === 'settings') return;
+    // 多账号（2026-12-27）：互传看「有没有自己的小米账号」，妙播仍只给管理员
+    if (p === 'transfer' && me.loaded) { a.hidden = !me.interconnect; return; }
+    if (p === 'mixplay' && me.loaded) { a.hidden = !me.admin; return; }
     a.hidden = !navState[p];
   });
 }
@@ -117,9 +120,9 @@ function showPage(name) {
   if (!document.getElementById(name)) name = 'transfer';
   // 用户管理（跨用户视图）只给管理员，普通用户既看不到入口也进不来
   if (name === 'users' && me.loaded && !me.admin) name = 'transfer';
-  // 互传 / 妙播暂时只给管理员（用的是本机当前那个小米账号的会话，不按 fnOS 用户分），
-  // 普通用户 hash 直达也进不来，落到文件管理。
-  if ((name === 'transfer' || name === 'mixplay') && me.loaded && !me.admin) name = 'fileshare';
+  // 多账号（2026-12-27）：互传给「绑了自己小米账号」的用户，妙播仍只给管理员。
+  if (name === 'transfer' && me.loaded && !me.interconnect) name = 'fileshare';
+  if (name === 'mixplay' && me.loaded && !me.admin) name = 'fileshare';
   document.querySelectorAll('.nav').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
   document.querySelectorAll('.nav').forEach((x) => x.setAttribute('aria-current', x.dataset.page === name ? 'page' : 'false'));
   document.querySelectorAll('.page').forEach((x) => x.classList.toggle('active', x.id === name));
@@ -1108,7 +1111,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227w';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227x';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -2444,7 +2447,9 @@ async function loadWhoami() {
   const r = await api('/api/whoami');
   if (r && r.ok && r.user) {
     me = { uid: r.user.uid || '', name: r.user.name || '', admin: !!r.user.admin,
-           viaGateway: !!r.user.viaGateway, smbReady: !!r.smbReady, loaded: true };
+           viaGateway: !!r.user.viaGateway, smbReady: !!r.smbReady,
+           // 多账号：绑了自己小米账号的普通用户也能用互传（只看自己账号的设备）
+           interconnect: !!r.interconnect || !!r.user.admin, loaded: true };
   } else {
     me.loaded = true;   // 读不到就当普通用户，宁可少给权限
   }
