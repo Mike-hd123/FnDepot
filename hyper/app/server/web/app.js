@@ -1344,7 +1344,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227zzza';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227zzb';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
