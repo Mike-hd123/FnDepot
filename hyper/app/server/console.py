@@ -3508,6 +3508,23 @@ class Handler(BaseHTTPRequestHandler):
                                "default": default_device_name()})
         if p == "/api/account/status":
             return self._json(account_status(self._scope_uid(), admin=self._is_admin()))
+        if p == "/api/accounts/archived":
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅本机所有者可查看归档账号"}, 403)
+            items = []
+            for d in sorted(glob.glob(os.path.join(ACCOUNT_SESSIONS_DIR, "*", "session.json"))):
+                key = os.path.basename(os.path.dirname(d))
+                try:
+                    sess = json.load(open(d, encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                items.append({
+                    "accountKey": key,
+                    "tail": key[:8],
+                    "userId": str(sess.get("userId") or ""),
+                    "hasServiceToken": bool(sess.get("serviceToken") and sess.get("ssecurity")),
+                })
+            return self._json({"ok": True, "archived": items})
         if p == "/api/accounts":
             if not self._is_admin():
                 return self._json({"ok": False, "error": "仅管理员可查看多账号列表"}, 403)
@@ -3725,7 +3742,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/settings/backup-root", "/api/settings/fs-broadcast",
         "/api/settings/remote-enabled",
         "/api/cloud-registration",
-        "/api/accounts-bind", "/api/users-map",
+        "/api/accounts-bind", "/api/users-map", "/api/accounts/import",
         "/api/audio/device",
         "/api/miplay/outputs", "/api/miplay/sync-devices", "/api/miplay/name",
     )
@@ -4051,6 +4068,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "sid": sid,
                                "qr_url": "/api/account/qr-image?sid=" + urllib.parse.quote(sid),
                                "login_url": s.login_url})
+        if p == "/api/accounts/import":
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅本机所有者可导入账号"}, 403)
+            data = self._body_json()
+            key = str(data.get("accountKey") or "").strip()
+            if not re.fullmatch(r"[0-9a-f]{16,64}", key or ""):
+                return self._json({"ok": False, "error": "accountKey 不合法"}, 400)
+            path = os.path.join(ACCOUNT_SESSIONS_DIR, key, "session.json")
+            try:
+                sess = json.load(open(path, encoding="utf-8"))
+            except (OSError, ValueError):
+                return self._json({"ok": False, "error": "找不到这个账号的归档会话"}, 404)
+            if not sess.get("serviceToken") or not sess.get("ssecurity"):
+                return self._json({"ok": False, "error": "归档会话不完整（缺 serviceToken/ssecurity）"}, 400)
+            res = HC.call("interconnect.syncAccount", {
+                "loggedIn": True,
+                "userId": str(sess.get("userId") or ""),
+                "cUserId": sess.get("cUserId") or None,
+                "serviceToken": sess["serviceToken"],
+                "ssecurity": sess["ssecurity"],
+            }, timeout=15)
+            return self._json({
+                "ok": "_error" not in res,
+                "error": res.get("_error", ""),
+                "userId": str(sess.get("userId") or ""),
+                "accountKey": key,
+            })
         if p == "/api/account/logout":
             # 本机只有一个活动小米会话：只有它的归属者（或本机所有者）才能退出，
             # 免得普通用户把管理员/别人的会话踢下线。

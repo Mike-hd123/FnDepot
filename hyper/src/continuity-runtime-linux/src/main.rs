@@ -351,18 +351,25 @@ fn emit_devices(state: &Arc<Mutex<RuntimeState>>, tx: &mpsc::Sender<Vec<u8>>) {
 /// 启动时把 accounts/<uid>/ 里已登记好的副账号读进状态（证书齐全才算）。
 /// 副账号后台登记：换 serviceToken → 领 lv2 证书 → 领设备证书（device.json 共享）。
 fn enroll_secondary_background(state: Arc<Mutex<RuntimeState>>, uid: String) {
+    // 两条来路：passToken（扫码登录）或归档会话（serviceToken 还在有效期内）。
+    // 以前这里只认 passToken，归档会话那条路会被直接 return 掉。
     let prepared = {
         let g = state.lock().unwrap();
-        g.accounts.get(&uid).and_then(|entry| {
-            entry
-                .pass_token
-                .clone()
-                .map(|pt| (entry.c_user_id.clone(), pt, g.data_dir.clone()))
+        g.accounts.get(&uid).map(|entry| {
+            (
+                entry.c_user_id.clone(),
+                entry.pass_token.clone(),
+                entry.session.clone(),
+                g.data_dir.clone(),
+            )
         })
     };
-    let Some((c_user_id, pass_token, data_dir)) = prepared else {
+    let Some((c_user_id, pass_token, cached_session, data_dir)) = prepared else {
         return;
     };
+    if cached_session.is_none() && pass_token.is_none() {
+        return;
+    }
     std::thread::spawn(move || {
         let dir = account::account_dir(&data_dir, &uid);
         let record_error = |state: &Arc<Mutex<RuntimeState>>, text: String| {
@@ -373,17 +380,21 @@ fn enroll_secondary_background(state: Arc<Mutex<RuntimeState>>, uid: String) {
                 }
             }
         };
-        let session = match account::login_with_passtoken(
-            &uid,
-            c_user_id.as_deref(),
-            &pass_token,
-            "miconnect",
-        ) {
-            Ok(session) => session,
-            Err(err) => {
-                record_error(&state, format!("{err:#}"));
-                return;
-            }
+        // 有归档会话（serviceToken 还在有效期内）就直接用，省一次扫码。
+        let session = match cached_session {
+            Some(session) => session,
+            None => match account::login_with_passtoken(
+                &uid,
+                c_user_id.as_deref(),
+                pass_token.as_deref().unwrap_or_default(),
+                "miconnect",
+            ) {
+                Ok(session) => session,
+                Err(err) => {
+                    record_error(&state, format!("{err:#}"));
+                    return;
+                }
+            },
         };
         if let Err(err) = account::account_certificate(&session, &dir.join("lv2-cert.pem")) {
             record_error(&state, format!("{err:#}"));
@@ -1292,12 +1303,32 @@ fn handle_rpc(
                 if !account::is_valid_uid(&want) {
                     return Ok(json!({ "accepted": false, "reason": "Invalid account id" }));
                 }
+                // 已归档的会话可以直接用：带 serviceToken + ssecurity 时跳过 passToken 换票，
+                // 免掉一次扫码（2026-12-27，hd123 那个账号就是这么接进来的）。
+                let archived = match (
+                    params.get("serviceToken").and_then(Value::as_str),
+                    params.get("ssecurity").and_then(Value::as_str),
+                ) {
+                    (Some(token), Some(security)) if !token.is_empty() && !security.is_empty() => {
+                        Some(account::Session {
+                            sid: "miconnect".to_string(),
+                            user_id: want.clone(),
+                            c_user_id: c_uid.clone().unwrap_or_default(),
+                            ssecurity: security.to_string(),
+                            service_token: token.to_string(),
+                        })
+                    }
+                    _ => None,
+                };
                 {
                     let mut g = state.lock().unwrap();
                     let entry = g.accounts.entry(want.clone()).or_default();
                     entry.c_user_id = c_uid;
                     entry.pass_token = pt;
                     entry.nick_name = nick;
+                    if archived.is_some() {
+                        entry.session = archived;
+                    }
                 }
                 enroll_secondary_background(state.clone(), want.clone());
                 return Ok(json!({ "accepted": true, "account": want, "primary": false }));
