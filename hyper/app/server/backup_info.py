@@ -558,9 +558,16 @@ def _devdir_under(base):
 
 
 def _legacy_root(configured):
-    """当前备份根没数据时，找一个历史位置里的旧备份（只读提示用）。"""
+    """当前备份根没数据时，找一个历史位置里的旧备份（只读提示用）。
+
+    2026-12-27：候选根是全局的，必须只认「本 fnOS 用户空间」里的路径——
+    否则子账号会看到别人的路径和体积（用户反馈：子账户显示成别人的备份位置）。
+    """
+    uid = get_scope()
     for cand in _backup_root_candidates():
         if not cand or cand == configured:
+            continue
+        if uid and not _owned_by(cand, uid):
             continue
         devdir = _devdir_under(cand)
         if not devdir:

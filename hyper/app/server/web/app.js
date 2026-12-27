@@ -1344,7 +1344,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227zzb';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261227zze';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -1996,8 +1996,8 @@ function bkpPaintCapacity(r) {
   }
 }
 
-// 定时维护的控件挂在「备份设置」里，跟保留份数/存放路径共用一个保存按钮，
-// 这里只负责回填当前值 + 渲染下次/上次执行时间，不自己提交。
+// 定时维护的控件挂在「备份设置」里：开关自己生效（见上面的 change 监听），
+// 这里只负责回填当前值 + 渲染下次/上次执行时间。
 async function loadBackupSchedule() {
   const box = document.getElementById('bkpSchedEnabled');
   const time = document.getElementById('bkpSchedTime');
@@ -2038,7 +2038,10 @@ async function loadBackupInfo() {
   const box = document.getElementById('bkpDeviceGrid');
   if (notice) {
     let text = '';
-    if (!r.available) text = r.reason || '读不到备份数据';
+    // 路径已经设好、只是还没备份过（设备目录还没建）→ 不报错，交给下面的空态说明
+    const noDataDir = !r.available;
+    const hasPath = !!(r.path_configured || r.path_exists);
+    if (noDataDir) text = hasPath ? '' : (r.reason || '读不到备份数据');
     else if (r.state_available === false) {
       text = '澎湃备份的状态文件读不到（应用可能已停用或退役），保留份数 / 接收状态 / 定时维护显示为未知，备份数据照常可看';
     }
@@ -2085,7 +2088,12 @@ async function loadBackupInfo() {
   if (root && r.path && !root.value) root.value = r.path;
   if (!box) return;
   if (!r.available) {
-    box.innerHTML = emptyState({ icon: '⇩', text: '还没设定你的备份目录', sub: '在下方「备份设置」里填一个你自己的目录后点保存；手机备份会落到那里。', cta: '去设定', href: '#backup' });
+    if (!(r.path_configured || r.path_exists)) {
+      box.innerHTML = emptyState({ icon: '⇩', text: '还没设定你的备份目录', sub: '在下方「备份设置」里填一个你自己的目录后点保存；手机备份会落到那里。', cta: '去设定', href: '#backup' });
+    } else {
+      // 路径设好了、只是还没备份过（设备目录还没建）：不能显示成「还没设定」
+      box.innerHTML = emptyState({ icon: '⇩', text: '还没有设备备份过', sub: '备份目录已设定（' + (r.path || '') + '）；手机发起一次备份后，这里会列出设备与批次。' });
+    }
     return;
   }
   bkpRenderGrid();
@@ -2508,11 +2516,27 @@ $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e
   await bkpLoadSettings();
   bkpLoadMaint();
 });
-// 定时维护开关：点一下先把文字同步，真正落库走「保存」（跟保留份数/路径一起提交）
+// 定时维护开关：点一下立即生效（跟跨设备恢复一样），不再等「保存」。
+// 只提交 scheduleEnabled：时间仍是输入框里的值，要改时间走下面的「保存」。
 const bkpSchedToggle = document.getElementById('bkpSchedEnabled');
-if (bkpSchedToggle) bkpSchedToggle.addEventListener('change', () => {
+if (bkpSchedToggle) bkpSchedToggle.addEventListener('change', async () => {
+  const want = bkpSchedToggle.checked;
   const lb = document.getElementById('bkpSchedLabel');
-  if (lb) lb.textContent = bkpSchedToggle.checked ? '已开启' : '已关闭';
+  if (lb) lb.textContent = want ? '开启中…' : '关闭中…';
+  bkpSchedToggle.disabled = true;
+  const r = await api('/api/backup/settings', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ scheduleEnabled: want }),
+  });
+  bkpSchedToggle.disabled = false;
+  if (!r.ok) {
+    toast(r.error || '设置失败', true);
+    bkpSchedToggle.checked = !want;
+    if (lb) lb.textContent = !want ? '已开启' : '已关闭';
+    return;
+  }
+  toast(want ? '定时维护已开启' : '定时维护已关闭');
+  await Promise.all([loadBackupInfo().catch(() => {}), bkpLoadMaint()]);
 });
 $('#bkpMaintRefresh') && $('#bkpMaintRefresh').addEventListener('click', () => bkpLoadMaint());
 $('#bkpCleanup') && $('#bkpCleanup').addEventListener('click', async () => {
