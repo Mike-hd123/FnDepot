@@ -1428,19 +1428,34 @@ async function pickAndAuthorizeSharedDir(title) {
     if (!minePaths.length) reportClientError('pickUserFile/empty', '返回里没有路径', 'v=' + APP_VERSION);
     return minePaths.length ? minePaths[0] : null;
   }
-  const picked = await app.pickFile(opts);
-  reportClientError('pickFile/ret', JSON.stringify(picked == null ? null : picked).slice(0, 300),
-    'v=' + APP_VERSION);
-  const paths = normalizeAuthPaths(picked);
-  if (!paths.length) return null;
-  const path = paths[0];
-  const resp = await app.authorizeSharedFile(path);
-  reportClientError('authorizeSharedFile/ret', JSON.stringify(resp == null ? null : resp).slice(0, 300),
-    'path=' + path + ' v=' + APP_VERSION);
-  if (resp && typeof resp.code === 'number' && resp.code !== 0) {
-    throw new Error(resp.msg || ('授权失败，宿主返回错误码 ' + resp.code));
+  try {
+    const picked = await app.pickFile(opts);
+    reportClientError('pickFile/ret', JSON.stringify(picked == null ? null : picked).slice(0, 300),
+      'v=' + APP_VERSION);
+    const paths = normalizeAuthPaths(picked);
+    if (!paths.length) return null;
+    const path = paths[0];
+    const resp = await app.authorizeSharedFile(path);
+    reportClientError('authorizeSharedFile/ret', JSON.stringify(resp == null ? null : resp).slice(0, 300),
+      'path=' + path + ' v=' + APP_VERSION);
+    if (resp && typeof resp.code === 'number' && resp.code !== 0) {
+      throw new Error(resp.msg || ('授权失败，宿主返回错误码 ' + resp.code));
+    }
+    return path;
+  } catch (e) {
+    // 应用级授权被宿主拒（例如「应用鉴权异常」）时，退回用户级授权：
+    // pickUserFile 走的是「该用户 + 该应用」的授权路径，不判 isAdmin，内部就会写好授权。
+    const err = String((e && e.message) || e);
+    reportClientError('appAuth/fallback', err, 'v=' + APP_VERSION);
+    if (typeof app.pickUserFile === 'function') {
+      const mine = await app.pickUserFile(opts);
+      reportClientError('pickUserFile/ret', JSON.stringify(mine == null ? null : mine).slice(0, 300),
+        'v=' + APP_VERSION);
+      const minePaths = normalizeAuthPaths(mine);
+      if (minePaths.length) return minePaths[0];
+    }
+    throw e;
   }
-  return path;
 }
 
 $('#pickReceiveDir').addEventListener('click', async () => {

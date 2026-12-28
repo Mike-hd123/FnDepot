@@ -186,10 +186,12 @@ function camRender() {
   if (add) add.classList.toggle('hidden', !camCanEdit());
   const pick = document.getElementById('camPickRoot');
   if (pick) pick.classList.toggle('hidden', !camCanEdit());
-  ['camDays', 'camQuality'].forEach((id) => {
+  ['camDays', 'camQuality', 'camRootInput'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.disabled = !camCanEdit();
   });
+  const rootSave = document.getElementById('camRootSave');
+  if (rootSave) rootSave.classList.toggle('hidden', !camCanEdit());
   const tip = document.getElementById('camReadOnlyTip');
   if (tip) tip.classList.toggle('hidden', camCanEdit());
 }
@@ -230,11 +232,21 @@ async function camSaveSettings(patch) {
 }
 
 /* ── 存储根：选择目录并授权（授权成功即生效）───────────────────────── */
+function camShowRootManual(msg) {
+  const box = document.getElementById('camRootManual');
+  const inp = document.getElementById('camRootInput');
+  const hint = document.getElementById('camRootManualHint');
+  if (box) box.hidden = false;
+  if (inp && !inp.value) inp.value = cameraState.storageRoot || '';
+  if (hint) hint.textContent = msg || '';
+}
+
 async function camPickRoot() {
   if (!camCanEdit()) { toast(CAM_READONLY_TIP, true); return; }
   const btn = document.getElementById('camPickRoot');
   if (!window.__mh || typeof window.__mh.pickDir !== 'function') {
     toast('当前环境不支持目录授权，请从飞牛桌面打开澎湃互联', true);
+    camShowRootManual('当前环境拿不到宿主授权桥，可手动填写绝对路径后保存');
     return;
   }
   if (btn) btn.disabled = true;
@@ -248,10 +260,34 @@ async function camPickRoot() {
     camApply(d);
     camRender();
     toast('存储目录已授权并生效');
+    const box = document.getElementById('camRootManual');
+    if (box) box.hidden = true;
   } catch (e) {
-    toast('选择目录失败：' + (e && e.message ? e.message : e), true);
+    const msg = (e && e.message ? e.message : String(e));
+    toast('选择目录失败：' + msg, true);
+    camShowRootManual('宿主授权失败（' + msg + '）。可先手动填写绝对路径保存，等宿主授权恢复后再点一次授权。');
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+async function camSaveRootManual() {
+  if (!camCanEdit()) { toast(CAM_READONLY_TIP, true); return; }
+  const inp = document.getElementById('camRootInput');
+  const path = ((inp && inp.value) || '').trim();
+  if (!path) { toast('请填写存储根目录的绝对路径', true); return; }
+  try {
+    const d = await camApi('/api/camera/storage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: path }),
+    });
+    if (!d.ok) { toast(d.error || '保存存储目录失败', true); return; }
+    camApply(d);
+    camRender();
+    toast('存储目录已保存并生效');
+    const box = document.getElementById('camRootManual');
+    if (box) box.hidden = true;
+  } catch (e) {
+    toast('保存存储目录失败：' + (e && e.message ? e.message : e), true);
   }
 }
 
@@ -780,6 +816,8 @@ function loadCameraPage() {
   if (reset) reset.addEventListener('click', () => camLoad(true));
   const pick = document.getElementById('camPickRoot');
   if (pick) pick.addEventListener('click', camPickRoot);
+  const rootSave = document.getElementById('camRootSave');
+  if (rootSave) rootSave.addEventListener('click', camSaveRootManual);
   const daysSel = document.getElementById('camDays');
   if (daysSel) daysSel.addEventListener('change', () => camSaveSettings({ days: Number(daysSel.value) }));
   const qSel = document.getElementById('camQuality');

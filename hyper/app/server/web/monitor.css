@@ -127,3 +127,7 @@
 .cam-lens-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px}
 .cam-lens-bar .cam-hint-inline{font-size:12px;color:var(--muted)}
 .cam-lens-head .cam-lens-del{margin-left:auto;padding:2px 10px;font-size:12px}
+
+/* 存储根目录手填兜底（宿主授权失败时出现） */
+.cam-root-manual{margin:6px 0 8px}
+.cam-root-manual .cam-path-row input{flex:1 1 260px;min-width:0;padding:6px 8px;border:1px solid var(--line);border-radius:8px;font-family:ui-monospace,monospace;font-size:12px}

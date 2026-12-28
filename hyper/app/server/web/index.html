@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261228cam4">
-<link rel="stylesheet" href="monitor.css?v=20261228cam4">
+<link rel="stylesheet" href="style.css?v=20261228cam5">
+<link rel="stylesheet" href="monitor.css?v=20261228cam5">
 </head>
 <body>
 <div class="app">
@@ -119,6 +119,14 @@
           <span class="cam-path-k">存储根目录</span>
           <code class="cam-code" id="camRootPath">读取中…</code>
           <button id="camPickRoot" class="primary" type="button">选择目录并授权</button>
+        </div>
+        <div class="cam-root-manual" id="camRootManual" hidden>
+          <div class="cam-path-row">
+            <span class="cam-path-k">手动填写</span>
+            <input id="camRootInput" type="text" maxlength="255" placeholder="/vol2/1000/hyper/camera" autocomplete="off" spellcheck="false">
+            <button id="camRootSave" class="ghost" type="button">保存路径</button>
+          </div>
+          <p class="note" id="camRootManualHint"></p>
         </div>
         <p class="note">点按钮在本机存储卷上选目录并授权给澎湃互联，<b>授权成功即生效</b>。录像写在 <code class="cam-code">&lt;根目录&gt;/&lt;摄像头ID前8位&gt;/&lt;日期&gt;/[镜头名，多镜头才有]/时分秒.mp4</code>。</p>
         <div class="cam-set-row">
@@ -514,7 +522,7 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261228cam4"></script>
-<script type="module" src="monitor.js?v=20261228cam4"></script>
+<script type="module" src="app.js?v=20261228cam5"></script>
+<script type="module" src="monitor.js?v=20261228cam5"></script>
 </body>
 </html>
