@@ -52,6 +52,8 @@ ON_LIMITS = ("overwrite", "stop")
 SOURCE_SCHEMES = ("rtsp://", "rtsps://", "rtmp://", "http://", "https://", "xiaomi://")
 
 # 清晰度：original = 原画（不转码），其余按目标高度；高于摄像头能力时按摄像头最高取
+_DATE_DIR_RE = re.compile(r"^\d{8}$")
+
 QUALITIES = {
     "original": {"label": "原画（不转码）", "height": 0},
     "1080p": {"label": "1080P", "height": 1080},
@@ -114,14 +116,26 @@ def default_storage_root(uid):
 
 # ── 路径拼接 ─────────────────────────────────────────────────────────────
 
+_MAC_RE = re.compile(r"^[0-9A-F]{12}$")
+
+
+def normalize_mac(v):
+    """MAC 归一化：去掉分隔符、转大写，返回 12 位十六进制；不合法返回空串。"""
+    s = re.sub(r"[^0-9A-Fa-f]", "", str(v or "")).upper()
+    return s if _MAC_RE.match(s) else ""
+
+
 def camera_key(cam):
-    """摄像头 ID 前 8 位（目录名）。"""
+    """摄像头目录名：优先设备 MAC（12 位大写），没有 MAC 才退回摄像头 ID 前 8 位。"""
+    mac = normalize_mac((cam or {}).get("mac"))
+    if mac:
+        return mac
     cid = str((cam or {}).get("id") or "")
     return cid[:8] if len(cid) >= 8 else cid
 
 
 def camera_dir(root, cam):
-    """摄像头录像根目录：<存储根>/<摄像头ID前 8 位>。"""
+    """摄像头录像根目录：<存储根>/<设备 MAC>（无 MAC 时退回摄像头 ID）。"""
     return "%s/%s" % (str(root or "").rstrip("/"), camera_key(cam))
 
 
@@ -133,8 +147,13 @@ def lens_subdir(cam, lens):
 
 
 def lens_dir(root, cam, lens):
-    """镜头录像所在根目录（摄像头目录；镜头层在日期目录之下）。"""
-    return camera_dir(root, cam)
+    """镜头录像根目录：<存储根>/<设备MAC>/<镜头名>（单镜头无镜头层）。
+
+    目录顺序（2026-12-28 按用户要求调整）：MAC / 镜头(多镜头时) / 日期 / 文件。
+    """
+    base = camera_dir(root, cam)
+    sub = lens_subdir(cam, lens)
+    return "%s/%s" % (base, sub) if sub else base
 
 
 def final_path(root, cam, lens):
@@ -215,6 +234,7 @@ def _clean_camera(raw, idx, seen_ids, seen_names):
         "source": "",
         "did": "", "model": "", "accountId": "", "region": "cn", "ip": "",
         "homeId": "", "homeName": "", "roomName": "",
+        "mac": normalize_mac(o.get("mac")),
     }
     for k in ("did", "model", "accountId", "ip", "homeId", "homeName", "roomName"):
         v = o.get(k)
@@ -397,6 +417,11 @@ def validate_camera(state, raw, editing_id=""):
     for other in state.get("cameras") or []:
         if other.get("id") != editing_id and other.get("id") == cid:
             return None, "已有摄像头 ID 为「%s」的配置（摄像头 ID 取 did 前 8 位），请先删除再添加" % cid
+    mac = normalize_mac(raw.get("mac"))
+    if mac:
+        for other in state.get("cameras") or []:
+            if other.get("id") != editing_id and normalize_mac(other.get("mac")) == mac:
+                return None, "已有 MAC 为「%s」的摄像头配置，请先删除再添加" % mac
     return {
         "id": cid,
         "name": name,
@@ -414,6 +439,7 @@ def validate_camera(state, raw, editing_id=""):
         "homeId": str(raw.get("homeId") or "").strip()[:32],
         "homeName": str(raw.get("homeName") or "").strip()[:60],
         "roomName": str(raw.get("roomName") or "").strip()[:60],
+        "mac": mac,
     }, ""
 
 
@@ -444,8 +470,15 @@ def list_recordings(uid, camera_id="", day="", limit=400):
                     continue
                 rel = os.path.relpath(full, base)
                 parts = rel.split(os.sep)
-                d = parts[0] if len(parts) >= 2 else ""
-                lens_name = parts[1] if (c.get("dual") and len(parts) >= 3) else ""
+                d, lens_name = "", ""
+                if len(parts) >= 2:
+                    if _DATE_DIR_RE.match(parts[0]):
+                        # 旧布局：日期/镜头/文件
+                        d = parts[0]
+                        lens_name = parts[1] if len(parts) >= 3 else ""
+                    else:
+                        # 新布局：镜头/日期/文件
+                        lens_name, d = parts[0], parts[1]
                 lens = next((x for x in (c.get("lenses") or []) if lens_name and x.get("name") == lens_name), None)
                 if lens is None:
                     lens = (c.get("lenses") or [{}])[0]

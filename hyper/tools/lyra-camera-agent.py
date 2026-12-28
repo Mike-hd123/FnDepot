@@ -148,7 +148,7 @@ def desired_specs():
                     "lensName": lens.get("name"),
                     "source": src,
                     "stream": "u%s-%s-%s" % (uid, cam.get("id"), lens.get("id")),
-                    "dir": camera_store.lens_dir(root, cam, lens),
+                    "dir": camera_store.camera_dir(root, cam),
                     "lensSub": camera_store.lens_subdir(cam, lens),
                     "days": days,
                     "quality": q,
@@ -331,18 +331,21 @@ class Supervisor:
             return None
         # 分段文件名带日期子目录，ffmpeg 的 segment 复用器不会自动建目录，
         # 这里把今天和明天都建好（跨零点时不用重启 ffmpeg）。
+        # 目录顺序：<存储根>/<设备MAC>/<镜头(多镜头时)>/<日期>/<时间>.mp4
         lens_sub = sp.get("lensSub") or ""
+        base = os.path.join(sp["dir"], lens_sub) if lens_sub else sp["dir"]
+        try:
+            os.makedirs(base, exist_ok=True)
+        except OSError as exc:
+            log("ERROR 无法创建目录 %s: %s" % (base, exc))
+            return None
         for off in (0, 86400):
             day = time.strftime("%Y%m%d", time.localtime(time.time() + off))
-            for d in (os.path.join(sp["dir"], day), os.path.join(sp["dir"], day, lens_sub)):
-                if not d:
-                    continue
-                try:
-                    os.makedirs(d, exist_ok=True)
-                except OSError:
-                    pass
-        out_pattern = os.path.join(sp["dir"], "%Y%m%d",
-                                   (lens_sub + "/") if lens_sub else "", "%H%M%S.mp4")
+            try:
+                os.makedirs(os.path.join(base, day), exist_ok=True)
+            except OSError:
+                pass
+        out_pattern = os.path.join(base, "%Y%m%d", "%H%M%S.mp4")
         url = "%s/%s" % (GO2RTC_RTSP, sp["stream"])
         target = int(sp.get("height") or 0)
         # 清晰度：高于摄像头能力时按摄像头最高取（不放大）；能直接复制就不转码。
@@ -383,25 +386,17 @@ class Supervisor:
     @staticmethod
     def _iter_files(base, lens_sub=""):
         out = []
-        try:
-            names = os.listdir(base)
-        except OSError:
+        start = os.path.join(base, lens_sub) if lens_sub else base
+        if not os.path.isdir(start):
             return out
-        for date_name in names:
-            d = os.path.join(base, date_name)
-            if not os.path.isdir(d):
-                continue
-            start = os.path.join(d, lens_sub) if lens_sub else d
-            if not os.path.isdir(start):
-                continue
-            for dirpath, _dirs, files in os.walk(start):
-                for fn in files:
-                    full = os.path.join(dirpath, fn)
-                    try:
-                        st = os.stat(full)
-                    except OSError:
-                        continue
-                    out.append((st.st_mtime, st.st_size, full))
+        for dirpath, _dirs, files in os.walk(start):
+            for fn in files:
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                out.append((st.st_mtime, st.st_size, full))
         out.sort()
         return out
 

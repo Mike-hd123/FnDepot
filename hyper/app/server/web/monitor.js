@@ -317,7 +317,7 @@ function camXiaomiAccounts() {
 function camNewDraft() {
   return {
     id: '', name: '', did: '', model: '', ip: '', accountId: '', region: 'cn',
-    homeId: '', homeName: '', roomName: '', source: '',
+    homeId: '', homeName: '', roomName: '', mac: '', source: '',
     enabled: true, dual: false, quality: '', days: 0,
     lenses: [{ name: '主摄', channel: '', enabled: true }],
     mode: 'xiaomi',
@@ -333,7 +333,7 @@ function camOpenDrawer(id, opener) {
     camDraft = {
       id: c.id, name: c.name || '', did: c.did || '', model: c.model || '', ip: c.ip || '',
       accountId: c.accountId || '', region: c.region || 'cn',
-      homeId: c.homeId || '', homeName: c.homeName || '', roomName: c.roomName || '',
+      homeId: c.homeId || '', homeName: c.homeName || '', roomName: c.roomName || '', mac: c.mac || '',
       source: c.source || '', enabled: c.enabled !== false, dual: !!c.dual,
       quality: c.quality || '', days: c.days || 0,
       lenses: camLensList(c).map((l) => ({ name: l.name || '', channel: l.channel || '', enabled: l.enabled !== false })),
@@ -396,7 +396,8 @@ function camDrawerHtml() {
     (cameraState.dayOptions || []).map((d) => '<option value="' + d + '"' + (d === curD ? ' selected' : '') + '>' + d + ' 天</option>').join('');
   const info = editing
     ? '<p class="note">' + esc((c.accountId ? '小米账号尾号 ' + String(c.accountId).slice(-4) + ' · ' : '') +
-        (c.homeName ? c.homeName + ' · ' : '') + (c.did ? 'did ' + c.did : '手动 RTSP')) + '</p>'
+        (c.homeName ? c.homeName + ' · ' : '') + (c.mac ? 'MAC ' + c.mac + ' · ' : '') +
+        (c.did ? 'did ' + c.did : '手动 RTSP')) + '</p>'
     : '';
   const pickers = editing ? info :
     '<div class="cam-fields">' +
@@ -490,6 +491,7 @@ function camRefreshXiaomiSelects() {
 function camApplyDevice(dv) {
   if (!dv) return;
   camDraft.did = dv.did;
+  camDraft.mac = dv.mac || '';
   camDraft.model = dv.model || '';
   camDraft.ip = dv.ip || '';
   camDraft.accountId = dv.accountId || camDraft.accountId;
@@ -596,6 +598,7 @@ async function camSaveDraft() {
     id: c.id || undefined,
     name: c.name,
     did: c.did || '',
+    mac: c.mac || '',
     model: c.model || '',
     ip: c.ip || '',
     accountId: c.accountId || '',

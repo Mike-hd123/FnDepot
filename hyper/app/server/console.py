@@ -4190,6 +4190,12 @@ def camera_xiaomi_list(account_id="", region="cn"):
             if not did:
                 continue
             model = (qs.get("model") or [""])[0]
+            # go2rtc 在 info 里带出设备 MAC（"ip: 192.168.2.13, mac: 94:F8:27:44:2E:9A"），
+            # 录像目录按 MAC 命名（与小米 SMB 的 xiaomi_camera_videos/<MAC> 一致）。
+            mac = ""
+            _m = re.search(r"mac\s*[:=]\s*([0-9A-Fa-f:\-]{12,17})", str(src.get("info") or ""))
+            if _m:
+                mac = camera_store.normalize_mac(_m.group(1))
             meta = homes.get(did) or {}
             home_id = str(meta.get("home_id") or "")
             home_name = str(meta.get("home_name") or "") or "未归属家庭"
@@ -4205,6 +4211,7 @@ def camera_xiaomi_list(account_id="", region="cn"):
                 "home_id": home_id,
                 "home_name": home_name,
                 "room_name": str(meta.get("room_name") or ""),
+                "mac": mac,
                 "dual": False,
             })
     out["homes"] = sorted(groups.values(), key=lambda x: x["home_name"])
@@ -4818,7 +4825,7 @@ class Handler(BaseHTTPRequestHandler):
             lens = next((l for l in cam.get("lenses") or [] if l.get("id") == lens_id), None)
             if not lens:
                 return self._json({"ok": False, "error": "没有这个镜头"}, 404)
-            base = camera_store.lens_dir(state.get("storageRoot") or "", cam, lens)
+            base = camera_store.camera_dir(state.get("storageRoot") or "", cam)
             base_real = os.path.realpath(base)
             full = os.path.realpath(os.path.join(base, rel))
             if not (full == base_real or full.startswith(base_real + os.sep)):
