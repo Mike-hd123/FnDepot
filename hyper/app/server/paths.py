@@ -12,6 +12,7 @@
 """
 
 import os
+import tempfile
 
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 
@@ -39,3 +40,29 @@ def legacy_dir():
 def valid_uid(uid):
     """uid 必须是纯数字（防止 ../ 之类的路径穿越）。"""
     return str(uid or "").isdigit()
+
+
+def atomic_write_text(path, text, mode=0o600):
+    """原子写文本文件：同目录唯一临时文件 + os.replace。
+
+    临时名带 pid 与随机后缀。以前固定用 `<path>.tmp`，两个进程/线程同时写同一目标
+    会互相覆盖临时文件，先替换的把后写的带飞（P1#9 并发写 tmp 同名）。
+    """
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".",
+                               suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise

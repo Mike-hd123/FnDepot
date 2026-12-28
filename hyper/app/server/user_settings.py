@@ -66,11 +66,8 @@ def save(uid, data):
         os.makedirs(os.path.dirname(p), exist_ok=True)
         if isinstance(data, dict):
             data.setdefault("schemaVersion", SETTINGS_VERSION)
-        tmp = "%s.tmp.%d" % (p, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, p)
+        paths.atomic_write_text(
+            p, json.dumps(data, ensure_ascii=False, indent=2), 0o600)
         return True
     except OSError:
         return False

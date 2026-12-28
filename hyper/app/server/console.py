@@ -165,7 +165,28 @@ if ACCOUNT_SCOPE not in ACCOUNT_SCOPE_CHOICES:
         "1", "true", "yes", "on") else "same"
 MIXPLAY_PORT = os.environ.get("MIXPLAY_PORT", "18820")
 WEB_BIND = os.environ.get("WEB_BIND", "127.0.0.1")
-VERSION = os.environ.get("VERSION", "1.3.0-1")
+
+def _manifest_version():
+    """读安装目录 manifest 的 version（env 没传 VERSION 时的兜底）。
+
+    以前这里写死 "1.3.0-1"，升级后 /api/status 仍报老版本号，界面和排障都被带偏
+    （复核低危项）。cmd/main 会从 manifest 读版本并传 VERSION，这里只是兜底。
+    """
+    for _p in (os.path.join(APP_DIR, "manifest"),
+               "/var/apps/mike-hyper/manifest",
+               os.path.join(os.path.dirname(os.path.dirname(
+                   os.path.dirname(os.path.abspath(__file__)))), "manifest")):
+        try:
+            with open(_p, encoding="utf-8", errors="replace") as _f:
+                for _line in _f:
+                    if _line.startswith("version"):
+                        return _line.split("=", 1)[1].strip()
+        except OSError:
+            continue
+    return "unknown"
+
+
+VERSION = os.environ.get("VERSION") or _manifest_version()
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 ENV_FILE = os.path.join(VAR_DIR, "env")
 # 统一广播名：妙播与文件共享共用同一个值，默认取 NAS 设备名
@@ -355,6 +376,21 @@ def remote_start():
                 break
             time.sleep(0.5)
         return _remote_port_open(), "设备控制服务启动超时（看 %s）" % REMOTE_LOG
+
+
+def _peer_uid(sock):
+    """取连接对端进程的 uid（Linux SO_PEERCRED）；取不到返回 -1。"""
+    try:
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                struct.calcsize("3i"))
+        return struct.unpack("3i", creds)[1]
+    except Exception:
+        return -1
+
+
+def _trusted_peer(sock):
+    """可信对端：root（fnOS 统一网关）或应用自身进程（如 MCP 服务）。"""
+    return _peer_uid(sock) in (0, os.getuid())
 
 
 def _tunnel_websocket(handler, backend_port, rest, backend_host="127.0.0.1"):
@@ -1476,8 +1512,33 @@ def account_poll(sid, gw=None):
             "nickName": cred.get("nickName") or None,
         }, timeout=12)
         if secondary:
+            # 副账号也要绑定到当前 fnOS 用户：否则该用户 _user_account_uid() 为空，
+            # 看不到自己账号的设备、互传全 403（2026-12-28 修 P1#3）。
+            bind_error = ""
+            try:
+                uid = str((gw or {}).get("uid") or "")
+                xuid = str(cred.get("userId") or "")
+                key = _backup_account_key(xuid) if xuid else ""
+                if key and uid:
+                    ok, reason = users_map.bind(uid, (gw or {}).get("name", ""), key,
+                                               user_id=xuid)
+                    if not ok:
+                        bind_error = reason
+                    else:
+                        users_map.sync_share(uid)
+            except Exception as exc:
+                bind_error = "绑定失败：%s" % exc
             with ACCOUNT_LOCK:
                 ACCOUNT_SESSIONS.pop(sid, None)
+            if bind_error:
+                return {
+                    "state": "confirmed",
+                    "userId": cred["userId"],
+                    "displayName": cred.get("nickName") or cred["userId"],
+                    "accepted": False,
+                    "error": bind_error,
+                    "secondary": True,
+                }
             return {
                 "state": "confirmed",
                 "userId": cred["userId"],
@@ -1485,6 +1546,7 @@ def account_poll(sid, gw=None):
                 "accepted": "_error" not in res,
                 "error": res.get("_error", ""),
                 "secondary": True,
+                "bound": True,
                 "note": "已作为副账号加入互传；妙播/音箱/备份仍归主账号",
             }
         # —— 以下副作用只对主账号执行 ——
@@ -1946,7 +2008,7 @@ def migrate_account_data(uid):
     return True, "已把 %s 迁到 %s" % (src, dst)
 
 
-def sync_storage_to_identity():
+def sync_storage_to_identity(force_write=False):
     """把主实例存储配置对齐到**身份目录的 account_uid**（唯一权威）。
 
     为什么以 identity 为准：DFS 启动时用 <identity>/account-uid.json 重算
@@ -1955,6 +2017,11 @@ def sync_storage_to_identity():
 
     登录账号和身份不一致时（换号登录、身份没重建），这里只报错不动配置，
     免得把 B 账号的数据写进 A 账号的目录。换号需要重建身份并重启 KCP 子服务。
+
+    2026-12-27：SMB 密码不再落进 lyra-storage.json（那是 DFS 运行时配置，
+    不该带密钥）；这里只写一个指向 users/<uid>/profile.json 的 smbProfile 路径，
+    密码由 ManagedStorage 读 profile 里的 smb.password。force_write=True 用于
+    用户改了密码后强制刷新文件 mtime，让运行时按新指纹重新加载。
     """
     uid_file = os.path.join(VAR_DIR, "lyra-identity", "account-uid.json")
     try:
@@ -1979,16 +2046,23 @@ def sync_storage_to_identity():
     except (OSError, ValueError):
         return False, "缺少 lyra-storage.json，请先完成小米账号登录"
     want_user = (smb_cfg or {}).get("user") or data.get("user")
-    want_pass = (smb_cfg or {}).get("password") or data.get("password")
-    # 共享名由系统决定（fnOS 共享设置里的 [hyper] 段，share_service 每次重建都会
-    # 生成并保留），应用不能自己造——手工段每次重建都被抹掉（11:17 实测 1→0）。
-    # 所以强制用 HYPER_SHARE，绝不继承映射表里的历史值（老值是 XiaomiStorage）。
+    want_pass = (smb_cfg or {}).get("password") or ""
+    want_profile = ""
+    if hit and want_pass:
+        want_profile = os.path.join(VAR_DIR, "users", str(hit["uid"]), "profile.json")
+    elif data.get("smbProfile"):
+        want_profile = data.get("smbProfile")
+    # 共享名固定 HYPER_SHARE = XiaomiStorage（小米生态按名字接入）。
+    # 段由应用按用户写在 shares/<uid>.conf，经 smb-xiaomi.conf include 进来，
+    # 不写 <uid>.share.conf（那里 share_service 每次重建都会抹掉，实测 1→0）。
+    # 所以绝不继承映射表里的历史值（老值是 hyper）。
     want_share = users_map.HYPER_SHARE
     if (data.get("accountKey") == key and data.get("accountFolder") == target_folder
             and data.get("localRoot") == target_root and data.get("user") == want_user
-            and data.get("password") == want_pass and data.get("share") == want_share):
+            and "password" not in data and data.get("smbProfile") == want_profile
+            and data.get("share") == want_share and not force_write):
         return True, ""      # 已经对齐
-    if not want_user or not want_pass:
+    if not want_user or not (want_pass or data.get("password")):
         return False, "该账号还没有 SMB 凭据：请管理员在「用户映射」里补齐"
     try:
         os.makedirs(os.path.join(target_root, target_folder, "device") if target_folder
@@ -2000,7 +2074,13 @@ def sync_storage_to_identity():
     data["localRoot"] = target_root
     data["directory"] = "backups"
     data["user"] = want_user
-    data["password"] = want_pass
+    # 密码只留在 users/<uid>/profile.json；运行时配置里只放路径指针。
+    # 没有绑定用户的老配置（want_profile 为空）才保留内联 password 兼容。
+    if want_profile:
+        data.pop("password", None)
+        data["smbProfile"] = want_profile
+    else:
+        data["password"] = want_pass or data.get("password")
     data["share"] = want_share
     tmp = path + ".tmp"
     try:
@@ -2095,8 +2175,39 @@ def backup_accounts_view():
             "accounts": items}
 
 
-def account_logout():
-    """退出主账号：退出后连带关闭副账号的 SMB 共享。"""
+def account_logout(scope_uid=None, admin=False):
+    """退出小米账号。
+
+    scope_uid 绑的是副账号 → 只退这一个副账号，不动主账号与其它副账号。
+    其余情况（主账号、本机所有者）→ 整机登出，连带关闭副账号 SMB 共享。
+
+    2026-12-28 修 P1#6：以前不管谁点「退出」都发一条不带 userId 的 loggedIn:false，
+    HC 按老语义把主账号 + 所有副账号会话一起清掉，普通用户能把管理员踢下线。
+    """
+    try:
+        cur = HC.call("interconnect.getAccountStatus", {}, timeout=6)
+        primary = str(cur.get("userId") or "") if cur.get("loggedIn") else ""
+    except Exception:
+        primary = ""
+    target = _user_account_uid(scope_uid)
+    # 管理员/本机所有者保留整机登出（运维口径）；普通用户只能退自己绑的那个副账号
+    if target and target != primary and not admin:
+        res = HC.call("interconnect.syncAccount",
+                      {"loggedIn": False, "userId": target}, timeout=10)
+        try:
+            shutil.rmtree(os.path.join(HC_ACCOUNT_DIR, "accounts", target),
+                          ignore_errors=True)
+        except Exception:
+            pass
+        # 只清掉这个账号名下的设备，别动别人的
+        try:
+            HC.devices_cache = [d for d in (HC.devices_cache or [])
+                                if str(d.get("accountUid") or "") != target]
+        except Exception:
+            pass
+        return {"ok": "_error" not in res, "error": res.get("_error", ""),
+                "userId": target, "scope": "secondary"}
+
     res = HC.call("interconnect.syncAccount", {"loggedIn": False}, timeout=10)
     for fn in ("session.json", "lv2-cert.pem", "device-cert.pem"):
         try:
@@ -2110,7 +2221,8 @@ def account_logout():
         sync_secondary_smb_state()      # 主账号退出 → 副账号 SMB 一并关闭
     except Exception:
         pass
-    return {"ok": "_error" not in res, "error": res.get("_error", "")}
+    return {"ok": "_error" not in res, "error": res.get("_error", ""),
+            "scope": "primary"}
 
 
 # ---------- 妙播 本机声卡（ALSA）枚举 / 校验 / 配置 ----------
@@ -3832,12 +3944,18 @@ class Handler(BaseHTTPRequestHandler):
         只认这三个 header，不信客户端自己传的 uid（官方明确要求）。
         直连 18081 / app.sock 没有这些头 → uid 为空、admin 为假，
         写操作一律拒绝，避免本地进程绕过权限。
+        2026-12-28：只有可信对端（root 网关 / 应用自身进程）才采信这些头；
+        本机其它用户直连 18081 或 app.sock 一律当匿名（P1#5）。
         """
+        if not _trusted_peer(self.connection):
+            return {"uid": "", "name": "", "admin": False,
+                    "viaGateway": False, "trusted": False}
         return {
             "uid": str(self.headers.get("X-Trim-Userid") or ""),
             "name": str(self.headers.get("X-Trim-Username") or ""),
             "admin": str(self.headers.get("X-Trim-Isadmin") or "").lower() == "true",
             "viaGateway": bool(self.headers.get("X-Trim-Userid")),
+            "trusted": True,
         }
 
     def _scope_uid(self):
@@ -3863,7 +3981,8 @@ class Handler(BaseHTTPRequestHandler):
         本机直连（没有网关 header）沿用既有约定 —— 视作运维通道。
         """
         if not self.gw.get("viaGateway"):
-            return True
+            # 只有可信对端（root / 应用自身进程）才算运维通道
+            return bool(self.gw.get("trusted"))
         return bool(self.gw.get("admin"))
 
     def _scope_container(self):
@@ -4097,6 +4216,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._t0 = time.monotonic()
         self.gw = self._gateway_user()
+        if not self.gw.get("trusted"):
+            return self._json({"ok": False, "error": "仅本机应用进程或统一网关可访问"}, 403)
         backup_info.set_scope(self._scope_uid())
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
@@ -4604,6 +4725,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._t0 = time.monotonic()
         self.gw = self._gateway_user()
+        if not self.gw.get("trusted"):
+            return self._json({"ok": False, "error": "仅本机应用进程或统一网关可访问"}, 403)
         backup_info.set_scope(self._scope_uid())
         p = urllib.parse.urlparse(self.path).path
         # 设备控制（/control/*）走反代：按账号隔离在 _proxy_remote_http 里做，
@@ -4662,7 +4785,9 @@ class Handler(BaseHTTPRequestHandler):
             sok, sreason = users_map.sync_share(uid)
             warn = ""
             try:
-                sync_storage_to_identity()
+                # 密码存在 profile 里，运行时配置只是指针；强制刷新一次让运行时
+                # 按新指纹重新加载 profile（否则密码改了但配置没变，运行时不重读）。
+                sync_storage_to_identity(force_write=True)
             except Exception as exc:
                 warn = str(exc)
             if not sok:
@@ -4818,11 +4943,16 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(paths, list) or not paths:
                 return self._json({"ok": False, "error": "缺少 filePaths（至少一个文件路径）"}, 400)
             clean = []
+            uid_send = self._scope_uid()
             for x in paths:
                 x = str(x)
                 if not os.path.isabs(x):
                     return self._json({"ok": False,
                                        "error": "文件路径必须是绝对路径（HyperConnect 进程侧可见）: %s" % x}, 400)
+                # 只能发自己空间里的文件（P1#4：原来只查绝对路径，能发别人的文件）
+                if not backup_info._owned_by(x, uid_send):
+                    return self._json({"ok": False,
+                                       "error": "只能发送你自己空间里的文件（/vol<N>/%s/…）" % uid_send}, 403)
                 clean.append(x)
             if not ids:
                 return self._json({"ok": False, "error": "请选择目标设备（deviceIds）"}, 400)
@@ -4986,7 +5116,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False,
                     "error": "本机当前登录的不是你的小米账号，不能由你退出（请让本机所有者操作）",
                 }, 403)
-            return self._json(account_logout())
+            return self._json(account_logout(self._scope_uid(), admin=self._is_admin()))
         if p == RECEIVE_DIR_SETTING:
             data = self._body_json()
             ok, err = save_receive_dir(str(data.get("receive_dir") or ""), self._scope_uid())
@@ -5227,6 +5357,19 @@ class GatewayProxyHandler(BaseHTTPRequestHandler):
         app_log("debug", "gateway: " + fmt % args)
 
     def _proxy(self):
+        # 身份头只认网关（root）注入的。本机其它用户连 app.sock 直接拒绝，不能只删头再转发：
+        # 转发连接来自本进程（uid 887），18081 会把它当可信运维通道（owner + 默认 uid 1000），
+        # 等于本地用户绕过权限（2026-12-28 修 P1#5）。
+        if not _trusted_peer(self.connection):
+            body = '{"ok": false, "error": "仅统一网关可访问"}'.encode("utf-8")
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
         raw_path = self.path or "/"
         prefix = "/app/mike-hyper"
         # WebSocket 不能在 http.client 里转发：升级后改走原始 socket 隧道。
@@ -5302,7 +5445,7 @@ def start_gateway_proxy():
             os.unlink(sock_path)
         srv = GatewayUnixServer(sock_path, GatewayProxyHandler)
         try:
-            os.chmod(sock_path, 0o666)
+            os.chmod(sock_path, 0o660)
         except OSError:
             pass
         threading.Thread(target=srv.serve_forever, name="gateway-proxy",

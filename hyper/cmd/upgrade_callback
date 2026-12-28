@@ -57,6 +57,21 @@ done
 
 chmod -R a+rX "${TRIM_APPDEST}" 2>/dev/null || true
 
+# SMB 共享 XiaomiStorage：升级后 include 链与 shares/ 目录必须还在（P1#7）。
+# 以前这段只在 install_callback，升级后 /etc/samba/smb.custom.conf 的 include 丢了，
+# 手机端就看不到共享。函数体与安装共用 cmd/smb_setup.sh，幂等。
+_SMB_LIB=""
+for _c in "$(dirname "$0")/smb_setup.sh" "${TRIM_APPDEST}/cmd/smb_setup.sh" \
+          "/var/apps/mike-hyper/cmd/smb_setup.sh"; do
+  [ -f "$_c" ] && _SMB_LIB="$_c" && break
+done
+if [ -n "$_SMB_LIB" ]; then
+  . "$_SMB_LIB"
+  smb_setup
+else
+  echo "WARN: 找不到 smb_setup.sh，跳过 SMB 共享配置" >> "$LOG"
+fi
+
 # 升级后重启服务：幂等；不依赖 appcenter-cli。旧进程可能还跑着被替换的二进制。
 # ⚠️ TRIM_APPDEST 指向 /vol2/@appcenter/<app>，cmd/ 实际在运行目录 /var/apps/<app>。
 MAIN_SELF=""

@@ -861,14 +861,17 @@ def _container_dir():
 
 
 def _owned_by(path, uid):
-    """这个绝对路径是否落在该 fnOS 用户的空间里（/vol<N>/<uid>/...）。"""
-    p = str(path or "").rstrip("/")
+    """这个绝对路径是否落在该 fnOS 用户的空间里（/vol<N>/<uid>/...）。
+
+    2026-12-28：先 realpath 再比前缀。原来只做字符串前缀比较，
+    用户空间里放一个指向 /vol2/1000/... 的软链接就能绕过（P1#4）。
+    """
+    p = os.path.realpath(str(path or ""))
     uid = str(uid or "")
     if not uid:
         return False
-    return any(p.startswith("/%s/%s/" % (v, uid)) or p == "/%s/%s" % (v, uid)
+    return any(p == "/%s/%s" % (v, uid) or p.startswith("/%s/%s/" % (v, uid))
                for v in ("vol1", "vol2", "vol3", "vol4"))
-
 
 def _account_device_dirs():
     """返回公共容器下所有账号的 (账号目录名, <账号>/device 路径)。"""

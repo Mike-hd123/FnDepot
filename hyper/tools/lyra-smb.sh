@@ -22,6 +22,26 @@ read_field() {
   python3 -c "import json,sys; print(json.load(open('$STORAGE'))['$1'])"
 }
 
+read_password() {
+  # SMB 密码优先取 users/<uid>/profile.json 的 smb.password（2026-12-27 起
+  # lyra-storage.json 不再存密码，只存 smbProfile 路径）；老配置内联 password 仍兼容。
+  python3 - <<'PY' "$STORAGE"
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding='utf-8'))
+except Exception:
+    d = {}
+pw = d.get('password') or ''
+if not pw and d.get('smbProfile'):
+    try:
+        prof = json.load(open(d['smbProfile'], encoding='utf-8'))
+        pw = ((prof or {}).get('smb') or {}).get('password') or ''
+    except Exception:
+        pw = ''
+print(pw)
+PY
+}
+
 mkdir -p "$SB_DIR"/{private,lock/msg.lock,lock/msg.sock,state,cache,run,ncalrpc/np}
 # samba 4.22 对消息/管道目录有严格属主(需等于 smbd euid=root)和权限要求；
 # 每次 start 幂等修正，避免 stale 目录导致 "invalid ownership/permissions" 退出。
@@ -105,7 +125,7 @@ EOF
 
 sync_passdb() {
   local user pw
-  user="$(read_field user)"; pw="$(read_field password)"
+  user="$(read_field user)"; pw="$(read_password)"
   # 预置 0600 空文件，避免 smbpasswd 的 permissions 告警
   [ -f "${SB_DIR}/smbpasswd" ] || { : > "${SB_DIR}/smbpasswd"; chmod 600 "${SB_DIR}/smbpasswd"; }
   chmod 600 "${SB_DIR}/smbpasswd"
@@ -119,12 +139,13 @@ sync_passdb() {
 verify_system() {
   local port share user pw
   port="${LYRA_SMB_PORT:-$(read_field port)}"; share="$(read_field share)"
-  user="$(read_field user)"; pw="$(read_field password)"
+  user="$(read_field user)"; pw="$(read_password)"
   if ! ss -lnt 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"; then
     echo "系统 smbd 未监听 ${port}（确认 fnOS 共享服务在运行）" >&2; return 1
   fi
   if command -v smbclient >/dev/null 2>&1; then
-    if ! smbclient "//127.0.0.1/${share}" -p "$port" -U "${user}%${pw}" -c 'ls' >/dev/null 2>&1; then
+    # 密码走 stdin（smbclient 无 % 时从标准输入读），不进 argv，ps 里看不到
+    if ! printf '%s\n' "$pw" | smbclient "//127.0.0.1/${share}" -p "$port" -U "$user" -c 'ls' >/dev/null 2>&1; then
       echo "系统 smbd 在 ${port}，但共享 ${share} 访问失败（检查 fnOS 共享与账号）" >&2; return 1
     fi
   fi

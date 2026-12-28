@@ -81,14 +81,17 @@ prepare_account() {
       *) [ -e "$ident/$b" ] || ln -s "$f" "$ident/$b" ;;
     esac
   done
-  "$PY_BIN" - "$MAIN_STORAGE" "$dir/lyra-storage.json" "$folder" "$key" <<'PY'
+  "$PY_BIN" - "$MAIN_STORAGE" "$dir/lyra-storage.json" "$folder" "$key" "$uid" <<'PY'
 import json, os, sys
-src, dst, folder, key = sys.argv[1:5]
+src, dst, folder, key, uid = sys.argv[1:6]
 d = json.load(open(src, encoding='utf-8'))
 d['accountFolder'] = folder
 d['accountKey'] = key
 d['localRoot'] = '/vol2/1000/hyper'
 d['directory'] = 'backups'
+# 密码只留在 users/<uid>/profile.json；子账号配置只放指针，不复制密码。
+d.pop('password', None)
+d['smbProfile'] = os.path.join(os.path.dirname(os.path.dirname(dst)), 'users', uid, 'profile.json')
 tmp = dst + '.tmp'
 with open(tmp, 'w', encoding='utf-8') as fh:
     json.dump(d, fh, ensure_ascii=False, indent=1)

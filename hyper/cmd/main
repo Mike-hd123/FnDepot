@@ -189,6 +189,18 @@ init_layout() {
   fi
 }
 
+# 旧布局一次性迁移（2026-12-27 多用户改造）：users-map.json → users/<uid>/profile.json。
+# 幂等：只在旧文件还在时跑；失败不阻断启动（load_map 仍能回落读旧文件）。
+# 以前这个脚本只在 tools/ 里、也不进包，老版本升级上来数据一直留在旧布局（P1#10）。
+migrate_layout() {
+  [ -f "${VAR_DIR}/users-map.json" ] || return 0
+  local m="${APP_DIR}/tools/migrate-v2.py"
+  [ -f "$m" ] || { log "WARN: 旧布局存在但缺 ${m}，跳过迁移（旧文件仍可读回落）"; return 0; }
+  log "migrate: 旧布局 users-map.json 存在，执行 migrate-v2.py"
+  VAR_DIR="$VAR_DIR" "$PYTHON_BIN" "$m" >> "$LOG_FILE" 2>&1 \
+    || log "WARN: migrate-v2.py 失败，旧布局仍可读回落（看 ${LOG_FILE}）"
+}
+
 start_web() {
   pid_alive "$PID_WEB" "server/console.py" && return 0
   log "start web console on ${PORT}"
@@ -407,6 +419,7 @@ stop_all() {
 case "${1:-}" in
   start)
     init_layout
+    migrate_layout
     start_web
     start_hc
     start_mixplay

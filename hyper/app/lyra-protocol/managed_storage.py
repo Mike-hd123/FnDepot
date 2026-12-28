@@ -44,11 +44,15 @@ class ManagedStorage:
         config = json.loads(path.read_text(encoding='utf-8'))
         if config.pop('accountKey', None) != account_key:
             raise ValueError('File service belongs to another account')
-        expected = {'user', 'password', 'port', 'share', 'directory', 'localRoot', 'accountFolder'}
-        if set(config) - {'enabled'} != expected or config.get('enabled', True) is not True:
+        expected = {'user', 'port', 'share', 'directory', 'localRoot', 'accountFolder'}
+        allowed = expected | {'enabled', 'password', 'smbProfile'}
+        if (not expected <= set(config) or set(config) - allowed
+                or config.get('enabled', True) is not True):
+            raise ValueError('Invalid storage configuration fields')
+        if not config.get('password') and not config.get('smbProfile'):
             raise ValueError('Invalid storage configuration fields')
         self.user = config['user']
-        self.password = config['password']
+        self.password = self._resolve_password(config)
         self.port = config['port']
         self.share = config['share']
         self.directory = config['directory']
@@ -60,10 +64,11 @@ class ManagedStorage:
             raise ValueError('Invalid dedicated SMB port')
         # directory 是 DFS 里的虚拟前缀（固定 'backups'），允许与磁盘 localRoot 名不同，
         # 这样磁盘上可以去掉一层 backups 目录、仍保持手机侧路径 /XiaomiStorage/backups 不变。
-        # 共享名必须是系统在 fnOS「共享设置」里维护的那个（[hyper]）。
-        # share_service 每次重建 <uid>.share.conf 都会生成它并保留，手工造的
-        # [XiaomiStorage] 每次都被抹掉（2026-12-26 11:17 实测 1→0），所以不能写死老名字；
-        # 保留 XiaomiStorage 只为兼容老配置，升级瞬间不至于起不来。
+        # 共享名固定 XiaomiStorage（小米生态按名字接入，手机端只认这个名）。
+        # 2026-12-26 起段不再写进 <uid>.share.conf（share_service 每次重建都会抹掉，
+        # 实测 1→0），改由 cmd/smb_setup.sh 在 smb.custom.conf 里 include 应用自己维护的
+        # smb-xiaomi.conf → shares/%Y.conf；运行时由 users_map.sync_share 按用户生成。
+        # 'hyper' 只作为老配置兼容值保留，升级瞬间不至于起不来。
         if (self.share not in ('hyper', 'XiaomiStorage') or
                 not re.fullmatch(r'[A-Za-z0-9_.-]+', self.directory)):
             raise ValueError('Invalid dedicated storage root')
@@ -109,6 +114,35 @@ class ManagedStorage:
                 if status in statuses:
                     raise ValueError(reason)
             raise ValueError('Dedicated SMB endpoint is unavailable')
+
+    @staticmethod
+    def _resolve_password(config):
+        """SMB 密码只认 users/<uid>/profile.json；兼容老配置里的内联 password。
+
+        2026-12-27：密码不再落进 lyra-storage.json，配置里只放 smbProfile 路径，
+        由这里读 profile 的 smb.password；用户/密码不一致就拒绝启动。
+        """
+        profile_path = config.get('smbProfile')
+        if profile_path:
+            if (not isinstance(profile_path, str) or not profile_path.startswith('/')
+                    or any(c in profile_path for c in '\r\n\0')):
+                raise ValueError('Invalid SMB credential profile')
+            path = Path(profile_path)
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('Invalid SMB credential profile')
+            try:
+                profile = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                raise ValueError('Invalid SMB credential profile')
+            smb = profile.get('smb') if isinstance(profile, dict) else None
+            if not isinstance(smb, dict) or smb.get('user') != config.get('user'):
+                raise ValueError('Invalid SMB credential profile')
+            password = smb.get('password')
+        else:
+            password = config.get('password')
+        if not isinstance(password, str) or not password or any(c in password for c in '\r\n\0'):
+            raise ValueError('Invalid dedicated storage account')
+        return password
 
     def device_root(self, device_id, market_name=None):
         if not isinstance(device_id, str) or not DEVICE_ID.fullmatch(device_id):

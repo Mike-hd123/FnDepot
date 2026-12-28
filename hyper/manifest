@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.0：界面精简（说明文字只留给人看的一句，实现细节转注释，移除「开始使用」引导卡）；功能开关联动侧边栏入口，设备控制开关加「启动中」；文件服务设置合并保存；备份目录不再出现在软链接列表；新增 AI 接口（MCP）——设置页开关 + 秘钥（秘钥等同管理员全部权限，服务只监听 127.0.0.1）；定时维护开关点一下立即生效
+changelog                  = 优化界面，支持多用户(系统级)，程序由ai生成

@@ -146,7 +146,11 @@ def _api(path, method="GET", body=None, uid=None, timeout=45):
 
 def _uid_arg(args):
     """工具参数里的可选 uid（默认本机所有者 1000）。"""
-    return str(args.get("uid") or "").strip() or DEFAULT_UID
+    # 只认纯数字：uid 会被拼进 X-Trim-Userid 头，脏值至少别带着换行/路径字符往下走
+    uid = str(args.get("uid") or "").strip()
+    if not uid.isdigit():
+        return DEFAULT_UID
+    return uid
 
 
 # ── 工具实现 ────────────────────────────────────────────────────────

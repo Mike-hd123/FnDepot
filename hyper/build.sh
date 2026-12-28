@@ -123,10 +123,11 @@ rm -f "$STAGING/wizard/install"
 mkdir -p "$STAGING/app/tools"
 for f in tools/lyra-*.sh tools/lyra-*.py tools/mdns-verify.py \
          tools/miplay-advert.sh tools/miplay-advert-meopro1.py \
-         tools/migrate-pengpai-data.sh tools/relay-probe.sh; do
+         tools/migrate-pengpai-data.sh tools/migrate-v2.py tools/relay-probe.sh; do
   [ -f "$f" ] && cp -a "$f" "$STAGING/app/tools/"
 done
-chmod +x "$STAGING/app/tools"/*.sh 2>/dev/null || true
+chmod +x "$STAGING/app/tools"/* 2>/dev/null || true
+chmod -R a+rX "$STAGING/app/tools" 2>/dev/null || true
 find "$STAGING/app/tools" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 echo "   app/tools/: $(ls "$STAGING/app/tools" | wc -l) 个文件"
 

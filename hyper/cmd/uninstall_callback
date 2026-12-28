@@ -62,6 +62,19 @@ if [ "$ACCOUNT" = "purge" ]; then
             rm -f "${ACCT_DIR}/${fn}" && echo "  已删除登录凭据 ${fn}"
         fi
     done
+    # 副账号同样要清（2026-12-28 修 P1#11）：以前只删主账号那三个文件，
+    # 副账号的 accounts/<uid>/ 会话、identity 与归档会话会留给下一次安装。
+    if [ -d "${ACCT_DIR}/accounts" ]; then
+        rm -rf "${ACCT_DIR}/accounts" && echo "  已删除副账号会话目录 hc-data/.../accounts"
+    fi
+    for _d in "${TRIM_PKGVAR}/accounts" "${TRIM_PKGVAR}/backup-accounts"; do
+        if [ -d "${_d}" ]; then
+            rm -rf "${_d}" && echo "  已删除 ${_d##*/}"
+        fi
+    done
+    if [ -f "${TRIM_PKGVAR}/backup-accounts.json" ]; then
+        rm -f "${TRIM_PKGVAR}/backup-accounts.json" && echo "  已删除 backup-accounts.json"
+    fi
 else
     echo "保留小米账号登录态与云端注册（重装后手机仍把本机当作同一台设备）"
 fi

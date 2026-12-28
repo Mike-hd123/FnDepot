@@ -78,15 +78,9 @@ def _read_json(path):
 
 
 def _write_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)          # 含小米账号标识，别给别人读
-    except OSError:
-        pass
+    # 含小米账号标识，别给别人读：0o600；临时文件唯一名，防并发写互相覆盖（P1#9）
+    paths.atomic_write_text(
+        path, json.dumps(data, ensure_ascii=False, indent=2), 0o600)
 
 
 # ---------------- 映射表 ----------------
@@ -630,6 +624,7 @@ def view(uid=None):
     for key, row in sorted(users.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 0):
         xi = row.get("xiaomi") if isinstance(row.get("xiaomi"), dict) else {}
         share = hyper_share(key)
+        folders = _folders_of(row)
         out.append({
             "uid": key,
             "username": row.get("username", ""),
@@ -639,8 +634,10 @@ def view(uid=None):
             # share 为 None 表示管理员还没给这个用户配 SMB，此时不能下发凭据
             "share": share,
             "smbReady": bool((row.get("smb") or {}).get("user")),
-            "dataRoot": str(row.get("dataRoot") or ""),
-            "folders": _folders_of(row),
+            # dataRoot 只作兼容别名：新布局不再落盘这个字段，取文件管理列表第一项。
+            # 之前直接读 row["dataRoot"] 会恒为空，界面「数据根目录」输入框跟着空白（P1#10）。
+            "dataRoot": folders[0] if folders else "",
+            "folders": folders,
         })
     return out
 
@@ -776,11 +773,7 @@ def sync_share(uid):
         os.makedirs(SHARES_DIR, exist_ok=True)
         body = SHARE_BODY.format(share=HYPER_SHARE, path=path, user=user,
                                  uid=uid, force_user=_force_user())
-        tmp = target + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
+        paths.atomic_write_text(target, body, 0o600)
     except OSError as exc:
         return False, "写共享段失败：%s" % exc
     return True, ""
@@ -829,11 +822,7 @@ def ensure_include():
     body = INCLUDE_BODY.format(shares=SHARES_DIR)
     try:
         os.makedirs(VAR_DIR, exist_ok=True)
-        tmp = INCLUDE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, INCLUDE_FILE)
+        paths.atomic_write_text(INCLUDE_FILE, body, 0o600)
     except OSError as exc:
         return False, "写 %s 失败：%s" % (INCLUDE_FILE, exc)
     return True, "已写入 include 行"
