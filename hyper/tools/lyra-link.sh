@@ -56,13 +56,11 @@ printf '%s\n' "$AUTH" | tr ':' '\n' | while IFS= read -r src; do
     [ -z "$src" ] && continue
     src="${src%/}"
     [ -d "$src" ] || continue
-    # 排除备份根（账号目录 / localRoot / 上级）及其祖先/子孙，防止投影循环
+    # 排除备份根（账号目录 / localRoot）及其祖先/子孙，防止投影循环；
+    # 但备份根父目录下的兄弟目录（如 /vol2/1000/download）是正常授权目录，不能一并排除
     skip=0
-    for base in "$ROOT" "$(dirname "$ROOT")" "$(dirname "$(dirname "$ROOT")")"; do
-        [ -n "$base" ] || continue
-        case "$src" in "$base"|"$base"/*) skip=1; break ;; esac
-        case "$base/" in "$src"/*) skip=1; break ;; esac
-    done
+    case "$src" in "$ROOT"|"$ROOT"/*) skip=1 ;; esac
+    case "$ROOT" in "$src"|"$src"/*) skip=1 ;; esac
     [ "$skip" = 1 ] && continue
     name="$(basename "$src")"
     for dev in "$DEVICES"/*/; do

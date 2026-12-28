@@ -223,8 +223,12 @@ class ManagedStorage:
             return cached
         roots = []
         raw = os.environ.get('TRIM_DATA_ACCESSIBLE_PATHS') or ''
-        # 备份根（账号目录 / localRoot 及其祖先）不算授权投影目录，防止循环
-        excluded = [self.root.resolve(), self.root.parent.resolve()]  # localRoot 与账号目录
+        # 备份根（localRoot / 账号目录）及其祖先、子孙不算授权投影目录，防止循环。
+        # 注意不能把「备份根父目录下的兄弟目录」一并排除：localRoot 常是
+        # /vol2/1000/hyper，父目录 /vol2/1000 下的 /vol2/1000/download、
+        # /vol2/1000/videos 才是要投影的授权目录（2026-12-28 修：之前把它们也排除了，
+        # 导致手机端经投影软链删除文件报 Storage symlink escape / -32603）。
+        root = self.root.resolve()
         for item in raw.split(os.pathsep):
             item = item.strip()
             if not item:
@@ -234,7 +238,7 @@ class ManagedStorage:
                 if not path.is_dir():
                     continue
                 real = path.resolve()
-                if any(real == e or real.is_relative_to(e) or e.is_relative_to(real) for e in excluded):
+                if real == root or real.is_relative_to(root) or root.is_relative_to(real):
                     continue
                 roots.append(real)
             except OSError:
