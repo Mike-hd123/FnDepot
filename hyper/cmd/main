@@ -338,7 +338,7 @@ stop_lyra() {
 normalize_storage_port() {
   local cfg="${VAR_DIR}/lyra-storage.json"
   [ -f "$cfg" ] || return 0
-  "$PYTHON_BIN" - "$cfg" <<'PY' 2>/dev/null
+  "$PYTHON_BIN" - "$cfg" <<'PY'
 import json, os, socket, sys
 path = sys.argv[1]
 
