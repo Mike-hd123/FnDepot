@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backup_info
 import backup_reception
 import mcp_service
+import paths
 import trim_api
 import users_map
 
@@ -1563,22 +1564,19 @@ def account_poll(sid, gw=None):
             start_speaker_stream()
         mc_ok, mc_warning = publish_miconnect_storage()
         snap, snap_warn = snapshot_account_session()   # 留档本账号会话，供多账号验证
-        # 存储绑定以身份目录 account_uid 为准；登录后顺手对齐一次，
-        # 免得备份目录和身份不属于同一账号（DFS 会直接拒掉文件服务）。
-        try:
-            sync_storage_to_identity()
-        except Exception:
-            pass
         with ACCOUNT_LOCK:
             ACCOUNT_SESSIONS.pop(sid, None)
-        # 账号 ↔ fnOS 用户绑定：首次登录自动建，已绑别的账号直接拒（防止一个系统用户串两个小米账号）
+        # 账号 ↔ fnOS 用户绑定：首次登录自动建，已绑别的账号直接拒（防止一个系统用户串两个小米账号）。
+        # 全新安装时 lyra-storage.json 还不存在，不能再拿 _storage_account_key() 当 key 来源，
+        # 否则绑定被整段跳过 → 界面一直报「没和当前飞牛账号绑定」（2026-12-28 P0）。
+        xuid = str(cred.get("userId") or "")
+        key = _storage_account_key() or (_backup_account_key(xuid) if xuid else "")
+        uid = str((gw or {}).get("uid") or "")
         bind_error = ""
         try:
-            key = _storage_account_key()
-            uid = str((gw or {}).get("uid") or "")
             if key and uid:
                 ok, reason = users_map.bind(uid, (gw or {}).get("name", ""), key,
-                                           user_id=_account_key_userid(key))
+                                           user_id=xuid)
                 if not ok:
                     bind_error = reason
                 else:
@@ -1586,8 +1584,20 @@ def account_poll(sid, gw=None):
                     users_map.import_legacy_storage(os.path.join(VAR_DIR, "lyra-storage.json"))
                     # 该用户的 [XiaomiStorage] 段按最新配置重写（没配数据根就不提供共享）
                     users_map.sync_share(uid)
+                    # 新装首次登录：lyra-storage.json 还没有，先按刚建好的绑定初始化，
+                    # 再让 sync_storage_to_identity 对齐（两者互相依赖会死锁）。
+                    iok, imsg = _ensure_storage_config(uid, xuid)
+                    if not iok:
+                        bind_error = imsg
         except Exception as exc:
             bind_error = "绑定失败：%s" % exc
+        # 存储绑定以身份目录 account_uid 为准；登录后顺手对齐一次，
+        # 免得备份目录和身份不属于同一账号（DFS 会直接拒掉文件服务）。
+        if not bind_error:
+            try:
+                sync_storage_to_identity()
+            except Exception:
+                pass
         if bind_error:
             return {
                 "state": "confirmed",
@@ -2099,6 +2109,62 @@ def sync_storage_to_identity(force_write=False):
     return True, folder
 
 
+def _ensure_storage_config(uid, xuid):
+    """全新安装首次登录：lyra-storage.json 缺失时按当前绑定初始化。
+
+    2026-12-28 P0：以前登录绑定读 lyra-storage.json 的 accountKey，而该文件又只能由
+    已绑定的 sync_storage_to_identity 生成，新装扫码成功却既没绑定也没配置，
+    开关文件共享一直报「缺少 lyra-storage.json」。这里打破循环依赖：
+      · 已有 SMB 凭据 → 直接按 users/<uid>/profile.json 生成（密码只留 profile）
+      · 还没填 SMB 密码 → 调 lyra-storage-init.py 生成临时专用账号，
+        等用户在「我的 SMB 密码」填过再由 sync_storage_to_identity(force_write=True) 对齐
+    """
+    path = os.path.join(VAR_DIR, "lyra-storage.json")
+    if os.path.isfile(path) or not xuid:
+        return True, ""
+    uid = str(uid or "")
+    root = users_map.data_root(uid)
+    if not root:
+        for item in (os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or "").split(os.pathsep):
+            if item.strip() and os.path.isdir(item.strip()):
+                root = item.strip()
+                break
+    if not root:
+        root = HYPER_CONTAINER
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError:
+        pass
+    smb_cfg = users_map.smb(uid)
+    if smb_cfg and smb_cfg.get("user") and smb_cfg.get("password"):
+        cfg = {
+            "user": smb_cfg["user"],
+            "port": 1445,
+            "share": users_map.HYPER_SHARE,
+            "directory": "backups",
+            "localRoot": root,
+            "accountKey": _backup_account_key(xuid),
+            "enabled": True,
+            "smbProfile": os.path.join(VAR_DIR, "users", uid, "profile.json"),
+        }
+        try:
+            paths.atomic_write_text(path, json.dumps(cfg, ensure_ascii=False, indent=2), 0o600)
+        except OSError as exc:
+            return False, "写入存储配置失败：%s" % exc
+        return True, ""
+    script = os.path.join(APP_DIR, "tools", "lyra-storage-init.py")
+    if not os.path.isfile(script):
+        return False, "缺少 lyra-storage-init.py，无法初始化存储配置"
+    try:
+        subprocess.check_output(
+            [sys.executable, script, "--storage-json", path,
+             "--local-root", root, "--uid", str(xuid)],
+            stderr=subprocess.STDOUT, timeout=15)
+        return True, ""
+    except Exception as exc:
+        return False, "初始化 lyra-storage.json 失败：%s" % exc
+
+
 def _pid_alive(path):
     """pidfile 存活判定（含 /proc cmdline 兜底，防 PID 复用误判）。"""
     try:
@@ -2556,11 +2622,16 @@ def read_fs_broadcast_enabled():
         return False
 
 
-def save_fs_broadcast(enabled):
+def save_fs_broadcast(enabled, uid=None):
     """开关本应用的文件共享广播：关掉后 DFS 不 ready，手机文件管理器不再列出本机。"""
     cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
     if not os.path.isfile(cfg_path):
-        return False, "缺少 lyra-storage.json，请先完成小米账号登录"
+        # 老安装或扫码前先点了开关：能按当前绑定补出来就顺手补，别让人卡在死循环里
+        xuid = _user_account_uid(uid) if uid else ""
+        if xuid and _ensure_storage_config(uid, xuid)[0]:
+            pass
+        else:
+            return False, "缺少 lyra-storage.json，请先完成小米账号登录"
     try:
         with open(cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -2577,7 +2648,7 @@ def save_fs_broadcast(enabled):
                   else "文件共享已关闭：手机文件管理器与备份都不再列出本机")
 
 
-def save_backup_root(new_path):
+def save_backup_root(new_path, uid=None):
     """把备份根目录写进 lyra-storage.json（localRoot/directory），影子目录随之迁移。"""
     new_path = (new_path or "").strip().rstrip("/")
     if not new_path.startswith("/") or not re.match(r"^/\S+$", new_path):
@@ -2593,7 +2664,11 @@ def save_backup_root(new_path):
         return False, "备份根目录不可写：%s" % e
     cfg_path = os.path.join(VAR_DIR, "lyra-storage.json")
     if not os.path.isfile(cfg_path):
-        return False, "缺少 lyra-storage.json，请先完成小米账号登录"
+        xuid = _user_account_uid(uid) if uid else ""
+        if xuid and _ensure_storage_config(uid, xuid)[0]:
+            pass
+        else:
+            return False, "缺少 lyra-storage.json，请先完成小米账号登录"
     try:
         with open(cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -5151,7 +5226,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(res, 200 if res.get("ok") else 400)
         if p == FS_BROADCAST_SETTING:
             data = self._body_json()
-            ok, msg = save_fs_broadcast(bool(data.get("enabled")))
+            ok, msg = save_fs_broadcast(bool(data.get("enabled")), self._scope_uid())
             if not ok:
                 return self._json({"ok": False, "error": msg}, 400)
             return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg})
@@ -5184,7 +5259,7 @@ class Handler(BaseHTTPRequestHandler):
                                "message": "已生成新秘钥，旧的立即失效"})
         if p == BACKUP_ROOT_SETTING:
             data = self._body_json()
-            ok, err = save_backup_root(str(data.get("path") or ""))
+            ok, err = save_backup_root(str(data.get("path") or ""), self._scope_uid())
             if not ok:
                 return self._json({"ok": False, "error": err}, 400)
             return self._json({"ok": True, "path": str(data.get("path") or "").strip(),
