@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 新增监控管理：小米摄像头拉流录像与存储（目录授权、多镜头、循环天数与清晰度设置，仅管理员可改）
+changelog                  = 1.4.1：支持多用户（系统级）；界面精简与交互优化；权限管理（仅管理员可修改，普通用户只读）；新增监控管理（小米摄像头拉流录像与存储、目录授权、多镜头、循环天数与清晰度设置）
