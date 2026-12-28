@@ -1,6 +1,7 @@
-/* ── 监控配置（2026-12-28）─────────────────────────────────────────────
-   真实后端：配置存服务端（按 fnOS 用户），go2rtc 拉流 + ffmpeg 分段录制由
-   tools/lyra-camera-agent.py 执行；本页只负责读写配置、展示状态与录像。
+/* ── 监控管理（2026-12-28 重做）────────────────────────────────────────
+   配置存服务端（按 fnOS 用户各一份），go2rtc 拉流 + ffmpeg 分段录制由
+   tools/lyra-camera-agent.py 执行；本页负责读写配置、展示状态与录像。
+   存储根由宿主「选择目录并授权」写入，不再手填路径。
    ─ 模块作用域独立，DOM 工具与 app.js 里的同名函数互不干扰。 */
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
@@ -40,488 +41,594 @@ function uiConfirm(opt) {
   return Promise.resolve(false);
 }
 
-const CAM_DAYS_MIN = 1;
-const CAM_DAYS_MAX = 365;
 const CAM_MAX_CAMERAS = 24;
-const CAM_QUOTA_MAX_GB = 1000000;
-const CAM_QUALITIES = {
-  'smooth': { label: '流畅', mbps: 0.5 },
-  'hd':     { label: '高清', mbps: 2 },
-  'ultra':  { label: '超清', mbps: 4 },
-  '2k':     { label: '2K',   mbps: 4 },
-  '4k':     { label: '4K',   mbps: 8 },
-};
-const CAM_QUALITY_KEYS = Object.keys(CAM_QUALITIES);
+const CAM_MAX_LENSES = 4;   // 与后端 camera_store.MAX_LENSES 对齐
+const CAM_QUALITY_MBPS = { original: 6, '1080p': 4, '720p': 2, '480p': 0.8 };
 
-let cameraState = { storageRoot: '', cameras: [], xiaomiAccounts: [], status: {} };
+let cameraState = { storageRoot: '', cameras: [], xiaomiAccounts: [], status: {}, days: 7, quality: 'original', dayOptions: [1, 3, 5, 7, 30], qualities: [], canEdit: false };
+const CAM_READONLY_TIP = '仅管理员可修改监控配置，当前为只读';
+
+function camCanEdit() { return cameraState.canEdit === true; }
 let camDraft = null;
 let camEditingId = '';
 let camLastFocus = null;
-let camFilter = 'all';
 let camLoaded = false;
 let camPollTimer = null;
+let camXiaomi = { accounts: [], homes: [], loaded: false, error: '' };
+let camSaving = false;
 
-/* ── 接口 ─────────────────────────────────────────────────────────────── */
+// 统一网关挂在 /app/mike-hyper/ 下，接口与文件 URL 都要补前缀（与 app.js 的 API_BASE 同口径）
+const CAM_API_BASE = location.pathname.startsWith('/app/mike-hyper') ? '/app/mike-hyper' : '';
+
 async function camApi(path, opts) {
-  const init = Object.assign({ credentials: 'same-origin', headers: { 'Content-Type': 'application/json' } }, opts || {});
-  const res = await fetch(path, init);
-  let data = null;
-  try { data = await res.json(); } catch (_) { data = null; }
-  if (!res.ok || (data && data.ok === false)) {
-    throw new Error((data && data.error) || ('请求失败（HTTP ' + res.status + '）'));
-  }
-  return data || {};
+  const r = await fetch(CAM_API_BASE + path, Object.assign({ credentials: 'same-origin' }, opts || {}));
+  let j = null;
+  try { j = await r.json(); } catch (e) { j = null; }
+  if (!j) throw new Error('服务端返回异常（HTTP ' + r.status + '）');
+  return j;
 }
 
 function camApply(d) {
   if (!d) return;
-  cameraState = {
-    storageRoot: d.storageRoot || '',
-    cameras: d.cameras || [],
-    xiaomiAccounts: d.xiaomiAccounts || [],
-    status: d.status || {},
-  };
-  camLoaded = true;
+  if (Array.isArray(d.cameras)) cameraState.cameras = d.cameras;
+  if (d.storageRoot != null) cameraState.storageRoot = d.storageRoot;
+  if (d.days != null) cameraState.days = d.days;
+  if (d.quality != null) cameraState.quality = d.quality;
+  if (Array.isArray(d.dayOptions) && d.dayOptions.length) cameraState.dayOptions = d.dayOptions;
+  if (Array.isArray(d.qualities)) cameraState.qualities = d.qualities;
+  if (Array.isArray(d.xiaomiAccounts)) cameraState.xiaomiAccounts = d.xiaomiAccounts;
+  if (d.status) cameraState.status = d.status;
+  if (d.canEdit != null) cameraState.canEdit = !!d.canEdit;
 }
 
 async function camLoad(force) {
+  if (camSaving && !force) return;
   try {
-    camApply(await camApi('/api/camera'));
+    const d = await camApi('/api/camera');
+    if (!d || !d.ok) { toast((d && d.error) || '读取监控配置失败', true); return; }
+    camApply(d);
+    camLoaded = true;
     camRender();
-    camRenderAccount();
+    camRenderSettings();
     camLoadRecordings();
   } catch (e) {
-    if (force) toast('读取监控配置失败：' + e.message, true);
+    toast('读取监控配置失败：' + e.message, true);
   }
 }
 
-/* ── 估算：Mbps × 1,000,000 × 86400 ÷ 8 × 天数（bytes）；仅计启用镜头 ── */
-function camLensBytes(l) {
-  const q = CAM_QUALITIES[l.quality];
-  if (!q || !Number.isFinite(Number(l.days))) return 0;
-  return q.mbps * 1000000 * 86400 / 8 * Number(l.days);
+function camLensList(c) { return (c && c.lenses) || []; }
+
+function camDaysValue(c) { return c && c.days ? c.days : cameraState.days; }
+function camQualityValue(c) { return (c && c.quality) || cameraState.quality || 'original'; }
+
+function camLensBytes(l, c) {
+  const days = (l && l.days) || (c && c.days) || cameraState.days || 7;
+  const q = (l && l.quality) || (c && c.quality) || cameraState.quality || 'original';
+  const mbps = CAM_QUALITY_MBPS[q] || 6;
+  return mbps * 1e6 / 8 * 86400 * days;
 }
+
 function camCamBytes(c) {
-  if (!c || c.enabled === false) return 0;
-  return c.lenses.reduce((s, l) => s + (l.enabled ? camLensBytes(l) : 0), 0);
+  return camLensList(c).reduce((s, l) => s + (l.enabled === false ? 0 : camLensBytes(l, c)), 0);
 }
 function camTotalBytes(state) {
-  const st = state || cameraState;
-  return (st.cameras || []).reduce((s, c) => s + camCamBytes(c), 0);
+  return (state.cameras || []).reduce((s, c) => s + (c.enabled === false ? 0 : camCamBytes(c)), 0);
 }
 function camEstText(bytes) { return Number(bytes) > 0 ? '≈ ' + fmtSize(bytes) : '—'; }
 
-/* ── 状态文案 ─────────────────────────────────────────────────────────── */
 function camLensStatusText(l) {
-  if (!l.enabled) return '已关闭';
-  const s = l.status || {};
-  if (!l.source) return '未填视频源';
-  if (s.recording) return '录制中';
-  if (s.stopped) return '达上限停止';
-  if (s.error) return '异常';
-  if (s.streamReady) return '拉流中';
+  if (l.status && l.status.recording) return '录制中';
+  if (l.status && l.status.stopped) return '已达上限停录';
+  if (l.status && l.status.error) return '异常';
+  if (l.status && l.status.streamReady) return '已连流';
   return '等待中';
 }
-function camLensStatusTitle(l) {
-  const s = l.status || {};
-  return [l.source ? '' : '没有填视频源', s.error || '', s.streamReady ? 'go2rtc 已出流' : '']
-    .filter(Boolean).join('；');
-}
 
-/* ── 卡片 ─────────────────────────────────────────────────────────────── */
 const CAM_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-  '<rect x="2.5" y="6.5" width="12.5" height="11" rx="2.5"></rect><path d="M15 10.4l5.2-2.7v8.6L15 13.6z"></path><circle cx="7.2" cy="12" r="1.5"></circle></svg>';
+  '<rect x="2" y="7" width="13" height="10" rx="2"/><path d="M15 11l7-3v8l-7-3z"/></svg>';
 
 function camCardHtml(c) {
-  const dual = c.lenses.length > 1;
-  const anyRec = c.lenses.some((l) => (l.status || {}).recording);
-  const withSource = c.lenses.filter((l) => l.source).length;
-  const lensRows = c.lenses.map((l) => {
-    const live = c.enabled && l.enabled;
-    const q = CAM_QUALITIES[l.quality] || CAM_QUALITIES.ultra;
+  const lenses = camLensList(c);
+  const rec = lenses.some((l) => l.status && l.status.recording);
+  const statusTxt = rec ? '录制中' : (c.enabled ? '未录制' : '已停用');
+  const lensHtml = lenses.map((l) => {
     const st = camLensStatusText(l);
-    const rec = (l.status || {}).recording;
-    return '<span class="cam-lens' + (live ? '' : ' off') + '">' +
-      '<span class="cam-lens-k">' + esc(l.name) + '</span>' +
-      '<span class="cam-lens-q">' + esc(q.label) + '</span>' +
-      '<span class="cam-lens-d">' + esc(l.days) + ' 天</span>' +
-      '<span class="cam-lens-s' + (rec ? ' on' : '') + '" title="' + esc(camLensStatusTitle(l)) + '">' + esc(st) + '</span></span>';
+    const on = c.enabled && l.enabled !== false;
+    const q = camQualityLabel((l.quality) || c.quality, c);
+    const d = (l.days || c.days || cameraState.days);
+    return '<div class="cam-lens' + (on ? '' : ' off') + '">' +
+      '<span class="cam-lens-k">' + esc(l.name || l.id) + '</span>' +
+      '<span class="cam-lens-q">' + esc(q) + '</span>' +
+      '<span class="cam-lens-d">' + esc(d + ' 天') + '</span>' +
+      '<span class="cam-lens-s' + (st === '录制中' ? ' on' : '') + '">' + esc(st) + '</span>' +
+    '</div>';
   }).join('');
-  const sum = c.enabled
-    ? '<span class="cam-sum">合计 ' + esc(camEstText(camCamBytes(c))) + ' · 估算值</span>'
-    : '<span class="cam-sum">已停用 · 不计入估算</span>';
-  const typeText = dual ? '双摄' : '单摄';
-  const recBadge = '<span class="cam-rec' + (anyRec ? '' : ' off') + '">' + (anyRec ? '录制中' : '未录制') + '</span>';
-  return '<div class="cam-card' + (c.enabled ? '' : ' is-off') + '" role="button" tabindex="0" data-cam="' + esc(c.id) + '"' +
-      ' aria-label="' + esc(c.name) + '，' + typeText + '，点开设置">' +
-    '<span class="cam-thumb">' + CAM_ICON + recBadge +
-      '<span class="cam-chip">' + typeText + '</span></span>' +
-    '<span class="cam-body"><span class="cam-name">' + esc(c.name) + '</span>' +
-      '<span class="cam-model">' + (c.enabled ? '已启用' : '已停用') + ' · 视频源 ' + withSource + '/' + c.lenses.length + '</span>' +
-      '<span class="cam-lens-list">' + lensRows + '</span>' + sum + '</span></div>';
+  return '<button type="button" class="cam-card' + (c.enabled ? '' : ' is-off') + '" data-cam="' + esc(c.id) + '">' +
+    '<span class="cam-thumb">' +
+      '<span class="cam-rec' + (rec ? '' : ' off') + '">' + esc(statusTxt) + '</span>' +
+      ((c.lenses || []).length > 1 ? '<span class="cam-chip">' + camLensCountLabel((c.lenses || []).length) + '</span>' : '') +
+      CAM_ICON +
+    '</span>' +
+    '<span class="cam-body">' +
+      '<span class="cam-name">' + esc(c.name) + '</span>' +
+      '<span class="cam-model">' + esc(c.model || (c.source ? '手动 RTSP' : '小米摄像头')) +
+        (c.homeName ? ' · ' + esc(c.homeName) : '') + '</span>' +
+      '<span class="cam-lens-list">' + lensHtml + '</span>' +
+      '<span class="cam-sum">' + esc('预计占用 ' + camEstText(camCamBytes(c))) + '</span>' +
+    '</span>' +
+  '</button>';
 }
 
-function camFilteredCameras() {
-  if (camFilter === 'single') return cameraState.cameras.filter((c) => c.lenses.length === 1);
-  if (camFilter === 'dual') return cameraState.cameras.filter((c) => c.lenses.length === 2);
-  return cameraState.cameras;
+function camQualityLabel(q) {
+  const g = q || cameraState.quality || 'original';
+  return (cameraState.qualities.find((x) => x.key === g) || {}).label || g;
 }
 
 function camRender() {
   const box = document.getElementById('camCards');
   if (!box) return;
-  const all = cameraState.cameras;
-  const list = camFilteredCameras();
-  box.innerHTML = list.length
-    ? list.map(camCardHtml).join('')
-    : emptyState(all.length
-        ? { icon: '◉', text: '没有匹配的摄像头', sub: '当前筛选下没有' + (camFilter === 'dual' ? '双摄' : '单摄') + '摄像头，可切到「全部」查看。' }
-        : { icon: '◉', text: '还没有摄像头', sub: '点上方「+ 添加摄像头」新建一条配置；填好视频源并启用后，后台会开始拉流录制。' });
-  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
-  const on = all.filter((c) => c.enabled).length;
-  const dual = all.filter((c) => c.lenses.length > 1).length;
-  set('camCount', String(all.length));
-  set('camStatCams', all.length + ' 台');
-  set('camStatOn', on + ' 台');
-  set('camStatDual', dual + ' 台（单摄 ' + (all.length - dual) + ' 台）');
+  const cams = cameraState.cameras || [];
+  const on = cams.filter((c) => c.enabled !== false).length;
+  const dual = cams.filter((c) => c.dual).length;
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  set('camCount', String(cams.length));
+  set('camStatCams', String(cams.length));
+  set('camStatOn', String(on));
+  set('camStatDual', String(dual));
   set('camStatEst', camEstText(camTotalBytes(cameraState)));
-  const rootEl = document.getElementById('camStorageRoot');
-  if (rootEl && document.activeElement !== rootEl) rootEl.value = cameraState.storageRoot || '';
-  document.querySelectorAll('#camera .cam-filter [data-filter]').forEach((b) => {
-    const f = b.dataset.filter;
-    b.classList.toggle('active', f === camFilter);
-    b.setAttribute('aria-selected', f === camFilter ? 'true' : 'false');
-    const n = document.getElementById('camF' + f.charAt(0).toUpperCase() + f.slice(1));
-    if (n) n.textContent = String(f === 'single' ? all.filter((c) => c.lenses.length === 1).length
-      : f === 'dual' ? dual : all.length);
+  const root = document.getElementById('camRootPath');
+  if (root) root.textContent = cameraState.storageRoot || '未设置';
+  box.innerHTML = cams.length
+    ? cams.map(camCardHtml).join('')
+    : emptyState({ icon: '◉', text: '还没有添加摄像头',
+        sub: camCanEdit() ? '点「+ 添加摄像头」，从已登录的小米账号里选择家庭和摄像头。' : CAM_READONLY_TIP });
+  const add = document.getElementById('camAdd');
+  if (add) add.classList.toggle('hidden', !camCanEdit());
+  const pick = document.getElementById('camPickRoot');
+  if (pick) pick.classList.toggle('hidden', !camCanEdit());
+  ['camDays', 'camQuality'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !camCanEdit();
   });
-  const st = cameraState.status || {};
-  const hint = document.getElementById('camStorageHint');
-  if (hint) {
-    const disk = st.disk || {};
-    hint.textContent = st.go2rtcRunning
-      ? ('go2rtc 运行中 · 剩余 ' + fmtSize(disk.free || 0))
-      : (camLoaded ? 'go2rtc 未运行（看 camera.log）' : '');
+  const tip = document.getElementById('camReadOnlyTip');
+  if (tip) tip.classList.toggle('hidden', camCanEdit());
+}
+
+/* ── 存储与录像设置（天数 / 清晰度）────────────────────────────────── */
+function camRenderSettings() {
+  const daysSel = document.getElementById('camDays');
+  const qSel = document.getElementById('camQuality');
+  if (daysSel) {
+    const opts = cameraState.dayOptions || [1, 3, 5, 7, 30];
+    daysSel.innerHTML = opts.map((d) => '<option value="' + d + '">' + d + ' 天</option>').join('');
+    daysSel.value = String(cameraState.days || 7);
+  }
+  if (qSel) {
+    const qs = cameraState.qualities || [];
+    qSel.innerHTML = qs.map((q) => '<option value="' + esc(q.key) + '">' + esc(q.label) + '</option>').join('');
+    qSel.value = cameraState.quality || 'original';
   }
 }
 
-function loadCameraPage() {
-  camLoad(true);
-  if (!camPollTimer) {
-    camPollTimer = setInterval(() => {
-      const sec = document.getElementById('camera');
-      if (!sec || !sec.classList.contains('active')) return;
-      if (document.querySelector('.cam-backdrop:not([hidden])')) return;
-      camLoad(false);
-    }, 10000);
+async function camSaveSettings(patch) {
+  if (!camCanEdit()) { toast(CAM_READONLY_TIP, true); return; }
+  camSaving = true;
+  try {
+    const d = await camApi('/api/camera/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
+    });
+    if (!d.ok) { toast(d.error || '保存设置失败', true); return; }
+    camApply(d);
+    camRender();
+    camRenderSettings();
+    toast('已保存');
+  } catch (e) {
+    toast('保存设置失败：' + e.message, true);
+  } finally {
+    camSaving = false;
   }
 }
 
-/* ── 抽屉：新增 / 编辑同一套表单 ───────────────────────────────────── */
-function camFind(id) { return cameraState.cameras.find((c) => c.id === id); }
-function camNewLens(slot) {
-  return slot === 0
-    ? { id: 'main', name: '镜头 1', quality: 'ultra', days: 30, path: '', enabled: true, quotaGB: 0, onLimit: 'overwrite', source: '' }
-    : { id: 'wide', name: '广角', quality: '2k', days: 30, path: '', enabled: true, quotaGB: 0, onLimit: 'overwrite', source: '' };
+/* ── 存储根：选择目录并授权（授权成功即生效）───────────────────────── */
+async function camPickRoot() {
+  if (!camCanEdit()) { toast(CAM_READONLY_TIP, true); return; }
+  const btn = document.getElementById('camPickRoot');
+  if (!window.__mh || typeof window.__mh.pickDir !== 'function') {
+    toast('当前环境不支持目录授权，请从飞牛桌面打开澎湃互联', true);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const path = await window.__mh.pickDir('选择监控存储目录并授权给澎湃互联');
+    if (!path) { toast('已取消选择'); return; }
+    const d = await camApi('/api/camera/storage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: path }),
+    });
+    if (!d.ok) { toast(d.error || '保存存储目录失败', true); return; }
+    camApply(d);
+    camRender();
+    toast('存储目录已授权并生效');
+  } catch (e) {
+    toast('选择目录失败：' + (e && e.message ? e.message : e), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
+
+/* ── 小米账号 / 家庭 / 摄像头三级加载 ───────────────────────────────── */
+async function camLoadXiaomi(accountId) {
+  try {
+    const d = await camApi('/api/camera/xiaomi' + (accountId ? '?account=' + encodeURIComponent(accountId) : ''));
+    if (!d.ok) {
+      camXiaomi = { accounts: (d.accounts || cameraState.xiaomiAccounts || []), homes: [], loaded: true, error: d.error || '加载失败' };
+      return d;
+    }
+    camXiaomi = { accounts: d.accounts || [], homes: d.homes || [], loaded: true, error: '' };
+    return d;
+  } catch (e) {
+    camXiaomi = { accounts: [], homes: [], loaded: true, error: e.message };
+    return { ok: false, error: e.message };
+  }
+}
+
+function camXiaomiAccounts() {
+  return (camXiaomi.accounts && camXiaomi.accounts.length)
+    ? camXiaomi.accounts
+    : (cameraState.xiaomiAccounts || []);
+}
+
+/* ── 摄像头抽屉 ─────────────────────────────────────────────────────── */
 function camNewDraft() {
-  return { id: '', name: '新摄像头', enabled: true, dual: false, lenses: [camNewLens(0)] };
+  return {
+    id: '', name: '', did: '', model: '', ip: '', accountId: '', region: 'cn',
+    homeId: '', homeName: '', roomName: '', source: '',
+    enabled: true, dual: false, quality: '', days: 0,
+    lenses: [{ name: '主摄', channel: '', enabled: true }],
+    mode: 'xiaomi',
+  };
 }
+
 function camOpenDrawer(id, opener) {
-  const c = id ? camFind(id) : null;
-  if (id && !c) return;
+  if (!id && !camCanEdit()) { toast(CAM_READONLY_TIP, true); return; }
+  const c = id ? cameraState.cameras.find((x) => x.id === id) : null;
+  camEditingId = c ? c.id : '';
+  camLastFocus = opener || null;
   if (c) {
-    camEditingId = id;
-    camDraft = JSON.parse(JSON.stringify(c));
+    camDraft = {
+      id: c.id, name: c.name || '', did: c.did || '', model: c.model || '', ip: c.ip || '',
+      accountId: c.accountId || '', region: c.region || 'cn',
+      homeId: c.homeId || '', homeName: c.homeName || '', roomName: c.roomName || '',
+      source: c.source || '', enabled: c.enabled !== false, dual: !!c.dual,
+      quality: c.quality || '', days: c.days || 0,
+      lenses: camLensList(c).map((l) => ({ name: l.name || '', channel: l.channel || '', enabled: l.enabled !== false })),
+      mode: c.source ? 'rtsp' : 'xiaomi',
+    };
   } else {
-    if (cameraState.cameras.length >= CAM_MAX_CAMERAS) { toast('最多添加 ' + CAM_MAX_CAMERAS + ' 台摄像头', true); return; }
-    camEditingId = '';
     camDraft = camNewDraft();
+    if (cameraState.cameras.length >= CAM_MAX_CAMERAS) { toast('最多添加 ' + CAM_MAX_CAMERAS + ' 台摄像头', true); return; }
   }
   const bd = document.getElementById('camBackdrop');
   if (!bd) return;
-  camLastFocus = opener || document.activeElement;
-  bd.innerHTML = camDrawerHtml();
   bd.hidden = false;
-  const closeBtn = document.getElementById('camDrawerClose');
-  if (closeBtn) closeBtn.focus();
+  bd.innerHTML = camDrawerHtml();
+  bd.classList.add('open');
+  camRenderLensBoxes();
+  if (!camCanEdit()) {
+    bd.querySelectorAll('input,select').forEach((el) => { el.disabled = true; });
+    ['camSave', 'camCancel', 'camLensAdd', 'camDelete'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.classList.add('hidden');
+    });
+    bd.querySelectorAll('[data-lens-del]').forEach((el) => el.classList.add('hidden'));
+    const hint = document.getElementById('camProbeHint');
+    if (hint) hint.textContent = CAM_READONLY_TIP;
+  }
+  const first = bd.querySelector('input,select,button');
+  if (first) first.focus();
+  if (camCanEdit() && !camEditingId && camDraft.mode === 'xiaomi') {
+    if (!camXiaomi.loaded) camLoadXiaomi(camDraft.accountId || '').then(() => camRefreshXiaomiSelects());
+    else camRefreshXiaomiSelects();
+  }
 }
 
-function camDraftRootPreview() {
-  const el = document.getElementById('camStorageRoot');
-  const v = el && el.value ? el.value.trim() : '';
-  return v || cameraState.storageRoot || '';
-}
-
-function camLensBoxHtml(l, i, count, camEnabled) {
-  const on = camEnabled && l.enabled;
-  const q = CAM_QUALITIES[l.quality] || CAM_QUALITIES.ultra;
-  const lensKey = i === 0 ? 'main' : 'wide';
-  return '<div class="cam-lens-box' + (on ? '' : ' is-off') + '" data-lens="' + lensKey + '" data-idx="' + i + '">' +
-    '<div class="cam-lens-head"><b>' + esc(l.name) + '</b>' +
-      '<span class="cam-tag">' + (count > 1 ? '镜头 ' + (i + 1) + ' · ' + (i === 0 ? '主摄' : '第二镜头') : '单摄') + '</span>' +
-      '<label class="switch cam-lens-on"><input type="checkbox" data-field="enabled"' + (l.enabled ? ' checked' : '') +
-        (camEnabled ? '' : ' disabled') + '><span></span><b class="cam-lens-state">' + (l.enabled ? '镜头已启用' : '镜头已关闭') + '</b></label>' +
-    '</div>' +
+function camLensBoxHtml(l, i, total) {
+  const multi = total > 1;
+  const fallback = i === 0 ? '主摄' : (i === 1 ? '广角' : '镜头' + (i + 1));
+  const del = multi && i > 0
+    ? '<button class="ghost cam-lens-del" type="button" data-lens-del="' + i + '">移除</button>' : '';
+  return '<div class="cam-lens-box">' +
+    '<div class="cam-lens-head"><b>镜头 ' + (i + 1) + '</b>' +
+      '<span class="cam-tag">' + (i === 0 ? '主摄' : '副摄') + '</span>' + del + '</div>' +
     '<div class="cam-fields">' +
-      '<label>镜头名称<input type="text" data-field="name" maxlength="30" value="' + esc(l.name) + '"' + (on ? '' : ' disabled') + ' autocomplete="off"></label>' +
-      '<label>清晰度<select data-field="quality"' + (on ? '' : ' disabled') + '>' +
-        CAM_QUALITY_KEYS.map((k) => '<option value="' + k + '"' + (k === l.quality ? ' selected' : '') + '>' + esc(CAM_QUALITIES[k].label) + '</option>').join('') +
-      '</select></label>' +
-      '<label>循环天数<div class="cam-days-wrap"><input type="number" data-field="days" min="' + CAM_DAYS_MIN + '" max="' + CAM_DAYS_MAX + '" step="1" value="' + esc(l.days) + '"' +
-        (on ? '' : ' disabled') + ' aria-label="循环天数"><span class="cam-unit">天（' + CAM_DAYS_MIN + '–' + CAM_DAYS_MAX + '）</span></div></label>' +
-      '<label class="cam-grow">存放子目录（可选）<input type="text" data-field="path" maxlength="160" value="' + esc(l.path) + '"' +
-        ' placeholder="留空 = 直接存在存储根目录下" autocomplete="off" spellcheck="false"' + (on ? '' : ' disabled') + '></label>' +
-    '</div>' +
-    '<div class="cam-fields">' +
-      '<label class="cam-grow">视频源<input type="text" data-field="source" maxlength="1024" value="' + esc(l.source || '') + '"' +
-        ' placeholder="rtsp://用户名:密码@192.168.3.50:554/stream1 或 xiaomi://…" autocomplete="off" spellcheck="false"' +
-        (on ? '' : ' disabled') + '></label>' +
-    '</div>' +
-    '<div class="cam-quota">' +
-      '<label>占用上限（可选）<span class="cam-quota-in"><input type="number" data-field="quotaGB" min="1" max="' + CAM_QUOTA_MAX_GB + '" step="1" value="' + (l.quotaGB > 0 ? esc(l.quotaGB) : '') + '"' +
-        ' placeholder="留空 = 不设上限" aria-label="占用上限 GB"' + (on ? '' : ' disabled') + '><span class="cam-unit">GB</span></span></label>' +
-      '<label>达到上限时<select data-field="onLimit"' + (on ? '' : ' disabled') + '>' +
-        '<option value="overwrite"' + (l.onLimit !== 'stop' ? ' selected' : '') + '>覆盖最早的旧录像</option>' +
-        '<option value="stop"' + (l.onLimit === 'stop' ? ' selected' : '') + '>停止录像</option>' +
-      '</select></label>' +
-      '<span class="cam-quota-note">由后台录制子服务每 30 秒执行一次</span>' +
-    '</div>' +
-    '<p class="cam-est">预计占用 <b>' + (on ? esc(camEstText(camLensBytes(l))) : '—') + '</b> ' +
-      '<span class="cam-est-sub">' + (on
-        ? '（按 ' + esc(q.mbps) + ' Mbps、24 小时连续录像、循环 ' + esc(l.days) + ' 天估算；实际以录像码率为准）'
-        : '（已关闭，不计入空间估算）') + '</span></p>' +
-    '<p class="note cam-est">最终存储位置：<code class="cam-code cam-lens-full">' + esc(camFinalPath(camDraftRootPreview(), l.path)) + '</code></p>' +
-  '</div>';
+      '<label>镜头名称<input type="text" data-lens-name="' + i + '" maxlength="30" value="' + esc(l.name || '') + '" placeholder="' + fallback + '"></label>' +
+      '<label>通道号（可留空）<input type="text" data-lens-channel="' + i + '" maxlength="8" value="' + esc(l.channel || '') + '" placeholder="' + (i === 0 ? '0' : String(i)) + '"></label>' +
+    '</div></div>';
 }
 
 function camDrawerHtml() {
   const c = camDraft;
-  const dual = c.lenses.length > 1;
+  const editing = !!camEditingId;
+  const accts = camXiaomiAccounts();
+  const acctOpts = accts.length
+    ? accts.map((a) => '<option value="' + esc(a.userId) + '">尾号 ' + esc(a.tail || String(a.userId).slice(-4)) + '</option>').join('')
+    : '<option value="">没有已登录的小米账号</option>';
+  const curQ = c.quality || '';
+  const curD = Number(c.days) || 0;
+  const qOpts = '<option value=""' + (curQ ? '' : ' selected') + '>跟随全局（' + esc(camQualityLabel(cameraState.quality)) + '）</option>' +
+    (cameraState.qualities || []).map((q) => '<option value="' + esc(q.key) + '"' + (q.key === curQ ? ' selected' : '') + '>' + esc(q.label) + '</option>').join('');
+  const dOpts = '<option value=""' + (curD ? '' : ' selected') + '>跟随全局（' + esc(cameraState.days) + ' 天）</option>' +
+    (cameraState.dayOptions || []).map((d) => '<option value="' + d + '"' + (d === curD ? ' selected' : '') + '>' + d + ' 天</option>').join('');
+  const info = editing
+    ? '<p class="note">' + esc((c.accountId ? '小米账号尾号 ' + String(c.accountId).slice(-4) + ' · ' : '') +
+        (c.homeName ? c.homeName + ' · ' : '') + (c.did ? 'did ' + c.did : '手动 RTSP')) + '</p>'
+    : '';
+  const pickers = editing ? info :
+    '<div class="cam-fields">' +
+      '<label>来源<select id="camMode">' +
+        '<option value="xiaomi">小米账号摄像头</option>' +
+        '<option value="rtsp">手动 RTSP</option>' +
+      '</select></label>' +
+    '</div>' +
+    '<div id="camXiaomiFields">' +
+      '<div class="cam-fields">' +
+        '<label>小米账号<select id="camAccount">' + acctOpts + '</select></label>' +
+        '<label>家庭<select id="camHome"><option value="">—</option></select></label>' +
+        '<label class="cam-grow">摄像头<select id="camDevice"><option value="">—</option></select></label>' +
+      '</div>' +
+      '<p class="note" id="camXiaomiHint"></p>' +
+      '<p class="note" id="camProbeHint"></p>' +
+    '</div>' +
+    '<div id="camRtspFields" hidden>' +
+      '<div class="cam-fields">' +
+        '<label class="cam-grow">视频源<input id="camSource" type="text" maxlength="512" placeholder="rtsp://用户名:密码@IP:554/stream1" autocomplete="off" spellcheck="false"></label>' +
+      '</div>' +
+      '<p class="note">手动 RTSP 摄像头没有摄像头 ID，目录名用自动生成的编号（如 cam-1）。</p>' +
+    '</div>';
   return '<div class="bkp-drawer cam-drawer" role="dialog" aria-modal="true" aria-labelledby="camDrawerTitle">' +
     '<header class="bkp-drawer-head">' +
-      '<div><h3 id="camDrawerTitle">' + (camEditingId ? esc(c.name) : '添加摄像头') + '</h3>' +
+      '<div><h3 id="camDrawerTitle">' + (editing ? esc(c.name) : '添加摄像头') + '</h3>' +
         '<span class="hint">配置保存后由后台子服务拉流录制</span></div>' +
       '<button class="ghost" id="camDrawerClose" type="button">关闭</button>' +
     '</header>' +
     '<div class="bkp-drawer-body">' +
+      pickers +
       '<div class="cam-fields cam-drawer-fields">' +
-        '<label>摄像头名称<input type="text" id="camName" maxlength="30" value="' + esc(c.name) + '" autocomplete="off"></label>' +
+        '<label class="cam-grow">摄像头名称<input type="text" id="camName" maxlength="30" value="' + esc(c.name) + '" autocomplete="off"></label>' +
       '</div>' +
       '<div class="switch-line">' +
         '<label class="switch"><input type="checkbox" id="camEnable"' + (c.enabled ? ' checked' : '') + '><span></span><b id="camEnableLabel">' + (c.enabled ? '已启用' : '已停用') + '</b></label>' +
-        '<span class="switch-tip">停用后这台摄像头不拉流、不录像，也不计入估算</span>' +
+        '<span class="switch-tip">停用后这台摄像头不拉流、不录像</span>' +
       '</div>' +
-      '<div class="switch-line">' +
-        '<label class="switch"><input type="checkbox" id="camDual"' + (dual ? ' checked' : '') + '><span></span><b id="camDualLabel">' + (dual ? '双摄（两个镜头分别设置）' : '单摄') + '</b></label>' +
-        '<span class="switch-tip">双摄会多出第二套镜头字段，两套清晰度 / 循环天数 / 子目录 / 视频源各自独立</span>' +
+      '<div class="cam-lens-bar">' +
+        '<span class="cam-hint-inline" id="camLensCount"></span>' +
+        '<button class="ghost" id="camLensAdd" type="button">+ 添加镜头</button>' +
       '</div>' +
-      '<h4 class="cam-sub-h">各镜头设置<span class="cam-hint-inline">' + (dual ? '主摄与第二镜头互不影响' : '单摄只用一套设置') + '</span></h4>' +
-      '<div id="camLensBoxes">' + c.lenses.map((l, i) => camLensBoxHtml(l, i, c.lenses.length, c.enabled)).join('') + '</div>' +
+      '<div id="camLensBoxes">' + camDraft.lenses.map((l, i) => camLensBoxHtml(l, i, camDraft.lenses.length)).join('') + '</div>' +
+      '<h4 class="cam-sub-h">清晰度与保留<span class="cam-hint-inline">不填就跟随全局设置</span></h4>' +
+      '<div class="cam-fields">' +
+        '<label>清晰度<select id="camDrawerQuality">' + qOpts + '</select></label>' +
+        '<label>循环天数<select id="camDrawerDays">' + dOpts + '</select></label>' +
+      '</div>' +
+      '<p class="note">清晰度高于摄像头能力时，按摄像头最高清晰度获取（不会放大画面）。</p>' +
       '<div class="cam-drawer-foot"><div class="actions">' +
-        '<button id="camSave" class="primary" type="button">保存设置</button>' +
+        '<button id="camSave" class="primary" type="button">保存</button>' +
         '<button id="camCancel" class="ghost" type="button">取消</button>' +
-        (camEditingId ? '<button id="camDelete" class="danger" type="button">删除摄像头</button>' : '') +
+        (editing ? '<button id="camDelete" class="danger" type="button">删除摄像头</button>' : '') +
         '<span class="hint">保存后立即生效</span></div></div>' +
     '</div></div>';
 }
 
-function camRenderLensBoxes() {
-  const box = document.getElementById('camLensBoxes');
-  if (!box || !camDraft) return;
-  box.innerHTML = camDraft.lenses.map((l, i) => camLensBoxHtml(l, i, camDraft.lenses.length, camDraft.enabled)).join('');
-  camRefreshDerived();
-}
-
-/* 只更新派生文案 / 禁用态，不重建 DOM（避免输入时丢焦点） */
-function camRefreshDerived() {
-  if (!camDraft) return;
-  const c = camDraft;
-  const title = document.getElementById('camDrawerTitle');
-  if (title) title.textContent = camEditingId ? c.name : '添加摄像头';
-  const lab = document.getElementById('camEnableLabel');
-  if (lab) lab.textContent = c.enabled ? '已启用' : '已停用';
-  const dualEl = document.getElementById('camDual');
-  if (dualEl) {
-    const on = c.lenses.length > 1;
-    dualEl.checked = on;
-    const dlab = document.getElementById('camDualLabel');
-    if (dlab) dlab.textContent = on ? '双摄（两个镜头分别设置）' : '单摄';
+function camRefreshXiaomiSelects() {
+  const acctSel = document.getElementById('camAccount');
+  const homeSel = document.getElementById('camHome');
+  const devSel = document.getElementById('camDevice');
+  const hint = document.getElementById('camXiaomiHint');
+  if (!acctSel || !homeSel || !devSel) return;
+  const accts = camXiaomiAccounts();
+  if (!accts.length) {
+    if (hint) hint.textContent = '还没有已登录的小米账号：请先在「设置」里扫码登录小米账号。';
+    return;
   }
-  document.querySelectorAll('#camBackdrop .cam-lens-box').forEach((box) => {
-    const i = Number(box.dataset.idx);
-    const l = c.lenses[i];
-    if (!l) return;
-    const on = c.enabled && l.enabled;
-    box.classList.toggle('is-off', !on);
-    box.querySelectorAll('[data-field]').forEach((el) => {
-      if (el.dataset.field === 'enabled') el.disabled = !c.enabled;
-      else el.disabled = !on;
-    });
-    const st = box.querySelector('.cam-lens-state');
-    if (st) st.textContent = l.enabled ? '镜头已启用' : '镜头已关闭';
-    const headB = box.querySelector('.cam-lens-head > b');
-    if (headB) headB.textContent = l.name;
-    const q = CAM_QUALITIES[l.quality] || CAM_QUALITIES.ultra;
-    const estB = box.querySelector('.cam-est b');
-    const estSub = box.querySelector('.cam-est-sub');
-    if (estB) estB.textContent = on ? camEstText(camLensBytes(l)) : '—';
-    if (estSub) estSub.textContent = on
-      ? '（按 ' + q.mbps + ' Mbps、24 小时连续录像、循环 ' + l.days + ' 天估算；实际以录像码率为准）'
-      : '（已关闭，不计入空间估算）';
-    const full = box.querySelector('.cam-lens-full');
-    if (full) full.textContent = camFinalPath(camDraftRootPreview(), l.path);
-  });
+  acctSel.value = camDraft.accountId || accts[0].userId;
+  camDraft.accountId = acctSel.value;
+  const homes = camXiaomi.homes || [];
+  homeSel.innerHTML = homes.length
+    ? '<option value="">请选择家庭</option>' + homes.map((h) => '<option value="' + esc(h.home_id || h.home_name) + '">' + esc(h.home_name) + '（' + h.cameras.length + '）</option>').join('')
+    : '<option value="">' + (camXiaomi.error ? '加载失败' : '没有家庭') + '</option>';
+  let chosenHome = homes.find((h) => (h.home_id || h.home_name) === camDraft.homeId);
+  if (!chosenHome && homes.length) chosenHome = homes[0];
+  homeSel.value = chosenHome ? (chosenHome.home_id || chosenHome.home_name) : '';
+  camDraft.homeId = homeSel.value || '';
+  const devs = chosenHome ? chosenHome.cameras : [];
+  devSel.innerHTML = devs.length
+    ? devs.map((dv) => '<option value="' + esc(dv.did) + '">' + esc(dv.name) + (dv.room_name ? ' · ' + esc(dv.room_name) : '') + '</option>').join('')
+    : '<option value="">' + (chosenHome ? '该家庭没有摄像头' : '先选家庭') + '</option>';
+  if (devs.length) {
+    const cur = devs.find((dv) => dv.did === camDraft.did) || devs[0];
+    devSel.value = cur.did;
+    camApplyDevice(cur);
+  }
+  if (hint) hint.textContent = camXiaomi.error ? camXiaomi.error : '';
 }
 
-function camCloseDrawer(restoreFocus) {
-  const bd = document.getElementById('camBackdrop');
-  if (!bd || bd.hidden) return;
-  bd.hidden = true;
-  bd.innerHTML = '';
-  camDraft = null;
-  camEditingId = '';
-  const back = camLastFocus;
-  camLastFocus = null;
-  if (restoreFocus !== false && back && back.isConnected && typeof back.focus === 'function') back.focus();
+function camApplyDevice(dv) {
+  if (!dv) return;
+  camDraft.did = dv.did;
+  camDraft.model = dv.model || '';
+  camDraft.ip = dv.ip || '';
+  camDraft.accountId = dv.accountId || camDraft.accountId;
+  camDraft.region = dv.region || 'cn';
+  camDraft.homeId = dv.home_id || '';
+  camDraft.homeName = dv.home_name || '';
+  camDraft.roomName = dv.room_name || '';
+  const nameEl = document.getElementById('camName');
+  if (nameEl && !nameEl.value.trim()) nameEl.value = dv.name || '';
+  if (camDraft.name === '') camDraft.name = dv.name || '';
+  camProbe(dv);
+}
+
+/* 自动识别镜头数量与镜头名（探测实际视频流，失败则退回一个镜头） */
+function camLensCountLabel(n) {
+  return ({ 1: '单摄', 2: '双摄', 3: '三摄', 4: '四摄' }[n] || (n + ' 摄'));
+}
+
+async function camProbe(raw) {
+  const hint = document.getElementById('camProbeHint');
+  if (hint) hint.textContent = '正在识别镜头（需要几秒）…';
+  try {
+    const d = await camApi('/api/camera/probe', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ camera: raw }),
+    });
+    if (!camDraft) return;
+    if (!d.ok) {
+      if (hint) hint.textContent = '未能自动识别（' + (d.error || '探测失败') + '），先按一个镜头保存，可手动添加镜头';
+      return;
+    }
+    const got = (d.lenses || []).slice(0, CAM_MAX_LENSES).map((l, i) => {
+      const obj = typeof l === 'string' ? { name: l } : (l || {});
+      return {
+        name: obj.name || (i === 0 ? '主摄' : '镜头' + (i + 1)),
+        channel: obj.channel || (i === 0 ? '' : String(i)),
+        enabled: true,
+      };
+    });
+    camDraft.lenses = got.length ? got : [{ name: '主摄', channel: '', enabled: true }];
+    camDraft.dual = camDraft.lenses.length > 1;
+    camRenderLensBoxes();
+    if (hint) hint.textContent = '已识别：' + camLensCountLabel(camDraft.lenses.length) + ' · ' +
+      camDraft.lenses.map((l) => l.name).join(' / ');
+  } catch (e) {
+    if (hint) hint.textContent = '识别失败：' + e.message;
+  }
+}
+
+function camRenderLensBoxes() {
+  if (!camDraft) return;
+  const n = camDraft.lenses.length;
+  camDraft.dual = n > 1;
+  const boxes = document.getElementById('camLensBoxes');
+  if (boxes) boxes.innerHTML = camDraft.lenses.map((l, i) => camLensBoxHtml(l, i, n)).join('');
+  const cnt = document.getElementById('camLensCount');
+  if (cnt) {
+    cnt.textContent = '共 ' + n + ' 个镜头' + (n > 1 ? '（存储路径会多一层镜头名）' : '（单镜头，路径不带镜头名）');
+  }
+  const add = document.getElementById('camLensAdd');
+  if (add) {
+    add.disabled = n >= CAM_MAX_LENSES;
+    add.title = n >= CAM_MAX_LENSES ? '最多 ' + CAM_MAX_LENSES + ' 个镜头' : '';
+  }
 }
 
 function camReadDraftFields() {
   if (!camDraft) return;
   const name = document.getElementById('camName');
+  if (name) camDraft.name = name.value.trim();
   const en = document.getElementById('camEnable');
-  if (name) camDraft.name = name.value;
   if (en) camDraft.enabled = en.checked;
-  document.querySelectorAll('#camBackdrop .cam-lens-box').forEach((box) => {
-    const i = Number(box.dataset.idx);
-    const l = camDraft.lenses[i];
-    if (!l) return;
-    l.id = i === 0 ? 'main' : 'wide';
-    const nm = box.querySelector('[data-field="name"]');
-    const q = box.querySelector('[data-field="quality"]');
-    const d = box.querySelector('[data-field="days"]');
-    const p = box.querySelector('[data-field="path"]');
-    const e2 = box.querySelector('[data-field="enabled"]');
-    const qb = box.querySelector('[data-field="quotaGB"]');
-    const ol = box.querySelector('[data-field="onLimit"]');
-    const src = box.querySelector('[data-field="source"]');
-    if (nm) l.name = nm.value;
-    if (q && CAM_QUALITIES[q.value]) l.quality = q.value;
-    if (d) { const raw = String(d.value).trim(); const n = Number(raw); l.days = (raw !== '' && Number.isInteger(n)) ? n : NaN; }
-    if (p) l.path = p.value.trim();
-    if (e2) l.enabled = e2.checked;
-    if (qb) { const raw = String(qb.value).trim(); l.quotaGB = raw === '' ? 0 : Number(raw); }
-    if (ol) l.onLimit = ol.value === 'stop' ? 'stop' : 'overwrite';
-    if (src) l.source = src.value.trim();
-  });
-}
-
-/* 校验 + 规范化草稿（前端先挡一遍，服务端还会再校验一次） */
-function camValidateDraft() {
-  const c = camDraft;
-  const fail = (msg, el) => { if (el && el.focus) el.focus(); toast(msg, true); return null; };
-  c.name = String(c.name || '').trim();
-  if (!c.name) return fail('请填写摄像头名称', document.getElementById('camName'));
-  if (c.name.length > 30) return fail('摄像头名称最长 30 个字', document.getElementById('camName'));
-  if (cameraState.cameras.some((x) => x.id !== camEditingId && x.name.trim().toLowerCase() === c.name.toLowerCase()))
-    return fail('已有同名摄像头「' + c.name + '」，请换个名称', document.getElementById('camName'));
-  for (let i = 0; i < c.lenses.length; i++) {
-    const l = c.lenses[i];
-    l.name = String(l.name || '').trim();
-    l.path = String(l.path || '').trim();
-    l.source = String(l.source || '').trim();
-    const box = document.querySelector('#camBackdrop .cam-lens-box[data-idx="' + i + '"]');
-    const el = (field) => box && box.querySelector('[data-field="' + field + '"]');
-    if (!l.name) return fail('请填写第 ' + (i + 1) + ' 个镜头的名称', el('name'));
-    if (l.name.length > 30) return fail('第 ' + (i + 1) + ' 个镜头名称最长 30 个字', el('name'));
-    if (!CAM_QUALITIES[l.quality]) return fail('第 ' + (i + 1) + ' 个镜头的清晰度不在支持列表里', el('quality'));
-    if (!Number.isInteger(l.days) || l.days < CAM_DAYS_MIN || l.days > CAM_DAYS_MAX)
-      return fail('循环天数要填 ' + CAM_DAYS_MIN + '–' + CAM_DAYS_MAX + ' 的整数（第 ' + (i + 1) + ' 个镜头）', el('days'));
-    if (l.path && !camValidSubdir(l.path))
-      return fail('第 ' + (i + 1) + ' 个镜头的存放子目录必须是存储根内的相对路径：不能以 / 开头、不能含 ..、盘符、反斜杠、编码空字符或 : * ? " < > |', el('path'));
-    const qn = Number(l.quotaGB);
-    if (l.quotaGB !== 0 && l.quotaGB !== '' && (!Number.isFinite(qn) || !Number.isInteger(qn) || qn < 1 || qn > CAM_QUOTA_MAX_GB))
-      return fail('第 ' + (i + 1) + ' 个镜头的占用上限要填 1–' + CAM_QUOTA_MAX_GB + ' 的整数 GB，或留空不设上限', el('quotaGB'));
-    l.quotaGB = l.quotaGB ? qn : 0;
-    if (l.onLimit !== 'stop' && l.onLimit !== 'overwrite') l.onLimit = 'overwrite';
-    if (l.source && !/^(rtsp|rtsps|rtmp|https?|xiaomi):\/\//i.test(l.source))
-      return fail('第 ' + (i + 1) + ' 个镜头的视频源要以 rtsp:// rtmp:// http(s):// 或 xiaomi:// 开头', el('source'));
-    if (c.lenses.length > 1 && c.lenses.some((x, j) => j < i && x.name.trim() === l.name))
-      return fail('双摄的两个镜头名称不要相同，方便区分', el('name'));
-    if (c.enabled && l.enabled) {
-      const eff = camFinalPath(cameraState.storageRoot, l.path).toLowerCase();
-      const clash = [];
-      cameraState.cameras.forEach((x) => {
-        if (x.id === camEditingId || !x.enabled) return;
-        x.lenses.forEach((y) => { if (y.enabled && camFinalPath(cameraState.storageRoot, y.path).toLowerCase() === eff) clash.push(x.name); });
-      });
-      if (clash.length) return fail('子目录「' + (l.path || '（存储根目录）') + '」和「' + clash[0] + '」的镜头最终存储位置重复，请换一个', el('path'));
-      if (c.lenses.some((x, j) => j !== i && x.enabled && camFinalPath(cameraState.storageRoot, x.path).toLowerCase() === eff))
-        return fail('两个镜头会用同一个最终存储位置（' + eff + '），请给至少一个镜头填写不同的子目录', el('path'));
-    }
+  const q = document.getElementById('camDrawerQuality');
+  if (q) camDraft.quality = q.value;
+  const d = document.getElementById('camDrawerDays');
+  if (d) camDraft.days = Number(d.value) || 0;
+  const src = document.getElementById('camSource');
+  if (src) camDraft.source = src.value.trim();
+  const mode = document.getElementById('camMode');
+  if (mode) camDraft.mode = mode.value;
+  const boxes = document.getElementById('camLensBoxes');
+  if (boxes) {
+    boxes.querySelectorAll('[data-lens-name]').forEach((el) => {
+      const i = Number(el.dataset.lensName);
+      if (camDraft.lenses[i]) camDraft.lenses[i].name = el.value.trim();
+    });
+    boxes.querySelectorAll('[data-lens-channel]').forEach((el) => {
+      const i = Number(el.dataset.lensChannel);
+      if (camDraft.lenses[i]) camDraft.lenses[i].channel = el.value.trim();
+    });
   }
-  c.dual = c.lenses.length > 1;
-  return JSON.parse(JSON.stringify(c));
 }
 
 async function camSaveDraft() {
-  if (!camDraft) return;
+  if (!camCanEdit()) { toast(CAM_READONLY_TIP, true); return; }
+  if (!camDraft || camSaving) return;
   camReadDraftFields();
-  const ok = camValidateDraft();
-  if (!ok) return;
+  const c = camDraft;
+  if (!c.name) { toast('请填写摄像头名称', true); const el = document.getElementById('camName'); if (el) el.focus(); return; }
+  const lenses = c.lenses.slice(0, CAM_MAX_LENSES).map((l, i) => ({
+    name: (l.name || '').trim() || (i === 0 ? '主摄' : '镜头' + (i + 1)),
+    channel: (l.channel || '').trim(),
+  }));
+  const payload = {
+    id: c.id || undefined,
+    name: c.name,
+    did: c.did || '',
+    model: c.model || '',
+    ip: c.ip || '',
+    accountId: c.accountId || '',
+    region: c.region || 'cn',
+    homeId: c.homeId || '',
+    homeName: c.homeName || '',
+    roomName: c.roomName || '',
+    source: c.mode === 'rtsp' ? (c.source || '') : '',
+    enabled: !!c.enabled,
+    dual: lenses.length > 1,
+    quality: c.quality || '',
+    days: Number(c.days) || 0,
+    lenses,
+  };
+  camSaving = true;
   try {
-    const payload = { camera: ok };
-    if (camEditingId) payload.camera.id = camEditingId;
-    const d = await camApi('/api/camera/camera', { method: 'POST', body: JSON.stringify(payload) });
+    const d = await camApi('/api/camera/camera', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ camera: payload }),
+    });
+    if (!d.ok) { toast(d.error || '保存失败', true); return; }
     camApply(d);
-    const added = !!d.added;
-    camCloseDrawer(false);
+    camCloseDrawer(true);
     camRender();
-    toast((added ? '已添加「' : '已保存「') + ok.name + '」');
+    toast(d.added ? '已添加「' + payload.name + '」' : '已保存');
   } catch (e) {
-    toast(e.message, true);
+    toast('保存失败：' + e.message, true);
+  } finally {
+    camSaving = false;
   }
 }
 
 async function camDeleteCurrent() {
-  const c = camDraft;
-  if (!c || !camEditingId) return;
-  const won = await uiConfirm({
+  if (!camCanEdit()) { toast(CAM_READONLY_TIP, true); return; }
+  const id = camEditingId;
+  if (!id) return;
+  const c = cameraState.cameras.find((x) => x.id === id);
+  const ok = await uiConfirm({
     title: '删除摄像头',
-    body: '删除「' + c.name + '」的监控配置？已录制的文件不会删除，仍留在存储目录里。',
-    ok: '删除', danger: true,
+    body: '删除「' + (c ? c.name : id) + '」的监控配置？已录下的文件不会被删除。',
+    confirmText: '删除', danger: true,
   });
-  if (!won) return;
+  if (!ok) return;
+  camSaving = true;
   try {
-    const d = await camApi('/api/camera/delete', { method: 'POST', body: JSON.stringify({ id: camEditingId }) });
+    const d = await camApi('/api/camera/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }),
+    });
+    if (!d.ok) { toast(d.error || '删除失败', true); return; }
     camApply(d);
-    camCloseDrawer(false);
+    camCloseDrawer(true);
     camRender();
-    toast('已删除「' + c.name + '」');
+    toast('已删除');
   } catch (e) {
-    toast(e.message, true);
+    toast('删除失败：' + e.message, true);
+  } finally {
+    camSaving = false;
   }
 }
 
-async function camSaveRoot() {
-  const el = document.getElementById('camStorageRoot');
-  if (!el) return;
-  const v = el.value.trim();
-  if (!camValidRoot(v)) {
-    el.focus();
-    toast('存储根目录要填绝对路径（以 / 开头），不能含 ..、空段、反斜杠、盘符或编码空字符；示例 /vol2/1000/hyper/camera', true);
-    return;
-  }
-  try {
-    const d = await camApi('/api/camera/storage', { method: 'POST', body: JSON.stringify({ root: v }) });
-    camApply(d);
-    camRender();
-    const notes = [];
-    if (!d.exists) notes.push('目录还不存在（录制时自动创建）');
-    else if (!d.writable) notes.push('目录当前不可写，请检查权限');
-    toast('已保存存储根目录' + (notes.length ? '：' + notes.join('；') : ''));
-  } catch (e) {
-    toast(e.message, true);
+function camCloseDrawer(restoreFocus) {
+  const bd = document.getElementById('camBackdrop');
+  if (!bd) return;
+  bd.hidden = true;
+  bd.classList.remove('open');
+  bd.innerHTML = '';
+  camDraft = null;
+  camEditingId = '';
+  if (restoreFocus && camLastFocus && typeof camLastFocus.focus === 'function') {
+    try { camLastFocus.focus(); } catch (e) { /* ignore */ }
   }
 }
 
@@ -541,7 +648,7 @@ async function camLoadRecordings() {
           '<span class="cam-rec-time">' + esc(new Date(it.mtime * 1000).toLocaleString()) + '</span>' +
           '<button class="ghost cam-rec-play" type="button" data-cam="' + esc(it.camera) + '" data-lens="' + esc(it.lens) + '" data-rel="' + esc(it.path) + '">播放</button>' +
         '</div>').join('')
-      : emptyState({ icon: '▶', text: '还没有录像文件', sub: '摄像头启用并填好视频源后，后台会分段写入录像。' });
+      : emptyState({ icon: '▶', text: '还没有录像文件', sub: '摄像头启用后，后台会分段写入录像。' });
   } catch (e) {
     if (hint) hint.textContent = '读取失败：' + e.message;
     box.innerHTML = '';
@@ -551,153 +658,106 @@ async function camLoadRecordings() {
 function camPlayRecording(cam, lens, rel) {
   const player = document.getElementById('camRecPlayer');
   if (!player) return;
-  const url = '/api/camera/file?cam=' + encodeURIComponent(cam) + '&lens=' + encodeURIComponent(lens) + '&rel=' + encodeURIComponent(rel);
+  const url = CAM_API_BASE + '/api/camera/file?cam=' + encodeURIComponent(cam) + '&lens=' + encodeURIComponent(lens) + '&rel=' + encodeURIComponent(rel);
   player.innerHTML = '<div class="cam-rec-head"><span>' + esc(rel) + '</span>' +
     '<button class="ghost" id="camRecClose" type="button">关闭</button></div>' +
     '<video controls autoplay playsinline preload="metadata" src="' + esc(url) + '"></video>';
   player.hidden = false;
 }
 
-/* ── 小米账号令牌 ─────────────────────────────────────────────────────── */
-function camRenderAccount() {
-  const box = document.getElementById('camAccountList');
-  if (!box) return;
-  const accts = cameraState.xiaomiAccounts || [];
-  box.innerHTML = accts.length
-    ? '已保存的账号：' + accts.map((id) => '<code class="cam-code">' + esc(id) + '</code>').join(' ')
-    : '还没有保存过小米账号令牌（只有 xiaomi:// 视频源才需要）。';
+/* ── 页面加载 / 轮询 ─────────────────────────────────────────────────── */
+function loadCameraPage() {
+  camLoad();
+  if (camPollTimer) clearInterval(camPollTimer);
+  camPollTimer = setInterval(() => {
+    if (!document.getElementById('camera') || !document.getElementById('camera').classList.contains('active')) return;
+    if (document.hidden) return;
+    camLoad();
+  }, 5000);
 }
 
-async function camSaveAccount() {
-  const el = document.getElementById('camAccountLine');
-  if (!el) return;
-  const line = el.value.trim();
-  if (!line) { toast('请填写「账号数字ID: 令牌」', true); el.focus(); return; }
-  try {
-    const d = await camApi('/api/camera/account', { method: 'POST', body: JSON.stringify({ line }) });
-    cameraState.xiaomiAccounts = d.accounts || [];
-    el.value = '';
-    camRenderAccount();
-    toast('已保存小米账号令牌（不会回显）');
-  } catch (e) {
-    toast(e.message, true);
-  }
-}
-
-/* ── 路径校验（与后端 camera_store.py 同口径）────────────────────────── */
-const CAM_SEG_RE = /^[A-Za-z0-9._\-\u4e00-\u9fff]+$/;
-function camSafeSegments(s) {
-  if (typeof s !== 'string' || !s || s.length > 240) return null;
-  if (/[\u0000-\u001f\u007f\\]/.test(s)) return null;
-  if (/%00/i.test(s)) return null;
-  if (s.startsWith('/') || s.endsWith('/') || s.includes('//')) return null;
-  const segs = s.split('/');
-  for (const seg of segs) {
-    if (!seg || seg === '.' || seg === '..' || seg.includes('..')) return null;
-    if (/^[A-Za-z]:/.test(seg)) return null;
-    if (/[:*?"<>|]/.test(seg)) return null;
-    if (!CAM_SEG_RE.test(seg)) return null;
-  }
-  return segs;
-}
-function camValidRoot(s) {
-  if (typeof s !== 'string' || s.length < 2 || s.length > 240 || s !== s.trim()) return false;
-  if (s[0] !== '/') return false;
-  return !!camSafeSegments(s.slice(1));
-}
-function camValidSubdir(s) {
-  if (typeof s !== 'string' || s.length === 0 || s.length > 160 || s !== s.trim()) return false;
-  return !!camSafeSegments(s);
-}
-function camFinalPath(root, sub) {
-  const r = String(root || '').replace(/\/+$/, '');
-  return sub ? r + '/' + sub : r;
-}
-
-function camSetFilter(f) {
-  camFilter = (f === 'single' || f === 'dual') ? f : 'all';
-  camRender();
-}
-
-/* ── 事件：全部委托在 #camBackdrop，只绑一次 ───────────────────────── */
-(function bindCamera() {
+/* ── 事件绑定 ─────────────────────────────────────────────────────────── */
+(function () {
   const bd = document.getElementById('camBackdrop');
   if (!bd) return;
-
   bd.addEventListener('click', (e) => {
-    if (!camDraft) return;
-    if (e.target === bd) { camCloseDrawer(); return; }
-    if (e.target.closest('#camDrawerClose') || e.target.closest('#camCancel')) { camCloseDrawer(); return; }
-    if (e.target.closest('#camSave')) { camSaveDraft(); return; }
-    if (e.target.closest('#camDelete')) { camDeleteCurrent().catch(() => {}); }
-  });
-
-  bd.addEventListener('change', (e) => {
-    const t = e.target;
-    if (!camDraft) return;
-    if (t.id === 'camEnable') { camDraft.enabled = t.checked; camRefreshDerived(); return; }
-    if (t.id === 'camDual') {
-      if (t.checked) {
-        if (camDraft.lenses.length < 2) {
-          if (camDraft.lenses[0] && !camDraft.lenses[0].path) camDraft.lenses[0].path = 'main';
-          const second = camNewLens(1);
-          second.path = 'wide';
-          camDraft.lenses.push(second);
-        }
-      } else {
-        camDraft.lenses = camDraft.lenses.slice(0, 1);
-      }
+    if (e.target === bd) { camCloseDrawer(true); return; }
+    if (e.target.closest && e.target.closest('#camDrawerClose, #camCancel')) { camCloseDrawer(true); return; }
+    if (e.target.closest && e.target.closest('#camSave')) { camSaveDraft(); return; }
+    if (e.target.closest && e.target.closest('#camDelete')) { camDeleteCurrent(); return; }
+    if (e.target.closest && e.target.closest('#camLensAdd')) {
+      camReadDraftFields();
+      if (!camDraft || camDraft.lenses.length >= CAM_MAX_LENSES) return;
+      const i = camDraft.lenses.length;
+      camDraft.lenses.push({ name: i === 1 ? '广角' : '镜头' + (i + 1), channel: String(i), enabled: true });
       camRenderLensBoxes();
       return;
     }
-    const box = t.closest ? t.closest('.cam-lens-box') : null;
-    if (!box) return;
-    const i = Number(box.dataset.idx);
-    const l = camDraft.lenses[i];
-    if (!l) return;
-    const f = t.dataset.field;
-    if (f === 'enabled') { l.enabled = t.checked; camRefreshDerived(); return; }
-    if (f === 'days') {
-      const raw = String(t.value).trim();
-      const n = Number(raw);
-      if (raw !== '' && Number.isInteger(n)) {
-        const c = Math.max(CAM_DAYS_MIN, Math.min(CAM_DAYS_MAX, n));
-        l.days = c;
-        t.value = String(c);
+    if (e.target.closest && e.target.closest('[data-lens-del]')) {
+      camReadDraftFields();
+      const i = Number(e.target.closest('[data-lens-del]').dataset.lensDel);
+      if (camDraft && i > 0 && i < camDraft.lenses.length) {
+        camDraft.lenses.splice(i, 1);
+        camRenderLensBoxes();
       }
-      camRefreshDerived();
       return;
     }
-    if (f === 'quality') { if (CAM_QUALITIES[t.value]) l.quality = t.value; camRefreshDerived(); return; }
-    if (f === 'onLimit') { l.onLimit = t.value === 'stop' ? 'stop' : 'overwrite'; return; }
   });
-
-  bd.addEventListener('input', (e) => {
-    if (!camDraft) return;
+  bd.addEventListener('change', (e) => {
     const t = e.target;
-    if (t.id === 'camName') { camDraft.name = t.value; camRefreshDerived(); return; }
-    const box = t.closest ? t.closest('.cam-lens-box') : null;
-    if (!box) return;
-    const i = Number(box.dataset.idx);
-    const l = camDraft.lenses[i];
-    if (!l) return;
-    const f = t.dataset.field;
-    if (f === 'name') { l.name = t.value; camRefreshDerived(); }
-    else if (f === 'path') { l.path = t.value.trim(); camRefreshDerived(); }
-    else if (f === 'days') { const raw = String(t.value).trim(); const n = Number(raw); l.days = (raw !== '' && Number.isInteger(n)) ? n : NaN; camRefreshDerived(); }
-    else if (f === 'quotaGB') { const raw = String(t.value).trim(); l.quotaGB = raw === '' ? 0 : Number(raw); }
+    if (t.id === 'camMode') {
+      camDraft.mode = t.value;
+      const xf = document.getElementById('camXiaomiFields');
+      const rf = document.getElementById('camRtspFields');
+      if (xf) xf.hidden = t.value !== 'xiaomi';
+      if (rf) rf.hidden = t.value !== 'rtsp';
+      if (t.value === 'xiaomi' && !camXiaomi.loaded) {
+        camLoadXiaomi(camDraft.accountId || '').then(() => camRefreshXiaomiSelects());
+      }
+      return;
+    }
+    if (t.id === 'camAccount') {
+      camReadDraftFields();
+      camDraft.accountId = t.value;
+      camDraft.homeId = '';
+      camLoadXiaomi(camDraft.accountId).then(() => camRefreshXiaomiSelects());
+      return;
+    }
+    if (t.id === 'camHome') {
+      camDraft.homeId = t.value;
+      camDraft.did = '';
+      camRefreshXiaomiSelects();
+      return;
+    }
+    if (t.id === 'camSource') {
+      camReadDraftFields();
+      if (camDraft && camDraft.source) camProbe({ source: camDraft.source });
+      return;
+    }
+    if (t.id === 'camDevice') {
+      const h = (camXiaomi.homes || []).find((x) => (x.home_id || x.home_name) === camDraft.homeId);
+      const dv = h && h.cameras.find((x) => x.did === t.value);
+      camApplyDevice(dv);
+      const nameEl = document.getElementById('camName');
+      if (nameEl && dv) nameEl.value = dv.name || '';
+      return;
+    }
+    if (t.id === 'camEnable') {
+      const lb = document.getElementById('camEnableLabel');
+      if (lb) lb.textContent = t.checked ? '已启用' : '已停用';
+      return;
+    }
+    if (t.id === 'camDrawerDays' || t.id === 'camDrawerQuality') { camReadDraftFields(); return; }
   });
-
-  document.addEventListener('keydown', (e) => {
-    if (bd.hidden || !camDraft) return;
-    if (document.querySelector('.confirm-backdrop')) return;
-    if (e.key === 'Escape') { camCloseDrawer(); return; }
-    if (e.key !== 'Tab') return;
-    const f = bd.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
-    if (!f.length) return;
-    const first = f[0], last = f[f.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  bd.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); camCloseDrawer(true); }
+    if (e.key === 'Tab') {
+      const f = [...bd.querySelectorAll('input,select,button,textarea')].filter((el) => !el.disabled && el.offsetParent !== null);
+      if (!f.length) return;
+      const first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
   });
 
   const cards = document.getElementById('camCards');
@@ -718,12 +778,12 @@ function camSetFilter(f) {
   if (add) add.addEventListener('click', () => camOpenDrawer('', add));
   const reset = document.getElementById('camReset');
   if (reset) reset.addEventListener('click', () => camLoad(true));
-  const saveRoot = document.getElementById('camSaveStorage');
-  if (saveRoot) saveRoot.addEventListener('click', camSaveRoot);
-  const rootInput = document.getElementById('camStorageRoot');
-  if (rootInput) rootInput.addEventListener('input', () => { if (camDraft) camRefreshDerived(); });
-  const saveAcct = document.getElementById('camSaveAccount');
-  if (saveAcct) saveAcct.addEventListener('click', camSaveAccount);
+  const pick = document.getElementById('camPickRoot');
+  if (pick) pick.addEventListener('click', camPickRoot);
+  const daysSel = document.getElementById('camDays');
+  if (daysSel) daysSel.addEventListener('change', () => camSaveSettings({ days: Number(daysSel.value) }));
+  const qSel = document.getElementById('camQuality');
+  if (qSel) qSel.addEventListener('change', () => camSaveSettings({ quality: qSel.value }));
   const recReload = document.getElementById('camRecReload');
   if (recReload) recReload.addEventListener('click', camLoadRecordings);
   const recList = document.getElementById('camRecList');
@@ -736,18 +796,10 @@ function camSetFilter(f) {
   const player = document.getElementById('camRecPlayer');
   if (player) {
     player.addEventListener('click', (e) => {
-      if (e.target.closest('#camRecClose')) {
-        player.hidden = true;
-        player.innerHTML = '';
-      }
+      if (e.target.closest('#camRecClose')) { player.hidden = true; player.innerHTML = ''; }
     });
   }
-  document.querySelectorAll('#camera .cam-filter [data-filter]').forEach((b) => b.addEventListener('click', () => camSetFilter(b.dataset.filter)));
-
-  // 直接带 #camera 打开时 app.js 会先于本模块执行 showPage()，这里补一次加载
-  if (location.hash === '#camera') {
-    setTimeout(() => { if (!camLoaded) loadCameraPage(); }, 0);
-  }
+  if (location.hash === '#camera') setTimeout(() => { if (!camLoaded) loadCameraPage(); }, 0);
 })();
 
 window.__mhCamera = { load: loadCameraPage };

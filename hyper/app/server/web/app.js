@@ -111,7 +111,7 @@ function esc(s) {
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 // 侧边栏按功能开关显示；备份与文件管理同属文件共享服务，共用 fsBroadcast 开关
-const navState = { transfer: true, mixplay: true, fileshare: true, backup: true, remote: false, users: true };
+const navState = { transfer: true, mixplay: true, fileshare: true, backup: true, remote: false, camera: true, users: true };
 // 侧边栏入口的显隐**只在这里决定**（统一用 hidden 属性）。
 // 2026-12-27 排障教训：applyPermissions() 里还留着一份老的「非管理员藏互传/妙播」，
 // 那份改的是 class="hidden"（CSS display:none），属性却是 false——
@@ -132,12 +132,12 @@ function navAllowed(p) {
   if (p === 'fileshare' || p === 'backup') return navState.fileshare;    // 文件共享开关（含备份）
   if (p === 'remote') return navState.remote;        // 设备控制开关
   if (p === 'users') return !!me.admin;              // 跨用户视图 → 管理员
-  if (p === 'camera') return true;                   // 监控配置：所有登录用户可用（配置按 fnOS 用户各存一份）
+  if (p === 'camera') return navState.camera;        // 监控管理：设置页的功能开关
   return true;                                       // 设置永远能进（开关都在那里）
 }
 
 // 当前能进的第一个页面：入口被开关收起来时兜底落点（不再硬编码 transfer/fileshare）
-const NAV_ORDER = ['transfer', 'mixplay', 'fileshare', 'backup', 'remote', 'settings', 'camera'];
+const NAV_ORDER = ['transfer', 'mixplay', 'fileshare', 'backup', 'remote', 'camera', 'users', 'settings'];
 function firstAllowedPage() {
   return NAV_ORDER.find((p) => navAllowed(p)) || 'settings';
 }
@@ -322,6 +322,7 @@ const SVC_ICONS = {
   hc: '<path d="M7 4 3 8l4 4"/><path d="M3 8h13"/><path d="M17 20l4-4-4-4"/><path d="M21 16H8"/>',
   remote: '<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
   fs: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  cam: '<rect x="2" y="7" width="13" height="10" rx="2"/><path d="M15 11l7-3v8l-7-3z"/>',
 };
 
 function renderChips() {
@@ -332,13 +333,15 @@ function renderChips() {
   const hcOn = !!hc.running && hc.scope !== 'off';
   // 状态块可点击：直达对应页面（主流做法：状态即入口）
   // 2026-12-27：顶部格子只用于查看状态，不再点击跳转（入口只在侧边栏）。
-  const cell = (key, name, on) =>
-    `<div class="svc ${on ? 'on' : 'off'}" title="${name} · ${on ? '运行中' : '未运行'}">` +
+  const cell = (key, name, on, stateTxt) => {
+    const txt = stateTxt || (on ? '运行中' : '未运行');
+    return `<div class="svc ${on ? 'on' : 'off'}" title="${name} · ${txt}">` +
       `<span class="svc-ico"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" ` +
       `stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${SVC_ICONS[key]}</svg></span>` +
       `<span class="svc-name">${name}</span>` +
-      `<span class="svc-state">${on ? '运行中' : '未运行'}</span>` +
+      `<span class="svc-state">${txt}</span>` +
     `</div>`;
+  };
   // 顺序跟侧边栏一致：互传 → 妙播 → 文件 → 控制
   // 互传 / 妙播 / 控制 暂时只给管理员；普通用户只看到「文件」这一个入口
   const chips = [];
@@ -347,6 +350,10 @@ function renderChips() {
   chips.push(cell('mix', '妙播', !!(s.mixplay && s.mixplay.running)));
   chips.push(cell('fs', '文件', FS_CHIP_ON));
   chips.push(cell('remote', '控制', !!(s.remote && s.remote.running)));
+  const cam = s.camera || {};
+  const camOn = navState.camera && !!cam.running;
+  const camTxt = !navState.camera ? '未启用' : (cam.recording > 0 ? '录制中' : (cam.running ? '运行中' : '未运行'));
+  chips.push(cell('cam', '监控', camOn, camTxt));
   $('#serviceChips').innerHTML = chips.join('');
 }
 
@@ -870,6 +877,28 @@ $('#remoteEnabled') && $('#remoteEnabled').addEventListener('change', async (e) 
   ensureVisiblePage();
 });
 
+$('#cameraEnabled') && $('#cameraEnabled').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  const el = e.target;
+  const lb = document.getElementById('cameraEnabledLabel');
+  if (lb) lb.textContent = want ? '启用中…' : '关闭中…';
+  el.disabled = true;
+  const r = await api('/api/settings/camera-enabled', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: want})});
+  el.disabled = false;
+  if (!r.ok) {
+    toast(r.error || '设置失败', true);
+    el.checked = !want;
+    if (lb) lb.textContent = !want ? '启用' : '停用';
+    return;
+  }
+  toast(r.message || '已保存');
+  if (lb) lb.textContent = want ? '启用' : '停用';
+  navState.camera = want;
+  applyNavVisibility();
+  ensureVisiblePage();
+});
+
 /* ── AI 接口（MCP）─────────────────────────────────────────────────
    开关打开才监听 127.0.0.1:18083；秘钥 = 管理员全部权限，界面只给管理员看。 */
 let mcpInfo = null;
@@ -946,10 +975,15 @@ async function loadConfig() {
   if (remCb) remCb.checked = !!c.remote_enabled;
   const remLb = document.getElementById('remoteEnabledLabel');
   if (remLb) remLb.textContent = c.remote_enabled ? '启用' : '停用';
+  const camCb = document.getElementById('cameraEnabled');
+  if (camCb) camCb.checked = c.camera_enabled !== false;
+  const camLb = document.getElementById('cameraEnabledLabel');
+  if (camLb) camLb.textContent = c.camera_enabled !== false ? '启用' : '停用';
   navState.transfer = (c.account_scope || 'same') !== 'off';
   navState.fileshare = !!c.fs_broadcast_enabled;
   navState.backup = !!c.fs_broadcast_enabled;
   navState.remote = !!c.remote_enabled;
+  navState.camera = c.camera_enabled !== false;
   applyNavVisibility();
 
 }
@@ -2645,7 +2679,7 @@ const ADMIN_HIDE = [
   'logLevel', 'logKeep',
 ];
 // 开关类保留可见（要看得到当前状态），只禁操作
-const ADMIN_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast', 'remoteEnabled',
+const ADMIN_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast', 'remoteEnabled', 'cameraEnabled',
                        // 广播名是全局设置：普通用户只读（接收目录已改为按用户各一份）
                        'deviceName',
                        // 定时维护是全局设置：普通用户只读（执行时按用户逐个跑）
@@ -2664,7 +2698,7 @@ const OWNER_HIDE = [
   // 家庭下拉是「看哪个家庭的音箱」的筛选，不是写操作 → 所有人都能用（2026-12-27）
 ];
 const OWNER_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast',
-                       'remoteEnabled'];
+                       'remoteEnabled', 'cameraEnabled'];
 
 function isAdmin() {
   // fnOS 管理员（设备级功能与跨用户管理视图都归他，2026-12-27 起不再区分 uid 1000）
@@ -3098,7 +3132,7 @@ function dumpNav() {
 }
 window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersMap,
                  loadAccountsBind, accBindConfirmText, isOwner, uiConfirm, emptyState,
-                 dumpNav,
+                 dumpNav, pickDir: pickAndAuthorizeSharedDir,
                  simulate(o) { me = Object.assign({}, me, o || {}, { loaded: true });
                                 applyPermissions(); applyNavVisibility(); return dumpNav(); } };
 

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""监控存储子服务：go2rtc 拉流 + ffmpeg 分段录制 + 保留清理。
+"""监控管理子服务：go2rtc 拉流 + ffmpeg 分段录制 + 保留清理。
 
 职责（单进程守护，被 tools/lyra-camera.sh 启停）：
   1. 汇总所有 fnOS 用户 users/<uid>/camera.json 里的「启用 + 有视频源」镜头，
-     生成 go2rtc.yaml（streams 段 + xiaomi 账号段），配置变化时重启 go2rtc。
-  2. 每个镜头一个 ffmpeg，从 127.0.0.1:8554 拉流 `-c copy` 分段写成
-     <存储根>/<子目录>/<日期>/<时分秒>.mp4。
-  3. 按「循环天数」删过期文件；按「占用上限」执行覆盖最早录像 / 停止录像。
-  4. 把 go2rtc 与每个录制进程的状态写到 camera/status.json 供控制台读取。
+     生成 go2rtc.yaml（streams 段 + xiaomi 账号段，令牌取自应用已登录的小米账号），
+     配置变化时重启 go2rtc。
+  2. 每个镜头一个 ffmpeg，从 127.0.0.1:8554 拉流分段写成
+     <存储根>/<摄像头ID前8位>/<日期>/[<镜头名>]/<时分秒>.mp4。
+  3. 清晰度：按设置的清晰度取；高于摄像头能力时按摄像头最高清晰度（不放大）。
+  4. 按「循环天数」删过期文件；按「占用上限」执行覆盖最早录像 / 停止录像。
+  5. 把 go2rtc 与每个录制进程的状态写到 camera/status.json 供控制台读取。
 
 所有子进程都在本进程的管理下，退出时统一回收（PID 记在 camera/*.pid）。
 """
@@ -78,6 +80,20 @@ def _stream_ready(api, name):
     return False
 
 
+def probe_height(url):
+    """探测源视频高度；失败返回 0（调用方按「不转码」处理）。"""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=height", "-of", "csv=p=0",
+             "-rtsp_transport", "tcp", url],
+            capture_output=True, text=True, timeout=25)
+        line = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else ""
+        return int(float(line)) if line else 0
+    except Exception:
+        return 0
+
+
 # ── 配置汇总 ─────────────────────────────────────────────────────────────
 
 def load_all_users():
@@ -101,7 +117,11 @@ def load_all_users():
 def desired_specs():
     """所有应录制的镜头：{key: spec}。"""
     specs = {}
+    if not global_enabled():
+        return specs
     for uid, state in load_all_users():
+        if not state.get("enabled", True):
+            continue
         root = state.get("storageRoot") or ""
         if not camera_store.valid_root(root):
             continue
@@ -111,10 +131,14 @@ def desired_specs():
             for lens in cam.get("lenses") or []:
                 if not lens.get("enabled"):
                     continue
-                src = (lens.get("source") or "").strip()
+                src = (cam.get("source") or "").strip()
+                if not src:
+                    src = xiaomi_source(cam, lens)
                 if not src or not camera_store.valid_source(src):
                     continue
                 key = "%s:%s:%s" % (uid, cam.get("id"), lens.get("id"))
+                q = lens.get("quality") or cam.get("quality") or state.get("quality") or "original"
+                days = int(lens.get("days") or cam.get("days") or state.get("days") or camera_store.DEFAULT_DAYS)
                 specs[key] = {
                     "key": key,
                     "uid": uid,
@@ -124,12 +148,63 @@ def desired_specs():
                     "lensName": lens.get("name"),
                     "source": src,
                     "stream": "u%s-%s-%s" % (uid, cam.get("id"), lens.get("id")),
-                    "dir": camera_store.final_path(root, lens.get("path", "")),
-                    "days": int(lens.get("days") or 30),
+                    "dir": camera_store.lens_dir(root, cam, lens),
+                    "lensSub": camera_store.lens_subdir(cam, lens),
+                    "days": days,
+                    "quality": q,
+                    "height": (camera_store.QUALITIES.get(q) or {}).get("height", 0),
                     "quotaGB": int(lens.get("quotaGB") or 0),
                     "onLimit": lens.get("onLimit") or "overwrite",
                 }
     return specs
+
+
+def global_enabled():
+    """监控管理功能开关（设置页）：关掉后不录制。"""
+    try:
+        with open(os.path.join(STATE_DIR, "enabled.json"), encoding="utf-8") as fh:
+            return bool(json.load(fh).get("enabled", True))
+    except (OSError, ValueError):
+        return True
+
+
+def xiaomi_source(cam, lens):
+    """小米摄像头 → go2rtc 的 xiaomi:// 源（channel 只在双摄填写时带）。"""
+    did = (cam.get("did") or "").strip()
+    acc = (cam.get("accountId") or "").strip()
+    ip = (cam.get("ip") or "").strip()
+    model = (cam.get("model") or "").strip()
+    if not (did and acc and ip and model):
+        return ""
+    region = (cam.get("region") or "cn").strip() or "cn"
+    url = "xiaomi://%s:%s@%s?did=%s&model=%s" % (acc, region, ip, did, model)
+    ch = (lens.get("channel") or "").strip()
+    if ch:
+        url += "&channel=%s" % ch
+    return url
+
+
+def load_xiaomi_tokens():
+    """已登录的小米账号令牌（应用凭证目录），只给 go2rtc 的 xiaomi 段用。"""
+    out = {}
+    d = os.path.join(VAR_DIR, "xiaomi-credentials")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as fh:
+                j = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        uid = str(j.get("userId") or "").strip()
+        pt = str(j.get("passToken") or "").strip()
+        if uid.isdigit() and pt:
+            out[uid] = pt
+    return out
 
 
 def build_yaml(specs, accounts):
@@ -256,20 +331,38 @@ class Supervisor:
             return None
         # 分段文件名带日期子目录，ffmpeg 的 segment 复用器不会自动建目录，
         # 这里把今天和明天都建好（跨零点时不用重启 ffmpeg）。
+        lens_sub = sp.get("lensSub") or ""
         for off in (0, 86400):
-            d = os.path.join(sp["dir"], time.strftime("%Y%m%d", time.localtime(time.time() + off)))
-            try:
-                os.makedirs(d, exist_ok=True)
-            except OSError:
-                pass
+            day = time.strftime("%Y%m%d", time.localtime(time.time() + off))
+            for d in (os.path.join(sp["dir"], day), os.path.join(sp["dir"], day, lens_sub)):
+                if not d:
+                    continue
+                try:
+                    os.makedirs(d, exist_ok=True)
+                except OSError:
+                    pass
+        out_pattern = os.path.join(sp["dir"], "%Y%m%d",
+                                   (lens_sub + "/") if lens_sub else "", "%H%M%S.mp4")
+        url = "%s/%s" % (GO2RTC_RTSP, sp["stream"])
+        target = int(sp.get("height") or 0)
+        # 清晰度：高于摄像头能力时按摄像头最高取（不放大）；能直接复制就不转码。
+        src_h = probe_height(url) if target else 0
+        transcode = bool(target and src_h and src_h > target)
+        if transcode:
+            log("INFO %s 清晰度 %s：源 %dp → 目标 %dp，转码录制" % (
+                sp["key"], sp.get("quality"), src_h, target))
+            codec = ["-vf", "scale=-2:%d" % target, "-c:v", "libx264",
+                     "-preset", "veryfast", "-crf", "23", "-c:a", "aac"]
+        else:
+            codec = ["-c", "copy"]
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "warning",
-            "-rtsp_transport", "tcp", "-i", "%s/%s" % (GO2RTC_RTSP, sp["stream"]),
-            "-c", "copy", "-f", "segment",
+            "-rtsp_transport", "tcp", "-i", url,
+            *codec, "-f", "segment",
             "-segment_time", str(SEGMENT_SECONDS),
             "-reset_timestamps", "1",
             "-strftime", "1",
-            os.path.join(sp["dir"], "%Y%m%d", "%H%M%S.mp4"),
+            out_pattern,
         ]
         try:
             fh = open(os.path.join(LOG_DIR, "camera-ffmpeg.log"), "a", encoding="utf-8")
@@ -288,16 +381,27 @@ class Supervisor:
             self._clean_dir(sp)
 
     @staticmethod
-    def _iter_files(base):
+    def _iter_files(base, lens_sub=""):
         out = []
-        for dirpath, _dirs, files in os.walk(base):
-            for fn in files:
-                full = os.path.join(dirpath, fn)
-                try:
-                    st = os.stat(full)
-                except OSError:
-                    continue
-                out.append((st.st_mtime, st.st_size, full))
+        try:
+            names = os.listdir(base)
+        except OSError:
+            return out
+        for date_name in names:
+            d = os.path.join(base, date_name)
+            if not os.path.isdir(d):
+                continue
+            start = os.path.join(d, lens_sub) if lens_sub else d
+            if not os.path.isdir(start):
+                continue
+            for dirpath, _dirs, files in os.walk(start):
+                for fn in files:
+                    full = os.path.join(dirpath, fn)
+                    try:
+                        st = os.stat(full)
+                    except OSError:
+                        continue
+                    out.append((st.st_mtime, st.st_size, full))
         out.sort()
         return out
 
@@ -305,7 +409,8 @@ class Supervisor:
         base = sp["dir"]
         if not os.path.isdir(base):
             return
-        files = self._iter_files(base)
+        sub = sp.get("lensSub") or ""
+        files = self._iter_files(base, sub)
         cutoff = time.time() - sp["days"] * 86400
         for mtime, _size, full in files:
             if mtime < cutoff:
@@ -315,9 +420,9 @@ class Supervisor:
                     pass
         if sp["quotaGB"] > 0:
             limit = sp["quotaGB"] * 1024 * 1024 * 1024
-            total = sum(size for _m, size, _f in self._iter_files(base))
+            total = sum(size for _m, size, _f in self._iter_files(base, sub))
             if total > limit and sp["onLimit"] == "overwrite":
-                for _m, size, full in self._iter_files(base):
+                for _m, size, full in self._iter_files(base, sub):
                     if total <= int(limit * 0.9):
                         break
                     try:
@@ -332,13 +437,13 @@ class Supervisor:
             return False
         if not os.path.isdir(sp["dir"]):
             return False
-        total = sum(size for _m, size, _f in self._iter_files(sp["dir"]))
+        total = sum(size for _m, size, _f in self._iter_files(sp["dir"], sp.get("lensSub") or ""))
         return total >= sp["quotaGB"] * 1024 * 1024 * 1024 * 0.98
 
     # -- 主循环 --
     def reconcile(self):
         specs = desired_specs()
-        accounts = camera_store.load_accounts()
+        accounts = load_xiaomi_tokens()
         self.ensure_go2rtc(specs, accounts)
 
         # 回收已退出的录制进程

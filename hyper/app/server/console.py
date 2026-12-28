@@ -4044,6 +4044,23 @@ def service_status():
     }
 
 
+def camera_status_summary(uid):
+    """顶部状态条用：监控是否开着、go2rtc 是否在跑、有几个镜头在录。"""
+    try:
+        st = camera_view(uid)
+    except Exception:
+        return {"enabled": False, "running": False, "recording": 0, "cameras": 0}
+    cams = st.get("cameras") or []
+    recording = sum(1 for c in cams for l in (c.get("lenses") or [])
+                    if (l.get("status") or {}).get("recording"))
+    return {
+        "enabled": bool(st.get("enabled", True)),
+        "running": bool((st.get("status") or {}).get("go2rtcRunning")),
+        "recording": recording,
+        "cameras": len(cams),
+    }
+
+
 def list_received(receive_dir=None):
     """列出接收目录里的文件。不传就回到全局 RECEIVE_DIR（旧行为）。"""
     out = []
@@ -4099,8 +4116,11 @@ def _camera_status_raw():
         return {}
 
 
-def camera_view(uid, state=None):
-    """把配置 + 实时状态合成前端要的形状（不含任何视频源凭据以外的敏感值）。"""
+def camera_view(uid, state=None, admin=False):
+    """把配置 + 实时状态合成前端要的形状（不含任何令牌）。
+
+    canEdit 决定前端是否显示写操作：监控配置只允许管理员改，普通用户只读。
+    """
     state = state or camera_store.load(uid)
     raw = _camera_status_raw()
     recs = raw.get("recorders") or {}
@@ -4118,19 +4138,263 @@ def camera_view(uid, state=None):
                 "error": str(r.get("error") or ""),
                 "stopped": bool(r.get("stopped")),
                 "streamReady": bool((streams.get(stream) or {}).get("ready")),
-                "hasSource": bool(lens.get("source")),
+                "hasSource": bool(cam.get("source") or cam.get("did")),
             }))
         cams.append(dict(cam, lenses=lenses))
     return {
         "storageRoot": state.get("storageRoot"),
+        "enabled": bool(state.get("enabled", True)),
+        "days": int(state.get("days") or camera_store.DEFAULT_DAYS),
+        "quality": state.get("quality") or camera_store.DEFAULT_QUALITY,
+        "dayOptions": list(camera_store.DAY_OPTIONS),
+        "qualities": [{"key": k, "label": v["label"], "height": v["height"]}
+                      for k, v in camera_store.QUALITIES.items()],
         "cameras": cams,
-        "xiaomiAccounts": sorted(camera_store.load_accounts().keys()),
+        "canEdit": bool(admin),
+        "xiaomiAccounts": [{"userId": a["userId"], "tail": a["tail"]}
+                           for a in load_xiaomi_creds()],
         "status": {
             "go2rtcRunning": bool((raw.get("go2rtc") or {}).get("running")),
             "updated": int(raw.get("updated") or 0),
             "disk": raw.get("disk") or {},
         },
     }
+
+
+def camera_xiaomi_list(account_id="", region="cn"):
+    """列出小米账号下的摄像头（走 go2rtc /api/xiaomi，它用应用已登录的令牌）。
+
+    返回按家庭分组的设备；家庭归属来自 core 发布的 miplay_homes.json。
+    """
+    out = {"ok": True, "accounts": [], "homes": [], "error": ""}
+    accounts = load_xiaomi_creds()
+    out["accounts"] = [{"userId": a["userId"], "tail": a["tail"]} for a in accounts]
+    homes = _core_homes()
+    groups = {}
+    for a in accounts:
+        uid = a["userId"]
+        if account_id and uid != account_id:
+            continue
+        url = "http://127.0.0.1:1984/api/xiaomi?id=%s&region=%s" % (
+            urllib.parse.quote(uid), urllib.parse.quote(region or "cn"))
+        try:
+            with urllib.request.urlopen(url, timeout=25) as r:
+                data = json.load(r)
+        except Exception as exc:
+            return {"ok": False, "accounts": out["accounts"], "homes": [],
+                    "error": "读取小米账号设备列表失败（go2rtc 未运行或令牌过期）：%s" % exc}
+        for src in (data.get("sources") or []):
+            u = urllib.parse.urlparse(src.get("url") or "")
+            qs = urllib.parse.parse_qs(u.query)
+            did = (qs.get("did") or [""])[0]
+            if not did:
+                continue
+            model = (qs.get("model") or [""])[0]
+            meta = homes.get(did) or {}
+            home_id = str(meta.get("home_id") or "")
+            home_name = str(meta.get("home_name") or "") or "未归属家庭"
+            g = groups.setdefault(home_id or ("-" + home_name), {
+                "home_id": home_id, "home_name": home_name, "cameras": []})
+            g["cameras"].append({
+                "did": did,
+                "name": str(src.get("name") or did),
+                "model": model,
+                "ip": u.hostname or "",
+                "accountId": uid,
+                "region": region or "cn",
+                "home_id": home_id,
+                "home_name": home_name,
+                "room_name": str(meta.get("room_name") or ""),
+                "dual": False,
+            })
+    out["homes"] = sorted(groups.values(), key=lambda x: x["home_name"])
+    return out
+
+
+CAMERA_ENABLED_FILE = os.path.join(VAR_DIR, "camera", "enabled.json")
+
+
+def _camera_probe_src(raw, channel=""):
+    """构造探测用的视频源：小米摄像头拼 xiaomi://，手动摄像头用填的 RTSP。"""
+    did = str(raw.get("did") or "").strip()
+    acc = str(raw.get("accountId") or "").strip()
+    ip = str(raw.get("ip") or "").strip()
+    model = str(raw.get("model") or "").strip()
+    if did and acc and ip and model:
+        region = str(raw.get("region") or "cn").strip() or "cn"
+        url = "xiaomi://%s:%s@%s?did=%s&model=%s" % (acc, region, ip, did, model)
+        if channel:
+            url += "&channel=%s" % channel
+        return url
+    return str(raw.get("source") or "").strip()
+
+
+_CAMERA_PROBE_LOCK = threading.Lock()
+_CAMERA_PROBE_PORTS = {"api": 1998, "rtsp": 8598, "webrtc": 18598}
+
+
+def _camera_probe_tokens():
+    """探测用的小米令牌（只写进临时配置，不落日志）。"""
+    out = {}
+    d = os.path.join(VAR_DIR, "xiaomi-credentials")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as fh:
+                j = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        uid = str(j.get("userId") or "").strip()
+        pt = str(j.get("passToken") or "").strip()
+        if uid.isdigit() and pt:
+            out[uid] = pt
+    return out
+
+
+def _probe_stream_tracks(src, timeout=12):
+    """用独立临时 go2rtc + ffprobe 数视频轨、读轨道名；返回 (ok, error, [names])。
+
+    不碰生产 go2rtc（它的配置由守护进程独占生成），探测完就杀进程删配置。
+    """
+    app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    go2rtc = ""
+    for cand in (os.path.join(APP_DIR, "bin", "go2rtc"),
+                 os.path.join(os.environ.get("TRIM_APPDEST", ""), "bin", "go2rtc"),
+                 os.path.join(app_root, "bin", "go2rtc"),
+                 "/vol1/@appcenter/mike-hyper/bin/go2rtc"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            go2rtc = cand
+            break
+    if not go2rtc:
+        return False, "找不到 go2rtc 可执行文件", []
+    if not _CAMERA_PROBE_LOCK.acquire(timeout=30):
+        return False, "已有一次识别在进行中，请稍后再试", []
+    cfg_path = "/tmp/camera-probe-%d.yaml" % os.getpid()
+    proc = None
+    try:
+        lines = [
+            "log:", "  level: error",
+            "api:", "  listen: \"127.0.0.1:%d\"" % _CAMERA_PROBE_PORTS["api"],
+            "rtsp:", "  listen: \"127.0.0.1:%d\"" % _CAMERA_PROBE_PORTS["rtsp"],
+            "webrtc:", "  listen: \"127.0.0.1:%d\"" % _CAMERA_PROBE_PORTS["webrtc"],
+            "streams:", "  p0: '%s'" % str(src).replace("'", "''"),
+        ]
+        tokens = _camera_probe_tokens()
+        if tokens:
+            lines.append("xiaomi:")
+            for uid in sorted(tokens):
+                lines.append("  %s: '%s'" % (uid, tokens[uid].replace("'", "''")))
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(cfg_path, 0o600)
+        proc = subprocess.Popen([go2rtc, "-c", cfg_path],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL)
+        api = "http://127.0.0.1:%d/api/streams" % _CAMERA_PROBE_PORTS["api"]
+        ready = False
+        for _ in range(20):
+            if proc.poll() is not None:
+                break
+            try:
+                urllib.request.urlopen(api, timeout=1).read()
+                ready = True
+                break
+            except Exception:
+                time.sleep(0.25)
+        if not ready:
+            return False, "探测用 go2rtc 启动失败", []
+        url = "rtsp://127.0.0.1:%d/p0" % _CAMERA_PROBE_PORTS["rtsp"]
+        tracks, err = [], ""
+        for attempt in range(2):
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-rtsp_transport", "tcp",
+                 "-show_entries", "stream=codec_type:stream_tags=title,handler_name",
+                 "-of", "json", url],
+                capture_output=True, text=True, timeout=timeout)
+            data = json.loads(out.stdout or "{}")
+            tracks = [s for s in (data.get("streams") or []) if s.get("codec_type") == "video"]
+            if tracks:
+                break
+            err = (out.stderr or "探测不到视频轨").strip()
+            if attempt == 0:
+                time.sleep(1.0)
+        if not tracks:
+            last = [x for x in err.splitlines() if x.strip()]
+            return False, (last[-1] if last else "探测不到视频轨")[:200], []
+        names = []
+        for i, t in enumerate(tracks):
+            tags = t.get("tags") or {}
+            nm = str(tags.get("title") or tags.get("handler_name") or "").strip()
+            names.append(nm[:30] or ("镜头%d" % (i + 1)))
+        return True, "", names
+    except subprocess.TimeoutExpired:
+        return False, "探测超时（摄像头无响应）", []
+    except Exception as exc:
+        return False, "探测失败：%s" % exc, []
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            os.unlink(cfg_path)
+        except OSError:
+            pass
+        _CAMERA_PROBE_LOCK.release()
+
+
+def camera_probe(raw):
+    """自动识别镜头数量与名称：先探默认通道，再依次探 1、2 号通道（最多 MAX_LENSES 个）。"""
+    src0 = _camera_probe_src(raw)
+    if not src0:
+        return {"ok": False, "dual": False, "lenses": [], "error": "没有可探测的视频源"}
+    ok0, err0, names0 = _probe_stream_tracks(src0)
+    if not ok0 or not names0:
+        return {"ok": False, "dual": False, "lenses": [], "error": err0 or "探测失败"}
+    max_lenses = int(getattr(camera_store, "MAX_LENSES", 4) or 4)
+    lenses = [{"name": names0[0], "channel": ""}]
+    # 同一路里有多条视频轨时按轨算镜头（通道号按顺序给，后面几条没有默认通道信息）
+    for i, nm in enumerate(names0[1:max_lenses], start=1):
+        lenses.append({"name": nm, "channel": str(i)})
+    if len(names0) == 1 and str(raw.get("did") or "").strip():
+        for ch in range(1, max_lenses):
+            src = _camera_probe_src(raw, channel=str(ch))
+            ok, _err, names = _probe_stream_tracks(src, timeout=8)
+            if not (ok and names):
+                break
+            lenses.append({"name": names[0], "channel": str(ch)})
+    return {"ok": True, "dual": len(lenses) > 1, "lenses": lenses, "error": ""}
+
+
+def read_camera_enabled():
+    """监控管理功能开关；缺文件按开启处理。"""
+    try:
+        with open(CAMERA_ENABLED_FILE, encoding="utf-8") as f:
+            return bool(json.load(f).get("enabled", True))
+    except Exception:
+        return True
+
+
+def save_camera_enabled(enabled):
+    try:
+        os.makedirs(os.path.dirname(CAMERA_ENABLED_FILE), exist_ok=True)
+        tmp = CAMERA_ENABLED_FILE + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"enabled": bool(enabled)}, f)
+        os.replace(tmp, CAMERA_ENABLED_FILE)
+        return True, "监控管理已开启" if enabled else "监控管理已关闭"
+    except Exception as exc:
+        return False, str(exc)
 
 
 
@@ -4173,6 +4437,10 @@ class Handler(BaseHTTPRequestHandler):
         uid = str(self.gw.get("uid") or "")
         if uid:
             return uid
+        return os.environ.get("MH_DEFAULT_UID", "1000")
+
+    def _camera_scope_uid(self):
+        """监控配置是设备级的：所有 fnOS 账号看同一份（主账号那份），只有管理员能改。"""
         return os.environ.get("MH_DEFAULT_UID", "1000")
 
     def _is_owner(self):
@@ -4525,13 +4793,20 @@ class Handler(BaseHTTPRequestHandler):
                 "defaultRoot": backup_info.user_container(uid) if uid else "",
             })
         if p == "/api/camera":
-            uid = self._scope_uid()
-            return self._json({"ok": True, **camera_view(uid)})
+            uid = self._camera_scope_uid()
+            return self._json({"ok": True, **camera_view(uid, admin=self._is_owner())})
+        if p == "/api/camera/xiaomi":
+            if not self._is_admin():
+                return self._json({"ok": False, "error": "仅管理员可加载小米账号下的摄像头"}, 403)
+            q = urllib.parse.parse_qs(parsed.query)
+            account_id = (q.get("account") or [""])[0]
+            region = (q.get("region") or ["cn"])[0]
+            return self._json(camera_xiaomi_list(account_id, region))
         if p == "/api/camera/status":
-            uid = self._scope_uid()
-            return self._json({"ok": True, **camera_view(uid)["status"]})
+            uid = self._camera_scope_uid()
+            return self._json({"ok": True, **camera_view(uid, admin=self._is_owner())["status"]})
         if p == "/api/camera/file":
-            uid = self._scope_uid()
+            uid = self._camera_scope_uid()
             q = urllib.parse.parse_qs(parsed.query)
             cam_id = (q.get("cam") or [""])[0]
             lens_id = (q.get("lens") or [""])[0]
@@ -4543,7 +4818,7 @@ class Handler(BaseHTTPRequestHandler):
             lens = next((l for l in cam.get("lenses") or [] if l.get("id") == lens_id), None)
             if not lens:
                 return self._json({"ok": False, "error": "没有这个镜头"}, 404)
-            base = camera_store.final_path(state.get("storageRoot") or "", lens.get("path", ""))
+            base = camera_store.lens_dir(state.get("storageRoot") or "", cam, lens)
             base_real = os.path.realpath(base)
             full = os.path.realpath(os.path.join(base, rel))
             if not (full == base_real or full.startswith(base_real + os.sep)):
@@ -4553,7 +4828,7 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_file(full)
             return
         if p == "/api/camera/recordings":
-            uid = self._scope_uid()
+            uid = self._camera_scope_uid()
             q = urllib.parse.parse_qs(parsed.query)
             cam = (q.get("cam") or [""])[0]
             day = (q.get("date") or [""])[0]
@@ -4685,6 +4960,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/status":
             data = service_status()
             data["remote"] = remote_status()
+            data["camera"] = camera_status_summary(os.environ.get("MH_DEFAULT_UID", "1000"))
             # 远程协助账号目录属于本机所有者：普通用户不该看到别人登录过哪些账号
             if not self._is_owner():
                 data["remote"] = dict(data["remote"], accounts=[])
@@ -4746,6 +5022,7 @@ class Handler(BaseHTTPRequestHandler):
                                "device_name_default": default_device_name(),
                                "mixplay_name": read_device_name(),
                                "remote_enabled": read_remote_enabled(),
+                               "camera_enabled": read_camera_enabled(),
                                "fs_broadcast_enabled": read_fs_broadcast_enabled()})
         if p == "/api/device-name":
             return self._json({"ok": True, "name": read_device_name(),
@@ -4989,7 +5266,7 @@ class Handler(BaseHTTPRequestHandler):
                           "/api/my-smb", "/api/account/qr", "/api/account/logout",
                           # 监控存储：配置按 fnOS 用户各存一份，普通用户改自己那份
                           "/api/camera/storage", "/api/camera/camera",
-                          "/api/camera/delete", "/api/camera/account",
+                          "/api/camera/delete", "/api/camera/settings", "/api/camera/probe",
                           "/api/fileshare/claim", "/api/diag/client",
                           # 2026-12-26 口径：这些设置按 fnOS 用户单独存，普通用户可改自己的那份
                           "/api/fileshare/revoke", "/api/backup/settings",
@@ -5052,7 +5329,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/backup/reception":
             return self._json(backup_reception.scan())
         if p == "/api/camera/storage":
-            uid = self._scope_uid()
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可修改监控配置"}, 403)
+            uid = self._camera_scope_uid()
             d = self._body_json()
             root = str(d.get("root") or "").strip()
             if not camera_store.valid_root(root):
@@ -5064,9 +5343,11 @@ class Handler(BaseHTTPRequestHandler):
             exists = os.path.isdir(root)
             writable = bool(exists and os.access(root, os.W_OK))
             return self._json({"ok": True, "storageRoot": root, "exists": exists,
-                               "writable": writable, **camera_view(uid, state)})
+                               "writable": writable, **camera_view(uid, state, admin=self._is_owner())})
         if p == "/api/camera/camera":
-            uid = self._scope_uid()
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可修改监控配置"}, 403)
+            uid = self._camera_scope_uid()
             d = self._body_json()
             raw = d.get("camera") if isinstance(d.get("camera"), dict) else d
             state = camera_store.load(uid)
@@ -5085,9 +5366,11 @@ class Handler(BaseHTTPRequestHandler):
                                        "error": "最多添加 %d 台摄像头" % camera_store.MAX_CAMERAS}, 400)
                 state["cameras"].append(cam)
             camera_store.save(uid, state)
-            return self._json({"ok": True, "camera": cam, "added": idx < 0, **camera_view(uid, state)})
+            return self._json({"ok": True, "camera": cam, "added": idx < 0, **camera_view(uid, state, admin=self._is_owner())})
         if p == "/api/camera/delete":
-            uid = self._scope_uid()
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可修改监控配置"}, 403)
+            uid = self._camera_scope_uid()
             d = self._body_json()
             cid = str(d.get("id") or "")
             state = camera_store.load(uid)
@@ -5096,23 +5379,39 @@ class Handler(BaseHTTPRequestHandler):
             if len(state["cameras"]) == before:
                 return self._json({"ok": False, "error": "没有这台摄像头"}, 404)
             camera_store.save(uid, state)
-            return self._json({"ok": True, **camera_view(uid, state)})
-        if p == "/api/camera/account":
-            uid = self._scope_uid()
+            return self._json({"ok": True, **camera_view(uid, state, admin=self._is_owner())})
+        if p == "/api/camera/settings":
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可修改监控配置"}, 403)
+            uid = self._camera_scope_uid()
             d = self._body_json()
-            accts = camera_store.load_accounts()
-            remove = str(d.get("remove") or "").strip()
-            if remove:
-                accts.pop(remove, None)
-                camera_store.save_accounts(accts)
-                return self._json({"ok": True, "accounts": sorted(accts.keys())})
-            parsed = camera_store.parse_account_line(d.get("line"))
-            if not parsed:
-                return self._json({"ok": False,
-                                   "error": "格式应为「小米账号数字ID: 令牌」，令牌来自 go2rtc 的 xiaomi 配置段"}, 400)
-            accts[parsed[0]] = parsed[1]
-            camera_store.save_accounts(accts)
-            return self._json({"ok": True, "accounts": sorted(accts.keys())})
+            state = camera_store.load(uid)
+            if "days" in d:
+                try:
+                    days = int(d.get("days"))
+                except (TypeError, ValueError):
+                    days = -1
+                if days not in camera_store.DAY_OPTIONS:
+                    return self._json({"ok": False,
+                                       "error": "循环天数只能是 1 / 3 / 5 / 7 / 30"}, 400)
+                state["days"] = days
+            if "quality" in d:
+                q = str(d.get("quality") or "")
+                if q not in camera_store.QUALITIES:
+                    return self._json({"ok": False, "error": "清晰度不在支持列表里"}, 400)
+                state["quality"] = q
+            if "enabled" in d:
+                state["enabled"] = bool(d.get("enabled"))
+            camera_store.save(uid, state)
+            return self._json({"ok": True, **camera_view(uid, state, admin=self._is_owner())})
+        if p == "/api/camera/probe":
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可修改监控配置"}, 403)
+            d = self._body_json()
+            raw = d.get("camera") if isinstance(d.get("camera"), dict) else d
+            if not isinstance(raw, dict):
+                return self._json({"ok": False, "error": "参数格式不对"}, 400)
+            return self._json(camera_probe(raw))
         if p == "/api/my-smb":
             uid = str(self.gw.get("uid") or "")
             name = str(self.gw.get("name") or "").strip()
@@ -5499,6 +5798,14 @@ class Handler(BaseHTTPRequestHandler):
         if p == REMOTE_ENABLED_SETTING:
             data = self._body_json()
             ok, msg = save_remote_enabled(bool(data.get("enabled")))
+            if not ok:
+                return self._json({"ok": False, "error": msg}, 400)
+            return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg})
+        if p == "/api/settings/camera-enabled":
+            if not self._is_admin():
+                return self._json({"ok": False, "error": "仅管理员可修改监控管理开关"}, 403)
+            data = self._body_json()
+            ok, msg = save_camera_enabled(bool(data.get("enabled")))
             if not ok:
                 return self._json({"ok": False, "error": msg}, 400)
             return self._json({"ok": True, "enabled": bool(data.get("enabled")), "message": msg})
