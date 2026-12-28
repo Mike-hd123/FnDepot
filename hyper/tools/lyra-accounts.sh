@@ -112,6 +112,8 @@ start_one() {
   if ! alive "$dir/kcp.pid"; then
     nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/mdns_advertiser.py" \
       --host "$KCP_HOST" --identity "$ident" --kcp-port "$port" --duration 0 \
+      --assist-port 0 \
+      --settings-file "${VAR_DIR}/lyra-settings.json" \
       >> "$dir/mdns.log" 2>&1 &
     echo $! > "$dir/mdns.pid"
     nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/native_udp_server.py" \

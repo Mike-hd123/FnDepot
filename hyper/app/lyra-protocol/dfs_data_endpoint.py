@@ -28,9 +28,10 @@ class DfsDataEndpoint:
     MAX_QUEUED_BYTES = 256 * 1024
 
     def __init__(self, host, peer_ip, server_channel_id, trans_key, packet_handler,
-                 user_security_key=b"", *, owner_alive=None):
+                 user_security_key=b"", *, owner_alive=None, port=0, port_count=1, proxy_ip=None):
         local_ip = ipaddress.ip_address(host)
         remote_ip = ipaddress.ip_address(peer_ip)
+        proxy_ip = ipaddress.ip_address(proxy_ip) if proxy_ip else None
         if local_ip.version != remote_ip.version:
             raise ValueError("Data endpoint address families must match")
         if not callable(packet_handler):
@@ -47,20 +48,38 @@ class DfsDataEndpoint:
             max_datagram_bytes=self.MAX_DATAGRAM_BYTES,
         )
         family = socket.AF_INET if local_ip.version == 4 else socket.AF_INET6
-        udp = socket.socket(family, socket.SOCK_DGRAM)
-        try:
-            udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.MAX_QUEUED_BYTES)
-            udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, self.MAX_QUEUED_BYTES)
-            udp.bind((str(local_ip), 0))
-            udp.setblocking(False)
-        except BaseException:
-            udp.close()
-            raise
+        udp = None
+        candidates = range(port, port + port_count) if port else (0,)
+        for candidate in candidates:
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.MAX_QUEUED_BYTES)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, self.MAX_QUEUED_BYTES)
+                sock.bind((str(local_ip), candidate))
+                sock.setblocking(False)
+                udp = sock
+                break
+            except OSError:
+                sock.close()
+        if udp is None:
+            if not port:
+                raise OSError("Unable to bind DFS data endpoint")
+            # 端口段全被占用时退回临时端口，避免整个 DFS 通道失败。
+            udp = socket.socket(family, socket.SOCK_DGRAM)
+            try:
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.MAX_QUEUED_BYTES)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, self.MAX_QUEUED_BYTES)
+                udp.bind((str(local_ip), 0))
+                udp.setblocking(False)
+            except BaseException:
+                udp.close()
+                raise
         self.socket = udp
         self.port = udp.getsockname()[1]
         self.closed = False
         self.failure = None
         self._peer_ip = remote_ip
+        self._proxy_ip = proxy_ip
         self._peer_address = None
         self._codec = data_codec
         self._kcp = transport
@@ -255,7 +274,7 @@ class DfsDataEndpoint:
             except ValueError:
                 events.append("data_peer_ip_rejected")
                 continue
-            if remote_ip != self._peer_ip:
+            if remote_ip != self._peer_ip and remote_ip != self._proxy_ip:
                 events.append("data_peer_ip_rejected")
                 continue
             if self._peer_address is not None and address != self._peer_address:

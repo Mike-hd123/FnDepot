@@ -161,17 +161,19 @@ def service_frame(name, app_name, trusted_types=1):
 
 
 def local_ipv4():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("192.168.5.1", 80))
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
+    # 优先默认路由，避免 192.168.5.1 被 EasyTier 等虚拟网接管后把
+    # 云端登记 IP 写成 tun 地址（手机端智能存储会按这个 IP 连接 KCP）。
+    for target in (("8.8.8.8", 80), ("192.168.5.1", 80)):
         try:
-            s.close()
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(target)
+                return s.getsockname()[0]
+            finally:
+                s.close()
         except OSError:
-            pass
+            continue
+    return "127.0.0.1"
 
 
 def publish(session_data, identity_dir, name="MePro", host=None, kcp_port=49520, full=False):

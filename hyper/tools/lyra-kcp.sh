@@ -44,28 +44,49 @@ if [ ! -f "$STORAGE_CONFIG" ]; then
 else
   # --account-storage 是开关（store_true）：accountKey 由运行时按身份目录推导
   STORAGE_ARGS=(--storage-config "$STORAGE_CONFIG" --account-storage)
-  # 文件共享广播名与妙播/设置页同名：把 device-name 写进运行时读取的 settings 文件
-  SETTINGS_FILE="${VAR_DIR}/lyra-settings.json"
-  DN="$(cat "${VAR_DIR}/device-name" 2>/dev/null | tr -d '\r\n')"
-  if [ -n "$DN" ]; then
-    python3 - "$SETTINGS_FILE" "$DN" <<'PYEOF' 2>/dev/null || :
+fi
+
+# 文件共享广播名与妙播/设置页同名：把 device-name 写进运行时读取的 settings 文件。
+# 只改 displayName 一个键，保留 broadcastTargets / deleteMode 等其它设置
+# （以前整份重写会把定向发现目标覆盖掉）。
+SETTINGS_FILE="${VAR_DIR}/lyra-settings.json"
+DN="$(cat "${VAR_DIR}/device-name" 2>/dev/null | tr -d '\r\n')"
+python3 - "$SETTINGS_FILE" "$DN" <<'PYEOF' 2>/dev/null || :
 import json, os, sys
 path, name = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding='utf-8') as f:
+        data = json.load(f)
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+settings = data.get('settings') if isinstance(data.get('settings'), dict) else {}
+if name:
+    settings['displayName'] = name
+data['settings'] = settings
 tmp = path + '.tmp'
 with open(tmp, 'w', encoding='utf-8') as f:
-    json.dump({'settings': {'displayName': name}}, f, ensure_ascii=False)
+    json.dump(data, f, ensure_ascii=False)
 os.chmod(tmp, 0o600)
+# 应用可能以 root 调脚本：文件必须归应用用户，否则 mdns（降权运行）读不到定向目标。
+try:
+    owner = os.stat(os.path.dirname(path))
+    os.chown(tmp, owner.st_uid, owner.st_gid)
+except OSError:
+    pass
 os.replace(tmp, path)
 PYEOF
-    STORAGE_ARGS+=(--settings-file "$SETTINGS_FILE")
-  fi
-fi
+STORAGE_ARGS+=(--settings-file "$SETTINGS_FILE")
+ADV_ARGS=(--settings-file "$SETTINGS_FILE")
 LINK_MEDIUM="${LYRA_LINK_MEDIUM:-128}"
 PIDFILE="${VAR_DIR}/lyra-kcp.pid"
 PID_ADV="${VAR_DIR}/lyra-mdns.pid"
+PID_PROXY="${VAR_DIR}/lyra-proxy.pid"
 LOG_DIR="${LYRA_LOG_DIR:-${VAR_DIR}}"
 LOG="${LOG_DIR}/lyra-kcp.log"
 LOG_ADV="${MH_LOG_DIR:-${VAR_DIR}}/lyra-mdns.log"
+LOG_PROXY="${MH_LOG_DIR:-${VAR_DIR}}/lyra-proxy.log"
 
 mkdir -p "$VAR_DIR"
 # 降权到指定用户执行；setpriv 会 exec 目标程序（PID 不变），$! 即为真实进程 PID。
@@ -88,10 +109,68 @@ alive_pid() {
 }
 alive() { alive_pid "$PIDFILE" "native_udp_server.py"; }
 adv_alive() { alive_pid "$PID_ADV" "mdns_advertiser.py"; }
+proxy_alive() { alive_pid "$PID_PROXY" "lyra_proxy.py"; }
+
+# 同网段代理配置（仅主 NAS 配置 proxyTargetHost 后启用）。
+proxy_configured() {
+  [ -f "$SETTINGS_FILE" ] && python3 - "$SETTINGS_FILE" <<'PYEOF' 2>/dev/null
+import json,sys
+try:
+    d=json.load(open(sys.argv[1],encoding='utf-8')).get('settings') or {}
+    sys.exit(0 if d.get('proxyTargetHost') else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+}
+proxy_settings() {
+  python3 - "$SETTINGS_FILE" <<'PYEOF' 2>/dev/null
+import json,sys
+d=json.load(open(sys.argv[1],encoding='utf-8')).get('settings') or {}
+def val(key, default):
+    v=d.get(key, default)
+    return v if v is not None else default
+print(val('proxyTargetHost',''))
+print(val('proxyListenKcpPort',49521))
+print(val('proxyTargetKcpPort',49520))
+print(val('proxyListenSmbPort',1446))
+print(val('proxyTargetSmbPort',1445))
+print(val('proxyDataPort',49522))
+print(val('proxyDataPortRange',16))
+PYEOF
+}
+start_proxy() {
+  proxy_configured || return 0
+  proxy_alive && return 0
+  local target listen_kcp target_kcp listen_smb target_smb data_port data_range
+  {
+    IFS= read -r target
+    IFS= read -r listen_kcp
+    IFS= read -r target_kcp
+    IFS= read -r listen_smb
+    IFS= read -r target_smb
+    IFS= read -r data_port
+    IFS= read -r data_range
+  } < <(proxy_settings)
+  [ -n "$target" ] || return 0
+  nohup "${PRIV[@]}" "$PY_BIN" "$PROTO/lyra_proxy.py" \
+    --listen-host "$KCP_HOST" --target-host "$target" --bind-host "$KCP_HOST" \
+    --udp "${listen_kcp}:${target_kcp}" --udp-range "${data_port}:${data_range}" \
+    --tcp "${listen_smb}:${target_smb}" >> "$LOG_PROXY" 2>&1 &
+  echo $! > "$PID_PROXY"
+}
+stop_proxy() {
+  if proxy_alive; then
+    local pid; pid="$(cat "$PID_PROXY")"
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 8); do kill -0 "$pid" 2>/dev/null || break; sleep 0.4; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_PROXY"
+}
 
 case "${1:-status}" in
   start)
-    if alive && adv_alive; then
+    if alive && adv_alive && { ! proxy_configured || proxy_alive; }; then
       echo "lyra-kcp 已在运行 kcp=$(cat "$PIDFILE") mdns=$(cat "$PID_ADV")"; exit 0
     fi
     [ -d "$PROTO" ] || { echo "缺少协议栈目录 $PROTO" >&2; exit 1; }
@@ -108,7 +187,7 @@ case "${1:-status}" in
     if ! adv_alive; then
       nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/mdns_advertiser.py" \
         --host "$KCP_HOST" --identity "$IDENTITY" --kcp-port "$KCP_PORT" \
-        --link-medium "$LINK_MEDIUM" --duration 0 >> "$LOG_ADV" 2>&1 &
+        --link-medium "$LINK_MEDIUM" --duration 0 "${ADV_ARGS[@]}" >> "$LOG_ADV" 2>&1 &
       echo $! > "$PID_ADV"
     fi
 
@@ -120,21 +199,25 @@ case "${1:-status}" in
       echo $! > "$PIDFILE"
     fi
 
+    start_proxy
+
     sleep 2
-    kcp_ok=no; adv_ok=no
+    kcp_ok=no; adv_ok=no; proxy_ok=no
     alive && kcp_ok=yes
     adv_alive && adv_ok=yes
-    if [ "$kcp_ok" = yes ] && [ "$adv_ok" = yes ]; then
-      echo "OK kcp=$(cat "$PIDFILE") mdns=$(cat "$PID_ADV")"
+    proxy_alive && proxy_ok=yes
+    if [ "$kcp_ok" = yes ] && [ "$adv_ok" = yes ] && { ! proxy_configured || [ "$proxy_ok" = yes ]; }; then
+      echo "OK kcp=$(cat "$PIDFILE") mdns=$(cat "$PID_ADV") proxy=$([ "$proxy_ok" = yes ] && cat "$PID_PROXY" || echo no)"
       # 顺带投影授权目录到每台设备（新设备/新授权在启动时自动补软链）
       [ -x "${SELF_DIR}/lyra-link.sh" ] && bash "${SELF_DIR}/lyra-link.sh" >/dev/null 2>&1 || :
     else
-      echo "启动失败(kcp=$kcp_ok mdns=$adv_ok)，看 $LOG / $LOG_ADV"
+      echo "启动失败(kcp=$kcp_ok mdns=$adv_ok proxy=$proxy_ok)，看 $LOG / $LOG_ADV / $LOG_PROXY"
       tail -6 "$LOG" 2>/dev/null; tail -6 "$LOG_ADV" 2>/dev/null
       exit 1
     fi
     ;;
   stop)
+    stop_proxy
     [ -x "${SELF_DIR}/lyra-smb.sh" ] && bash "${SELF_DIR}/lyra-smb.sh" stop || :
     for pair in "$PIDFILE:native_udp_server.py" "$PID_ADV:mdns_advertiser.py"; do
       pf="${pair%%:*}"; marker="${pair#*:}"
@@ -152,6 +235,9 @@ case "${1:-status}" in
     [ -x "${SELF_DIR}/lyra-smb.sh" ] && bash "${SELF_DIR}/lyra-smb.sh" status
     alive && echo "  KCP 运行中 pid=$(cat "$PIDFILE") port=${KCP_PORT}" || echo "  KCP 未运行"
     adv_alive && echo "  广播(共用) 运行中 pid=$(cat "$PID_ADV") kcp_port=${KCP_PORT}" || echo "  广播(共用) 未运行"
+    if proxy_configured; then
+      proxy_alive && echo "  同网段代理运行中 pid=$(cat "$PID_PROXY")" || echo "  同网段代理未运行"
+    fi
     ;;
   *) echo "用法: $0 start|stop|status" >&2; exit 2 ;;
 esac

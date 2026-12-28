@@ -344,6 +344,23 @@ def backup_related(path, backup_root):
     return p == root or p.startswith(root + "/") or root.startswith(p + "/")
 
 
+def camera_related(path):
+    """这个路径是不是监控录像存储根（含其上下级）。
+
+    监控目录由相机模块自己授权给应用（pickDir 会写进 TRIM_DATA_ACCESSIBLE_PATHS），
+    但它不是「文件管理授权目录」：不该投影成软链给手机，也不该能被手机删录像。
+    """
+    p = str(path or "").rstrip("/")
+    if not p:
+        return False
+    try:
+        import camera_store
+        roots = camera_store.storage_roots()
+    except Exception:
+        roots = []
+    return any(p == c or p.startswith(c + "/") or c.startswith(p + "/") for c in roots)
+
+
 def link_targets(uid, backup_root=""):
     """该用户可做软链接投影的目录 = 授权目录列表排除备份根相关项。"""
     if not backup_root:
@@ -352,7 +369,8 @@ def link_targets(uid, backup_root=""):
             backup_root = str(backup_info._container_dir() or "").rstrip("/")
         except Exception:
             backup_root = ""
-    return [p for p in folders(uid) if not backup_related(p, backup_root)]
+    return [p for p in folders(uid)
+            if not backup_related(p, backup_root) and not camera_related(p)]
 
 
 def add_folder(uid, path):

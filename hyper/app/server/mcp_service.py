@@ -304,6 +304,18 @@ def _t_switch(args):
     return _api(path, "POST", build(on), uid=_uid_arg(args), timeout=90)
 
 
+def _t_broadcast_targets(args):
+    """读取或设置定向发现的额外 IPv4 目标及协助广播开关。"""
+    if "targets" in args or "assist" in args:
+        body = {}
+        if "targets" in args:
+            body["targets"] = args.get("targets")
+        if "assist" in args:
+            body["assist"] = bool(args.get("assist"))
+        return _api("/api/settings/broadcast-targets", "POST", body, uid=_uid_arg(args))
+    return _api("/api/settings/broadcast-targets", uid=_uid_arg(args))
+
+
 def urllib_quote(s):
     from urllib.parse import quote
     return quote(str(s), safe="")
@@ -423,6 +435,15 @@ _TOOLS = [
          "enabled": {"type": "boolean"},
          "uid": {"type": "string", "description": "以哪个 fnOS 用户的身份执行（默认 1000）"}},
          "required": ["feature", "enabled"], "additionalProperties": False}},
+    {"name": "hyper_broadcast_targets", "run": _t_broadcast_targets,
+     "description": "读取或设置定向发现（额外 mDNS 广播目标）及协助广播：传 targets 列表保存目标（最多 32 个 IPv4），传 assist 布尔值切换协助广播；都不传则读取。协助广播仅处理文件管理，需两台 NAS 都开启。",
+     "inputSchema": {"type": "object", "properties": {
+         "targets": {"type": "array", "items": {"type": "string"},
+                     "description": "要保存的 IPv4 目标列表；传空数组清空；不传则读取"},
+         "assist": {"type": "boolean",
+                    "description": "协助广播开关：开启后检测列表里的其他 NAS 并互相中继文件管理公告"},
+         "uid": {"type": "string", "description": "以哪个 fnOS 用户的身份执行（默认 1000）"}},
+         "additionalProperties": False}},
 ]
 
 _BY_NAME = {t["name"]: t for t in _TOOLS}

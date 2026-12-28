@@ -452,10 +452,33 @@ class DfsRuntime:
                 _param_summary(getattr(rpc, 'last_params', None)),
                 getattr(rpc, 'last_code', 0), len(result), cost_ms))
             return result
+        def data_endpoint_settings():
+            """同网段代理时，数据端点使用固定端口并接受代理源地址。"""
+            port = 0
+            port_count = 1
+            proxy_ip = None
+            try:
+                if self.storage_config:
+                    settings_path = Path(self.storage_config).parent / 'lyra-settings.json'
+                    saved = json.loads(settings_path.read_text(encoding='utf-8'))
+                    saved = saved.get('settings') if isinstance(saved, dict) else {}
+                    saved = saved if isinstance(saved, dict) else {}
+                    if type(saved.get('dataPort')) is int and 1024 <= saved['dataPort'] <= 65535:
+                        port = saved['dataPort']
+                    if type(saved.get('dataPortRange')) is int and 1 <= saved['dataPortRange'] <= 64:
+                        port_count = saved['dataPortRange']
+                    if saved.get('advertiseHost'):
+                        proxy_ip = str(saved['advertiseHost']).strip()
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+            return port, port_count, proxy_ip
+
         def ready_port(request):
+            data_port, data_port_count, proxy_ip = data_endpoint_settings()
             endpoint = DfsDataEndpoint(local_ip or self.host, peer_ip, channel_id, request.trans_key,
                 packet_handler, user_security_key=request.user_security_key,
-                owner_alive=lambda: self.channels.get(channel_id) is channel and channel.logical_accepted)
+                owner_alive=lambda: self.channels.get(channel_id) is channel and channel.logical_accepted,
+                port=data_port, port_count=data_port_count, proxy_ip=proxy_ip)
             if rpc is not None:
                 endpoint.poll_replies = partial(rpc.poll_checksum, 'data')
                 endpoint.on_close = partial(rpc.cancel_checksum, 'data')

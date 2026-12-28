@@ -513,8 +513,18 @@ if __name__=="__main__":
         readiness=args.identity.parent/'runtime-ready.json'
         ready=json.loads(readiness.read_text()) if readiness.exists() else {}
         services=[service_frame('DistributedFile','com.milink.service')] if ready.get('pid')==__import__('os').getpid() and ready.get('dfs_ready') else []
-        return local_trusted_info(did,binding['account_uid'],device_name=storage_name(args.settings_file),services=services,ip=local_ip or args.host,uni_did=unique,
-            state_version=state_version,medium_types=128,kcp_port=args.port,trusted_group_info=make_account_group(key,cert))
+        advertised_host=None; advertised_port=None
+        try:
+            saved=json.loads(args.settings_file.read_text(encoding='utf-8')) if args.settings_file else {}
+            saved=saved.get('settings') if isinstance(saved,dict) else {}
+            saved=saved if isinstance(saved,dict) else {}
+            if saved.get('advertiseHost'): advertised_host=str(saved['advertiseHost']).strip()
+            if type(saved.get('advertiseKcpPort')) is int and 1024 <= saved['advertiseKcpPort'] <= 65535:
+                advertised_port=saved['advertiseKcpPort']
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return local_trusted_info(did,binding['account_uid'],device_name=storage_name(args.settings_file),services=services,ip=advertised_host or local_ip or args.host,uni_did=unique,
+            state_version=state_version,medium_types=128,kcp_port=advertised_port or args.port,trusted_group_info=make_account_group(key,cert))
     from cached_keys import VerifiedKeyCache,public_key_group
     key_cache=VerifiedKeyCache(binding['account_uid'],lambda:public_key_group(key))
     def make_session():

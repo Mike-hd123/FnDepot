@@ -7,6 +7,7 @@
 - 接收目录来自 RECEIVE_DIR 环境变量（cmd/main 从 $VAR/env 注入），不写死。
 """
 import base64
+import ipaddress
 import http.client
 import http.cookiejar
 import glob
@@ -208,6 +209,8 @@ REMOTE_ENABLED_FILE = os.path.join(VAR_DIR, "remote-enabled.json")
 MCP_ENABLED_FILE = os.path.join(VAR_DIR, "mcp-enabled.json")
 MCP_SETTING = "/api/settings/mcp-enabled"
 MCP_API = "/api/mcp"
+# 妙播广播开关：独立于 local_speaker.enabled（后者是声卡输出开关，不是服务开关）
+MIXPLAY_ENABLED_FILE = os.path.join(VAR_DIR, "mixplay-enabled.json")
 MIXPLAY_CONF_DIR = os.environ.get("MIXPLAY_CONF_DIR") or \
     "/var/apps/mike-hyper/shares/mike-hyper/mixplay/config"
 MIXPLAY_CONFIG = os.path.join(MIXPLAY_CONF_DIR, "config.json")
@@ -697,16 +700,31 @@ CLOUD_HEARTBEAT_STATE = {"ok": None, "at": 0, "fails": 0, "skipped": ""}
 
 
 def local_ipv4():
-    """本机对外 IPv4（UDP connect 技巧，不发包）。"""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """本机局域网 IPv4；优先默认路由，避免虚拟网/隧道抢走 192.168.5.1。"""
+    for target in (("8.8.8.8", 80), ("192.168.5.1", 53)):
         try:
-            s.connect(("192.168.5.1", 53))
-            return s.getsockname()[0]
-        finally:
-            s.close()
-    except OSError:
-        return ""
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(target)
+                return s.getsockname()[0]
+            finally:
+                s.close()
+        except OSError:
+            continue
+    return ""
+
+
+def _advertise_settings():
+    """可选的对外发布覆盖（用于同网段代理/多网段场景）。"""
+    try:
+        settings = load_lyra_settings().get("settings") or {}
+    except Exception:
+        settings = {}
+    host = str(settings.get("advertiseHost") or "").strip()
+    port = settings.get("advertiseKcpPort")
+    if type(port) is not int or not 1024 <= port <= 65535:
+        port = None
+    return host, port
 
 
 def _heartbeat_session():
@@ -776,7 +794,7 @@ def cloud_heartbeat_once():
         cur = os.path.realpath(_heartbeat_session())
         cur_uid = str(json.load(open(cur, encoding="utf-8")).get("userId") or "")
         name = (load_lyra_settings().get("settings") or {}).get("displayName") or default_device_name()
-        host = local_ipv4()
+        host = _advertise_settings()[0] or local_ipv4()
         idx = 0
         for acc in load_backup_accounts():
             key = str(acc.get("accountKey") or "")
@@ -911,12 +929,15 @@ def cloud_registration(action, account_key="", did=""):
             own = _cloud_account_kcp_port(account_key)
             if own:
                 port = str(own)
+        adv_host, adv_port = _advertise_settings()
+        if is_main and adv_port:
+            port = str(adv_port)
         cmd = ["/usr/bin/python3", os.path.join(here, "miconnect_publish.py"),
                "--session", session, "--identity", identity, "--kcp-port", port]
         try:
             name = (load_lyra_settings().get("settings") or {}).get("displayName") or default_device_name()
             cmd += ["--name", str(name)]
-            ip = local_ipv4()
+            ip = adv_host or local_ipv4()
             if ip:
                 cmd += ["--host", ip]
         except Exception:
@@ -974,6 +995,54 @@ def save_lyra_setting(key, value):
         json.dump(data, f, ensure_ascii=False)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+MAX_BROADCAST_TARGETS = 32
+
+
+def normalize_broadcast_targets(values):
+    """定向发现目标：最多 32 个有效 IPv4（不含回环/链路本地/组播/保留），去重。
+
+    与 mdns_advertiser.py / discovery_targets.py 的校验口径保持一致。
+    """
+    if values is None:
+        return [], ""
+    if not isinstance(values, list):
+        return None, "目标列表格式不对"
+    if len(values) > MAX_BROADCAST_TARGETS:
+        return None, "定向发现最多添加 %d 个目标 IP" % MAX_BROADCAST_TARGETS
+    out = []
+    for i, v in enumerate(values):
+        s = v.strip() if isinstance(v, str) else ""
+        try:
+            a = ipaddress.IPv4Address(s)
+        except (ipaddress.AddressValueError, TypeError):
+            return None, ("第 %d 个广播目标应为有效 IPv4 地址，不支持回环、链路本地、"
+                          "组播或保留地址" % (i + 1))
+        first = int(a) >> 24
+        if not (0 < first < 224) or a.is_loopback or a.is_link_local:
+            return None, ("第 %d 个广播目标应为有效 IPv4 地址，不支持回环、链路本地、"
+                          "组播或保留地址" % (i + 1))
+        s = str(a)
+        if s not in out:
+            out.append(s)
+    return out, ""
+
+
+def load_broadcast_targets():
+    settings = load_lyra_settings().get("settings")
+    if not isinstance(settings, dict):
+        return []
+    raw = settings.get("broadcastTargets")
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw if isinstance(x, str)]
+
+
+def load_assist_broadcast():
+    """协助广播开关：只有显式开启才允许探测/中继其他 NAS 的公告。"""
+    settings = load_lyra_settings().get("settings")
+    return bool(isinstance(settings, dict) and settings.get("assistBroadcast") is True)
 
 
 def delete_mode(uid=None):
@@ -1066,6 +1135,7 @@ REMOTE_ENABLED_SETTING = "/api/settings/remote-enabled"
 CLOUD_REG_SETTING = "/api/cloud-registration"
 LOGGING_SETTING = "/api/settings/logging"
 DELETE_MODE_SETTING = "/api/settings/delete-mode"
+BROADCAST_TARGETS_SETTING = "/api/settings/broadcast-targets"
 DELETE_MODES = ("system", "direct")
 DELETE_MODE_LABELS = {"system": "放到系统回收站", "direct": "直接删除"}
 LOG_DIR = os.environ.get("LOG_DIR") or os.path.join(
@@ -2693,6 +2763,27 @@ def save_mcp_enabled(enabled):
     return True, ("AI 接口已开启（秘钥 = 管理员权限，别外传）" if enabled else "AI 接口已关闭")
 
 
+def read_mixplay_enabled():
+    """妙播广播服务开关；缺文件按开启处理（兼容老安装）。"""
+    try:
+        with open(MIXPLAY_ENABLED_FILE, encoding="utf-8") as f:
+            return bool(json.load(f).get("enabled", True))
+    except Exception:
+        return True
+
+
+def save_mixplay_enabled(enabled):
+    try:
+        tmp = MIXPLAY_ENABLED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"enabled": bool(enabled)}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, MIXPLAY_ENABLED_FILE)
+    except Exception as e:
+        return False, "写入妙播开关失败：%s" % e
+    return True, ""
+
+
 def read_fs_broadcast_enabled():
     """文件共享广播开关；它同时决定「文件管理」与「备份信息」两个侧边栏入口。"""
     try:
@@ -4038,7 +4129,7 @@ def service_status():
                     "bind": "127.0.0.1",
                     "receive_status": mixplay_receive_status(mix_pid),
                     "device": _current_audio_config().get("device", "default"),
-                    "enabled": bool(_current_audio_config().get("enabled", True))},
+                    "enabled": read_mixplay_enabled()},
         "audio": {"group_ready": audio_group_ready(), "device": _current_audio_config().get("device", "default")},
         "gateway": {"panel": "/app/mike-hyper", "socket": "app.sock"},
     }
@@ -4160,6 +4251,22 @@ def _camera_backfill_mac(uid, state):
     return changed
 
 
+def camera_scope_uid():
+    """监控配置的设备级归属 uid：MH_DEFAULT_UID → 现有用户里最小的 uid → 1000。
+
+    监控配置是设备级的（所有 fnOS 账号共用一份，只有管理员能改），
+    不按 fnOS 用户各存一份；这里保证落到一个真实存在的用户目录。
+    """
+    uid = str(os.environ.get("MH_DEFAULT_UID") or "").strip()
+    if uid.isdigit():
+        return uid
+    try:
+        names = sorted(n for n in os.listdir(os.path.join(VAR_DIR, "users")) if n.isdigit())
+    except OSError:
+        names = []
+    return names[0] if names else "1000"
+
+
 def camera_view(uid, state=None, admin=False):
     """把配置 + 实时状态合成前端要的形状（不含任何令牌）。
 
@@ -4184,7 +4291,12 @@ def camera_view(uid, state=None, admin=False):
                 "streamReady": bool((streams.get(stream) or {}).get("ready")),
                 "hasSource": bool(cam.get("source") or cam.get("did")),
             }))
-        cams.append(dict(cam, lenses=lenses))
+        cam_out = dict(cam, lenses=lenses)
+        if not admin:
+            # 普通用户只读：RTSP 源里可能带用户名密码，不能下发
+            cam_out["source"] = ""
+            cam_out["sourceMasked"] = bool(cam.get("source"))
+        cams.append(cam_out)
     return {
         "storageRoot": state.get("storageRoot"),
         "enabled": bool(state.get("enabled", True)),
@@ -4380,8 +4492,11 @@ def _probe_stream_tracks(src, timeout=12):
         names = []
         for i, t in enumerate(tracks):
             tags = t.get("tags") or {}
-            nm = str(tags.get("title") or tags.get("handler_name") or "").strip()
-            names.append(nm[:30] or ("镜头%d" % (i + 1)))
+            nm = str(tags.get("title") or tags.get("handler_name") or "").strip()[:30]
+            # 轨道标签是外部输入，不能直接当目录名：不合法就按序号起名
+            if not camera_store.valid_lens_name(nm):
+                nm = "镜头%d" % (i + 1)
+            names.append(nm)
         return True, "", names
     except subprocess.TimeoutExpired:
         return False, "探测超时（摄像头无响应）", []
@@ -4492,7 +4607,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _camera_scope_uid(self):
         """监控配置是设备级的：所有 fnOS 账号看同一份（主账号那份），只有管理员能改。"""
-        return os.environ.get("MH_DEFAULT_UID", "1000")
+        return camera_scope_uid()
 
     def _is_owner(self):
         """管理权限（2026-12-27 口径统一）：**fnOS 管理员即可**，不再区分 uid 1000。
@@ -4849,7 +4964,7 @@ class Handler(BaseHTTPRequestHandler):
             _camera_backfill_mac(uid, st)
             return self._json({"ok": True, **camera_view(uid, st, admin=self._is_owner())})
         if p == "/api/camera/xiaomi":
-            if not self._is_admin():
+            if not self._is_owner():
                 return self._json({"ok": False, "error": "仅管理员可加载小米账号下的摄像头"}, 403)
             q = urllib.parse.parse_qs(parsed.query)
             account_id = (q.get("account") or [""])[0]
@@ -5013,7 +5128,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/status":
             data = service_status()
             data["remote"] = remote_status()
-            data["camera"] = camera_status_summary(os.environ.get("MH_DEFAULT_UID", "1000"))
+            data["camera"] = camera_status_summary(camera_scope_uid())
             # 远程协助账号目录属于本机所有者：普通用户不该看到别人登录过哪些账号
             if not self._is_owner():
                 data["remote"] = dict(data["remote"], accounts=[])
@@ -5167,6 +5282,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == DELETE_MODE_SETTING:
             return self._json({"ok": True, "delete_mode": delete_mode(self._scope_uid()),
                                "modes": list(DELETE_MODES), "labels": DELETE_MODE_LABELS})
+        if p == BROADCAST_TARGETS_SETTING:
+            return self._json({"ok": True, "targets": load_broadcast_targets(),
+                               "assist": load_assist_broadcast(),
+                               "max": MAX_BROADCAST_TARGETS})
         if p == "/api/settings/logging":
             level, days = load_logging_config(self._scope_uid())
             return self._json({"ok": True, "level": level, "keep_days": days,
@@ -5215,7 +5334,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 系统里真实授权给本应用的目录（应用只能读到这些）
                 try:
                     shared = [f for f in trim_api.shared_folders()
-                              if not _is_backup_authorized_path(f) and _mine(f)]
+                              if not _is_backup_authorized_path(f)
+                              and not users_map.camera_related(f) and _mine(f)]
                 except Exception:
                     shared = []
                 shared_set = set(str(f).rstrip("/") for f in shared)
@@ -5237,6 +5357,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 2026-12-27 用户反馈：这条以前以「⛓ 备份目录…」形式挂在列表末尾，
                     # 主账号有、子账号没有，看着像多出来的目录 → 直接不列（rows / excluded 都不放）。
                     if users_map.backup_related(p2, out["backup_root"]):
+                        continue
+                    # 监控录像目录不进文件管理列表（不给手机投影/删除录像）
+                    if users_map.camera_related(p2):
                         continue
                     name = os.path.basename(p2) or p2
                     rows.append({
@@ -5317,7 +5440,8 @@ class Handler(BaseHTTPRequestHandler):
     # 只串一个小米账号），所以普通用户也要能扫码登录 / 退出自己的那份。
     _POST_USER_ALLOWED = ("/api/send", "/api/refresh", "/api/ping", "/api/backup/verify",
                           "/api/my-smb", "/api/account/qr", "/api/account/logout",
-                          # 监控存储：配置按 fnOS 用户各存一份，普通用户改自己那份
+                          # 监控配置是设备级的（所有 fnOS 账号共用一份，只有管理员能改）；
+                          # 这里列出来只为让非管理员拿到处理函数里的明确 403 提示，不是授权写
                           "/api/camera/storage", "/api/camera/camera",
                           "/api/camera/delete", "/api/camera/settings", "/api/camera/probe",
                           "/api/fileshare/claim", "/api/diag/client",
@@ -5720,6 +5844,9 @@ class Handler(BaseHTTPRequestHandler):
                 msg = "妙播 接收端已停用"
             if not ok:
                 return self._json({"ok": False, "error": err}, 500)
+            ok, err = save_mixplay_enabled(enabled)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 500)
             return self._json({"ok": True, "devices": devices, "enabled": enabled,
                                "localEnabled": local_enabled, "message": msg})
         if p == "/api/miplay/account":
@@ -5958,6 +6085,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": msg}, 400)
             return self._json({"ok": True, "delete_mode": delete_mode(self._scope_uid()),
                                "message": msg})
+        if p == BROADCAST_TARGETS_SETTING:
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可修改定向发现"}, 403)
+            data = self._body_json()
+            targets = load_broadcast_targets()
+            if "targets" in data:
+                targets, err = normalize_broadcast_targets(data.get("targets"))
+                if err:
+                    return self._json({"ok": False, "error": err}, 400)
+            if "assist" in data and not isinstance(data.get("assist"), bool):
+                return self._json({"ok": False, "error": "协助广播开关必须是布尔值"}, 400)
+            try:
+                if "targets" in data:
+                    save_lyra_setting("broadcastTargets", targets)
+                if "assist" in data:
+                    save_lyra_setting("assistBroadcast", bool(data.get("assist")))
+            except Exception as exc:
+                return self._json({"ok": False, "error": "写入设置失败：%s" % exc}, 500)
+            return self._json({"ok": True, "targets": targets,
+                               "assist": load_assist_broadcast(),
+                               "message": "已保存定向发现（%d 个目标，协助广播%s）"
+                                          % (len(targets), "已开启" if load_assist_broadcast() else "已关闭")})
         if p == ACCOUNT_SCOPE_SETTING:
             data = self._body_json()
             ok, err = save_account_scope(str(data.get("account_scope") or ""))
@@ -6003,6 +6152,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({
                     "ok": False,
                     "error": "备份目录（%s）不能加进软链接列表：它本身就是软链接的挂载位置，加进去会形成循环" % _bkroot,
+                }, 400)
+            if users_map.camera_related(norm):
+                return self._json({
+                    "ok": False,
+                    "error": "监控录像目录不能加进文件管理列表（避免手机经软链看到或删除录像）",
                 }, 400)
             if not os.path.isdir(norm):
                 return self._json({"ok": False, "error": "目录不存在或不可读：%s" % norm}, 400)

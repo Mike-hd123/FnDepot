@@ -390,3 +390,11 @@ body[data-owner="0"] .owner-nav{display:none}
 .panel-sec .kv:empty{display:none}
 #mcpPanel .fs-inline{margin-top:10px}
 .panel-sec .note{margin:8px 0 0}
+
+/* 定向发现：额外广播目标列表（2026-12-28） */
+.discovery-list{display:flex;flex-direction:column;gap:8px;margin:10px 0}
+.discovery-row{display:flex;align-items:center;gap:8px}
+.discovery-row input{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:10px;font-family:ui-monospace,monospace;font-size:13px;background:#fff;color:var(--ink)}
+.discovery-row input[aria-invalid="true"]{border-color:#b35e56}
+.discovery-row .ghost{padding:4px 10px;font-size:12px}
+#discoveryPanel .actions{align-items:center;gap:10px}

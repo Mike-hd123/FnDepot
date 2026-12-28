@@ -365,10 +365,12 @@ async function loadStatus() {
   if (aboutVer) aboutVer.textContent = 'v' + (s.version || '-');
   const m = s.mixplay || {};
   const a = s.audio || {};
-  $('#mixEnabled').checked = !!m.running;
-  $('#mixEnabledLabel').textContent = m.running ? '启用' : '停用';
-  // 按开关（enabled）判断：进程意外挂了入口仍在，用户还能进去看状态
-  navState.mixplay = m.enabled !== false;
+  // 开关状态看配置 enabled，不看进程 running：进程意外挂了入口仍在，
+  // 但用户主动关闭开关时，入口必须跟着隐藏。
+  const mixOn = m.enabled !== false;
+  $('#mixEnabled').checked = mixOn;
+  $('#mixEnabledLabel').textContent = mixOn ? '启用' : '停用';
+  navState.mixplay = mixOn;
   applyNavVisibility();
   ensureVisiblePage();
   $('#mixStatus').innerHTML =
@@ -652,6 +654,68 @@ async function saveDeviceName() {
   await Promise.all([loadStatus(), loadAudio()]);
 }
 if ($('#saveDeviceName')) $('#saveDeviceName').addEventListener('click', saveDeviceName);
+
+/* ── 定向发现（broadcastTargets）：向额外 IP 发送 mDNS 公告 ─────────── */
+const DISC_MAX = 32;
+function discRender(targets) {
+  const box = $('#discoveryList');
+  if (!box) return;
+  const list = Array.isArray(targets) ? targets : [];
+  box.innerHTML = list.length
+    ? list.map((t, i) => '<div class="discovery-row">' +
+        '<input type="text" inputmode="decimal" maxlength="15" data-broadcast-target value="' + esc(t) + '" placeholder="10.20.0.255" aria-label="广播目标 ' + (i + 1) + '">' +
+        '<button class="ghost" type="button" data-disc-del="' + i + '">删除</button></div>').join('')
+    : '<p class="note">尚未添加额外目标</p>';
+  const cnt = $('#discoveryCount');
+  if (cnt) cnt.textContent = list.length + '/' + DISC_MAX;
+}
+function discAssistRender(on) {
+  const box = $('#assistBroadcast');
+  if (box) box.checked = !!on;
+  const label = $('#assistBroadcastLabel');
+  if (label) label.textContent = (on ? '已开启' : '关闭') + ' · 仅文件管理，需两台 NAS 都开启';
+}
+async function loadDiscoveryTargets() {
+  try {
+    const r = await api('/api/settings/broadcast-targets');
+    if (r && r.ok) { discRender(r.targets || []); discAssistRender(!!r.assist); }
+  } catch (e) { /* 读取失败不打断设置页 */ }
+}
+function discValues() {
+  const box = $('#discoveryList');
+  if (!box) return [];
+  return [...box.querySelectorAll('[data-broadcast-target]')].map((i) => i.value.trim()).filter(Boolean);
+}
+if ($('#discoveryAdd')) $('#discoveryAdd').addEventListener('click', () => {
+  const vals = discValues();
+  if (vals.length >= DISC_MAX) { toast('定向发现最多添加 ' + DISC_MAX + ' 个目标 IP', true); return; }
+  vals.push('');
+  discRender(vals);
+  const box = $('#discoveryList');
+  const last = box && box.querySelector('[data-broadcast-target]:last-of-type');
+  if (last) last.focus();
+});
+if ($('#discoveryList')) $('#discoveryList').addEventListener('click', (e) => {
+  const b = e.target.closest ? e.target.closest('[data-disc-del]') : null;
+  if (!b) return;
+  const vals = discValues();
+  vals.splice(Number(b.dataset.discDel), 1);
+  discRender(vals);
+});
+async function saveDiscovery() {
+  const vals = discValues();
+  const bad = vals.find((v) => !/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(v));
+  if (bad) { toast('广播目标应为有效 IPv4 地址：' + bad, true); return; }
+  const assist = !!($('#assistBroadcast') && $('#assistBroadcast').checked);
+  const r = await api('/api/settings/broadcast-targets', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: vals, assist})});
+  if (!r || !r.ok) { toast('保存失败：' + ((r && r.error) || '未知错误'), true); return; }
+  discRender(r.targets || []);
+  discAssistRender(!!r.assist);
+  toast(r.message || '已保存');
+}
+if ($('#discoverySave')) $('#discoverySave').addEventListener('click', saveDiscovery);
+if ($('#assistBroadcast')) $('#assistBroadcast').addEventListener('change', saveDiscovery);
 if ($('#resetDeviceName')) $('#resetDeviceName').addEventListener('click', async () => {
   const r = await api('/api/device-name');
   if (!r || !r.default) { toast('读取设备名失败', true); return; }
@@ -2686,6 +2750,7 @@ const ADMIN_HIDE = [
   // 备份设置 / 删除方式 2026-12-26 起按 fnOS 用户单独存，普通用户可改自己那份
   'bkpCleanup',
   'saveDeviceName', 'resetDeviceName', 'saveLogging', 'dlLogs',
+  'discoveryAdd', 'discoverySave',
   'saveMiplayOutputs', 'miplayAccountBox', 'miplayAccountSelect',
   'acctLogin', 'regPublish', 'regRetire',
   // 2026-12-26 补漏：设置类下拉、危险操作、日志入口都不该给普通用户
@@ -2695,6 +2760,7 @@ const ADMIN_HIDE = [
 ];
 // 开关类保留可见（要看得到当前状态），只禁操作
 const ADMIN_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast', 'remoteEnabled', 'cameraEnabled',
+  'assistBroadcast',
                        // 广播名是全局设置：普通用户只读（接收目录已改为按用户各一份）
                        'deviceName',
                        // 定时维护是全局设置：普通用户只读（执行时按用户逐个跑）
@@ -3157,7 +3223,7 @@ window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersM
   await handleAuthCallback();
   await loadWhoami();          // 先认人，再决定哪些按钮出现
   await loadStatus();
-  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadMySmb()]);
+  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadMySmb(), loadDiscoveryTargets()]);
   applyPermissions();   // 上面几个 load 会重设按钮的 class，这里再压一次
   loadMcp();            // 认完人再拉 AI 接口状态（面板 admin-only）
   // 页面在后台时不轮询，回到前台立刻补一次（省电、省日志）

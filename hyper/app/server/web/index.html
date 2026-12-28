@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261228cam7">
-<link rel="stylesheet" href="monitor.css?v=20261228cam7">
+<link rel="stylesheet" href="style.css?v=20261228cam9">
+<link rel="stylesheet" href="monitor.css?v=20261228cam9">
 </head>
 <body>
 <div class="app">
@@ -128,7 +128,7 @@
           </div>
           <p class="note" id="camRootManualHint"></p>
         </div>
-        <p class="note">点按钮在本机存储卷上选目录并授权给澎湃互联，<b>授权成功即生效</b>。录像写在 <code class="cam-code">&lt;根目录&gt;/&lt;摄像头ID前8位&gt;/&lt;日期&gt;/[镜头名，多镜头才有]/时分秒.mp4</code>。</p>
+        <p class="note">点按钮在本机存储卷上选目录并授权给澎湃互联，<b>授权成功即生效</b>。录像写在 <code class="cam-code">&lt;根目录&gt;/&lt;设备MAC&gt;/[镜头名，多镜头才有]/&lt;日期&gt;/时分秒.mp4</code>。</p>
         <div class="cam-set-row">
           <label>循环天数<select id="camDays"></select></label>
           <label>清晰度<select id="camQuality"></select></label>
@@ -144,7 +144,7 @@
             <button id="camAdd" class="primary" type="button">+ 添加摄像头</button>
           </div>
         </div>
-        <p class="note cam-list-note">从「小米账号 → 家庭 → 摄像头」选择要录的摄像头；点卡片可改名称、镜头、清晰度、循环天数。</p>
+        <p class="note cam-list-note">从「小米账号 → 家庭 → 摄像头」选择要录的摄像头；点卡片可改名称、镜头，以及每个镜头单独的启用、清晰度、循环天数与占用上限。</p>
         <div id="camCards" class="cam-grid" aria-live="polite"></div>
       </div>
 
@@ -457,6 +457,22 @@
         <p class="note" id="broadcastHint">名称改一次两边同步。</p>
       </div>
 
+      <div class="panel admin-only" id="discoveryPanel">
+        <div class="panel-head"><h3>定向发现</h3><span class="hint" id="discoveryHint">向指定 IP 发送发现公告</span></div>
+        <div class="switch-line">
+          <label class="switch"><input type="checkbox" id="assistBroadcast"><span></span><b>协助广播</b></label>
+          <span class="switch-tip" id="assistBroadcastLabel">关闭 · 仅文件管理，需两台 NAS 都开启</span>
+        </div>
+        <p class="note">可添加多个手机 IPv4 或网段广播地址。保存后，NAS 会向这些地址发送发现公告。开启「协助广播」后，列表里的其他 NAS 会先检测能否直接 IP 访问，再互相中继文件管理公告。</p>
+        <div id="discoveryList" class="discovery-list"></div>
+        <div class="actions">
+          <button id="discoveryAdd" class="ghost" type="button">＋ 添加 IP</button>
+          <span class="hint" id="discoveryCount">0/32</span>
+          <button id="discoverySave" class="primary" type="button">保存</button>
+        </div>
+        <p class="note">手机可能忽略直接发来的公告。不同 VLAN 之间的自动发现通常需要网关转发 mDNS（UDP 5353）。</p>
+      </div>
+
       <!-- AI 接口（MCP）：开关打开才监听 127.0.0.1:18083；持有秘钥 = 管理员全部权限 -->
       <div class="panel admin-only" id="mcpPanel">
         <div class="panel-head"><h3>AI 接口（MCP）</h3><span class="hint" id="mcpState">读取中…</span></div>
@@ -522,7 +538,7 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261228cam7"></script>
-<script type="module" src="monitor.js?v=20261228cam7"></script>
+<script type="module" src="app.js?v=20261228mix1"></script>
+<script type="module" src="monitor.js?v=20261228cam9"></script>
 </body>
 </html>

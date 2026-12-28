@@ -1,5 +1,5 @@
 /* ── 监控管理（2026-12-28 重做）────────────────────────────────────────
-   配置存服务端（按 fnOS 用户各一份），go2rtc 拉流 + ffmpeg 分段录制由
+   配置存服务端（设备级一份，仅管理员可改），go2rtc 拉流 + ffmpeg 分段录制由
    tools/lyra-camera-agent.py 执行；本页负责读写配置、展示状态与录像。
    存储根由宿主「选择目录并授权」写入，不再手填路径。
    ─ 模块作用域独立，DOM 工具与 app.js 里的同名函数互不干扰。 */
@@ -54,6 +54,7 @@ let camEditingId = '';
 let camLastFocus = null;
 let camLoaded = false;
 let camPollTimer = null;
+let camPollTick = 0;
 let camXiaomi = { accounts: [], homes: [], loaded: false, error: '' };
 let camSaving = false;
 
@@ -136,7 +137,7 @@ function camCardHtml(c) {
     const on = c.enabled && l.enabled !== false;
     const q = camQualityLabel((l.quality) || c.quality, c);
     const d = (l.days || c.days || cameraState.days);
-    return '<div class="cam-lens' + (on ? '' : ' off') + '">' +
+    return '<div class="cam-lens' + (on ? '' : ' off') + '" data-lens-id="' + esc(l.id || '') + '">' +
       '<span class="cam-lens-k">' + esc(l.name || l.id) + '</span>' +
       '<span class="cam-lens-q">' + esc(q) + '</span>' +
       '<span class="cam-lens-d">' + esc(d + ' 天') + '</span>' +
@@ -151,7 +152,7 @@ function camCardHtml(c) {
     '</span>' +
     '<span class="cam-body">' +
       '<span class="cam-name">' + esc(c.name) + '</span>' +
-      '<span class="cam-model">' + esc(c.model || (c.source ? '手动 RTSP' : '小米摄像头')) +
+      '<span class="cam-model">' + esc(c.model || ((c.source || c.sourceMasked) ? '手动 RTSP' : '小米摄像头')) +
         (c.homeName ? ' · ' + esc(c.homeName) : '') + '</span>' +
       '<span class="cam-lens-list">' + lensHtml + '</span>' +
       '<span class="cam-sum">' + esc('预计占用 ' + camEstText(camCamBytes(c))) + '</span>' +
@@ -319,7 +320,7 @@ function camNewDraft() {
     id: '', name: '', did: '', model: '', ip: '', accountId: '', region: 'cn',
     homeId: '', homeName: '', roomName: '', mac: '', source: '',
     enabled: true, dual: false, quality: '', days: 0,
-    lenses: [{ name: '主摄', channel: '', enabled: true }],
+    lenses: [{ name: '主摄', channel: '', enabled: true, quality: '', days: 0, quotaGB: 0, onLimit: 'overwrite' }],
     mode: 'xiaomi',
   };
 }
@@ -336,7 +337,11 @@ function camOpenDrawer(id, opener) {
       homeId: c.homeId || '', homeName: c.homeName || '', roomName: c.roomName || '', mac: c.mac || '',
       source: c.source || '', enabled: c.enabled !== false, dual: !!c.dual,
       quality: c.quality || '', days: c.days || 0,
-      lenses: camLensList(c).map((l) => ({ name: l.name || '', channel: l.channel || '', enabled: l.enabled !== false })),
+      lenses: camLensList(c).map((l) => ({
+        name: l.name || '', channel: l.channel || '', enabled: l.enabled !== false,
+        quality: l.quality || '', days: Number(l.days) || 0,
+        quotaGB: Number(l.quotaGB) || 0, onLimit: l.onLimit || 'overwrite',
+      })),
       mode: c.source ? 'rtsp' : 'xiaomi',
     };
   } else {
@@ -372,12 +377,30 @@ function camLensBoxHtml(l, i, total) {
   const fallback = i === 0 ? '主摄' : (i === 1 ? '广角' : '镜头' + (i + 1));
   const del = multi && i > 0
     ? '<button class="ghost cam-lens-del" type="button" data-lens-del="' + i + '">移除</button>' : '';
-  return '<div class="cam-lens-box">' +
+  const curQ = l.quality || '';
+  const curD = Number(l.days) || 0;
+  const qOpts = '<option value=""' + (curQ ? '' : ' selected') + '>跟随全局（' + esc(camQualityLabel(cameraState.quality)) + '）</option>' +
+    (cameraState.qualities || []).map((q) => '<option value="' + esc(q.key) + '"' + (q.key === curQ ? ' selected' : '') + '>' + esc(q.label) + '</option>').join('');
+  const dOpts = '<option value=""' + (curD ? '' : ' selected') + '>跟随全局（' + esc(cameraState.days) + ' 天）</option>' +
+    (cameraState.dayOptions || []).map((d) => '<option value="' + d + '"' + (d === curD ? ' selected' : '') + '>' + d + ' 天</option>').join('');
+  const onLimit = l.onLimit === 'stop' ? 'stop' : 'overwrite';
+  return '<div class="cam-lens-box' + (l.enabled === false ? ' is-off' : '') + '" data-lens-box="' + i + '">' +
     '<div class="cam-lens-head"><b>镜头 ' + (i + 1) + '</b>' +
-      '<span class="cam-tag">' + (i === 0 ? '主摄' : '副摄') + '</span>' + del + '</div>' +
+      '<span class="cam-tag">' + (i === 0 ? '主摄' : '副摄') + '</span>' +
+      '<label class="switch cam-lens-on"><input type="checkbox" data-lens-enabled="' + i + '"' + (l.enabled !== false ? ' checked' : '') + '><span></span><b class="cam-lens-state">' + (l.enabled !== false ? '启用' : '停用') + '</b></label>' +
+      del + '</div>' +
     '<div class="cam-fields">' +
       '<label>镜头名称<input type="text" data-lens-name="' + i + '" maxlength="30" value="' + esc(l.name || '') + '" placeholder="' + fallback + '"></label>' +
       '<label>通道号（可留空）<input type="text" data-lens-channel="' + i + '" maxlength="8" value="' + esc(l.channel || '') + '" placeholder="' + (i === 0 ? '0' : String(i)) + '"></label>' +
+    '</div>' +
+    '<div class="cam-fields">' +
+      '<label>清晰度<select data-lens-quality="' + i + '">' + qOpts + '</select></label>' +
+      '<label>循环天数<select data-lens-days="' + i + '">' + dOpts + '</select></label>' +
+      '<label>占用上限（GB，可留空）<input type="number" min="1" step="1" data-lens-quota="' + i + '" value="' + esc(l.quotaGB ? String(l.quotaGB) : '') + '" placeholder="不设上限"></label>' +
+      '<label>达到上限<select data-lens-onlimit="' + i + '">' +
+        '<option value="overwrite"' + (onLimit === 'overwrite' ? ' selected' : '') + '>覆盖最早录像</option>' +
+        '<option value="stop"' + (onLimit === 'stop' ? ' selected' : '') + '>停止录像</option>' +
+      '</select></label>' +
     '</div></div>';
 }
 
@@ -522,15 +545,17 @@ async function camProbe(raw) {
       if (hint) hint.textContent = '未能自动识别（' + (d.error || '探测失败') + '），先按一个镜头保存，可手动添加镜头';
       return;
     }
-    const got = (d.lenses || []).slice(0, CAM_MAX_LENSES).map((l, i) => {
+    let got = (d.lenses || []).slice(0, CAM_MAX_LENSES).map((l, i) => {
       const obj = typeof l === 'string' ? { name: l } : (l || {});
       return {
         name: obj.name || (i === 0 ? '主摄' : '镜头' + (i + 1)),
         channel: obj.channel || (i === 0 ? '' : String(i)),
-        enabled: true,
+        enabled: true, quality: '', days: 0, quotaGB: 0, onLimit: 'overwrite',
       };
     });
-    camDraft.lenses = got.length ? got : [{ name: '主摄', channel: '', enabled: true }];
+    // 手动 RTSP 只支持单镜头
+    if (camDraft.mode === 'rtsp') got = got.slice(0, 1);
+    camDraft.lenses = got.length ? got : [{ name: '主摄', channel: '', enabled: true, quality: '', days: 0, quotaGB: 0, onLimit: 'overwrite' }];
     camDraft.dual = camDraft.lenses.length > 1;
     camRenderLensBoxes();
     if (hint) hint.textContent = '已识别：' + camLensCountLabel(camDraft.lenses.length) + ' · ' +
@@ -552,8 +577,9 @@ function camRenderLensBoxes() {
   }
   const add = document.getElementById('camLensAdd');
   if (add) {
-    add.disabled = n >= CAM_MAX_LENSES;
-    add.title = n >= CAM_MAX_LENSES ? '最多 ' + CAM_MAX_LENSES + ' 个镜头' : '';
+    const rtsp = camDraft.mode === 'rtsp';
+    add.disabled = n >= CAM_MAX_LENSES || rtsp;
+    add.title = rtsp ? '手动 RTSP 只支持单镜头' : (n >= CAM_MAX_LENSES ? '最多 ' + CAM_MAX_LENSES + ' 个镜头' : '');
   }
 }
 
@@ -581,6 +607,26 @@ function camReadDraftFields() {
       const i = Number(el.dataset.lensChannel);
       if (camDraft.lenses[i]) camDraft.lenses[i].channel = el.value.trim();
     });
+    boxes.querySelectorAll('[data-lens-enabled]').forEach((el) => {
+      const i = Number(el.dataset.lensEnabled);
+      if (camDraft.lenses[i]) camDraft.lenses[i].enabled = el.checked;
+    });
+    boxes.querySelectorAll('[data-lens-quality]').forEach((el) => {
+      const i = Number(el.dataset.lensQuality);
+      if (camDraft.lenses[i]) camDraft.lenses[i].quality = el.value;
+    });
+    boxes.querySelectorAll('[data-lens-days]').forEach((el) => {
+      const i = Number(el.dataset.lensDays);
+      if (camDraft.lenses[i]) camDraft.lenses[i].days = Number(el.value) || 0;
+    });
+    boxes.querySelectorAll('[data-lens-quota]').forEach((el) => {
+      const i = Number(el.dataset.lensQuota);
+      if (camDraft.lenses[i]) camDraft.lenses[i].quotaGB = Number(el.value) || 0;
+    });
+    boxes.querySelectorAll('[data-lens-onlimit]').forEach((el) => {
+      const i = Number(el.dataset.lensOnlimit);
+      if (camDraft.lenses[i]) camDraft.lenses[i].onLimit = el.value === 'stop' ? 'stop' : 'overwrite';
+    });
   }
 }
 
@@ -593,6 +639,11 @@ async function camSaveDraft() {
   const lenses = c.lenses.slice(0, CAM_MAX_LENSES).map((l, i) => ({
     name: (l.name || '').trim() || (i === 0 ? '主摄' : '镜头' + (i + 1)),
     channel: (l.channel || '').trim(),
+    enabled: l.enabled !== false,
+    quality: l.quality || '',
+    days: Number(l.days) || 0,
+    quotaGB: Number(l.quotaGB) || 0,
+    onLimit: l.onLimit === 'stop' ? 'stop' : 'overwrite',
   }));
   const payload = {
     id: c.id || undefined,
@@ -638,7 +689,7 @@ async function camDeleteCurrent() {
   const ok = await uiConfirm({
     title: '删除摄像头',
     body: '删除「' + (c ? c.name : id) + '」的监控配置？已录下的文件不会被删除。',
-    confirmText: '删除', danger: true,
+    ok: '删除', danger: true,
   });
   if (!ok) return;
   camSaving = true;
@@ -672,10 +723,14 @@ function camCloseDrawer(restoreFocus) {
 }
 
 /* ── 录像列表 / 播放 ─────────────────────────────────────────────────── */
-async function camLoadRecordings() {
+async function camLoadRecordings(force) {
   const box = document.getElementById('camRecList');
   const hint = document.getElementById('camRecHint');
   if (!box) return;
+  const player = document.getElementById('camRecPlayer');
+  // 正在播放时不自动刷新列表，免得打断播放
+  if (!force && player && !player.hidden) return;
+  const keepScroll = box.scrollTop;
   try {
     const d = await camApi('/api/camera/recordings');
     const items = d.items || [];
@@ -688,6 +743,7 @@ async function camLoadRecordings() {
           '<button class="ghost cam-rec-play" type="button" data-cam="' + esc(it.camera) + '" data-lens="' + esc(it.lens) + '" data-rel="' + esc(it.path) + '">播放</button>' +
         '</div>').join('')
       : emptyState({ icon: '▶', text: '还没有录像文件', sub: '摄像头启用后，后台会分段写入录像。' });
+    box.scrollTop = keepScroll;
   } catch (e) {
     if (hint) hint.textContent = '读取失败：' + e.message;
     box.innerHTML = '';
@@ -705,13 +761,52 @@ function camPlayRecording(cam, lens, rel) {
 }
 
 /* ── 页面加载 / 轮询 ─────────────────────────────────────────────────── */
+function camApplyStatus(d) {
+  if (!d || !d.cameras) return;
+  if (d.status) cameraState.status = d.status;
+  const byCam = {};
+  d.cameras.forEach((c) => { byCam[c.id] = c; });
+  document.querySelectorAll('#camCards .cam-card').forEach((card) => {
+    const c = byCam[card.dataset.cam];
+    if (!c) return;
+    const lenses = c.lenses || [];
+    const rec = lenses.some((l) => l.status && l.status.recording);
+    const recEl = card.querySelector('.cam-rec');
+    if (recEl) {
+      recEl.textContent = rec ? '录制中' : (c.enabled ? '未录制' : '已停用');
+      recEl.classList.toggle('off', !rec);
+    }
+    card.classList.toggle('is-off', c.enabled === false);
+    card.querySelectorAll('.cam-lens').forEach((row) => {
+      const lid = row.dataset.lensId;
+      const l = lenses.find((x) => x.id === lid);
+      if (!l) return;
+      const st = camLensStatusText(l);
+      const sEl = row.querySelector('.cam-lens-s');
+      if (sEl) { sEl.textContent = st; sEl.classList.toggle('on', st === '录制中'); }
+      row.classList.toggle('off', !(c.enabled && l.enabled !== false));
+    });
+  });
+}
+
+async function camLoadStatus() {
+  try {
+    const d = await camApi('/api/camera');
+    if (!d || !d.ok) return;
+    camApplyStatus(d);
+  } catch (e) { /* 轮询失败静默，下一轮再试 */ }
+}
+
 function loadCameraPage() {
   camLoad();
   if (camPollTimer) clearInterval(camPollTimer);
+  camPollTick = 0;
   camPollTimer = setInterval(() => {
     if (!document.getElementById('camera') || !document.getElementById('camera').classList.contains('active')) return;
-    if (document.hidden) return;
-    camLoad();
+    if (document.hidden || camSaving) return;
+    camPollTick += 1;
+    camLoadStatus();               // 5 秒只刷新状态，不重建 DOM（焦点/滚动不丢）
+    if (camPollTick % 6 === 0) camLoadRecordings();  // 录像列表 30 秒刷一次
   }, 5000);
 }
 
@@ -728,7 +823,7 @@ function loadCameraPage() {
       camReadDraftFields();
       if (!camDraft || camDraft.lenses.length >= CAM_MAX_LENSES) return;
       const i = camDraft.lenses.length;
-      camDraft.lenses.push({ name: i === 1 ? '广角' : '镜头' + (i + 1), channel: String(i), enabled: true });
+      camDraft.lenses.push({ name: i === 1 ? '广角' : '镜头' + (i + 1), channel: String(i), enabled: true, quality: '', days: 0, quotaGB: 0, onLimit: 'overwrite' });
       camRenderLensBoxes();
       return;
     }
@@ -750,6 +845,12 @@ function loadCameraPage() {
       const rf = document.getElementById('camRtspFields');
       if (xf) xf.hidden = t.value !== 'xiaomi';
       if (rf) rf.hidden = t.value !== 'rtsp';
+      if (t.value === 'rtsp' && camDraft.lenses.length > 1) {
+        camDraft.lenses = camDraft.lenses.slice(0, 1);
+        camRenderLensBoxes();
+      } else {
+        camRenderLensBoxes();
+      }
       if (t.value === 'xiaomi' && !camXiaomi.loaded) {
         camLoadXiaomi(camDraft.accountId || '').then(() => camRefreshXiaomiSelects());
       }
@@ -787,6 +888,18 @@ function loadCameraPage() {
       return;
     }
     if (t.id === 'camDrawerDays' || t.id === 'camDrawerQuality') { camReadDraftFields(); return; }
+    if (t.dataset && (t.dataset.lensEnabled !== undefined || t.dataset.lensQuality !== undefined ||
+        t.dataset.lensDays !== undefined || t.dataset.lensQuota !== undefined ||
+        t.dataset.lensOnlimit !== undefined)) {
+      camReadDraftFields();
+      const box = t.closest ? t.closest('.cam-lens-box') : null;
+      if (box && t.dataset.lensEnabled !== undefined) {
+        box.classList.toggle('is-off', !t.checked);
+        const st = box.querySelector('.cam-lens-state');
+        if (st) st.textContent = t.checked ? '启用' : '停用';
+      }
+      return;
+    }
   });
   bd.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); camCloseDrawer(true); }
@@ -826,7 +939,7 @@ function loadCameraPage() {
   const qSel = document.getElementById('camQuality');
   if (qSel) qSel.addEventListener('change', () => camSaveSettings({ quality: qSel.value }));
   const recReload = document.getElementById('camRecReload');
-  if (recReload) recReload.addEventListener('click', camLoadRecordings);
+  if (recReload) recReload.addEventListener('click', () => camLoadRecordings(true));
   const recList = document.getElementById('camRecList');
   if (recList) {
     recList.addEventListener('click', (e) => {

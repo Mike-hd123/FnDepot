@@ -8,6 +8,7 @@ import re
 import stat
 import shutil
 import subprocess
+import sys
 import time
 
 from dfs_rpc_service import SambaUserInfo, PathInfo
@@ -45,7 +46,7 @@ class ManagedStorage:
         if config.pop('accountKey', None) != account_key:
             raise ValueError('File service belongs to another account')
         expected = {'user', 'port', 'share', 'directory', 'localRoot', 'accountFolder'}
-        allowed = expected | {'enabled', 'password', 'smbProfile'}
+        allowed = expected | {'enabled', 'password', 'smbProfile', 'advertisePort'}
         if (not expected <= set(config) or set(config) - allowed
                 or config.get('enabled', True) is not True):
             raise ValueError('Invalid storage configuration fields')
@@ -54,6 +55,10 @@ class ManagedStorage:
         self.user = config['user']
         self.password = self._resolve_password(config)
         self.port = config['port']
+        advertised_port = config.get('advertisePort', self.port)
+        if type(advertised_port) is not int or not 1024 <= advertised_port <= 65535:
+            raise ValueError('Invalid advertised SMB port')
+        self.advertise_port = advertised_port
         self.share = config['share']
         self.directory = config['directory']
         self.root = Path(config['localRoot'])
@@ -213,6 +218,28 @@ class ManagedStorage:
         target, _, _ = self._storage_path(value, device_id)
         return target
 
+    @staticmethod
+    def _camera_roots():
+        """监控录像存储根（users/*/camera.json 的 storageRoot）：不当作授权投影目录，
+        也不允许 DFS 经软链落到监控目录上删除录像。"""
+        var = os.environ.get('VAR_DIR') or os.environ.get('TRIM_PKGVAR') or '/var/apps/mike-hyper/var'
+        roots = []
+        try:
+            names = os.listdir(os.path.join(var, 'users'))
+        except OSError:
+            return roots
+        for name in names:
+            if not name.isdigit():
+                continue
+            try:
+                data = json.loads(Path(os.path.join(var, 'users', name, 'camera.json')).read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            r = str(data.get('storageRoot') or '').rstrip('/')
+            if r.startswith('/') and r not in roots:
+                roots.append(r)
+        return roots
+
     def authorized_roots(self):
         """系统授权给本应用的目录（TRIM_DATA_ACCESSIBLE_PATHS），用于放行「授权目录投影」软链。
 
@@ -239,6 +266,10 @@ class ManagedStorage:
                     continue
                 real = path.resolve()
                 if real == root or real.is_relative_to(root) or root.is_relative_to(real):
+                    continue
+                # 监控录像目录（含其上下级）同样排除
+                if any(real == Path(c) or real.is_relative_to(Path(c)) or Path(c).is_relative_to(real)
+                       for c in self._camera_roots()):
                     continue
                 roots.append(real)
             except OSError:
@@ -572,7 +603,9 @@ class ManagedStorage:
             os.unlink(target)
             return True
         real = target.resolve(strict=False)
-        roots = self.authorized_roots()
+        # 备份根（localRoot）下的普通文件/文件夹也应允许删除；
+        # 系统授权目录只用于放行投影软链。根、device 汇总层和设备目录本身禁止删除。
+        roots = [self.root] + list(self.authorized_roots())
         if not roots:
             raise ValueError("Delete outside authorized directory")
         owner = next((r for r in roots if real == r or real.is_relative_to(r)), None)
@@ -580,6 +613,8 @@ class ManagedStorage:
             raise ValueError("Delete outside authorized directory")
         if real == owner or real.parent == real:
             raise ValueError("Refusing to delete authorized root")
+        if owner == self.root and (real == self.devices_root or real.parent == self.devices_root):
+            raise ValueError("Refusing to delete backup device directory")
         if not real.exists():
             return True          # 已经不存在，按成功处理
         mode = self.delete_mode()
@@ -604,4 +639,4 @@ class ManagedStorage:
         return True
 
     def samba_info(self):
-        return SambaUserInfo(self.user, self.password, self.port, self.share, (self.share,))
+        return SambaUserInfo(self.user, self.password, self.advertise_port, self.share, (self.share,))

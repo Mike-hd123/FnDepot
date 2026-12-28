@@ -1,4 +1,7 @@
-"""监控管理：按 fnOS 用户保存摄像头配置（存储根、摄像头、镜头）。
+"""监控管理：保存摄像头配置（存储根、摄像头、镜头）。
+
+口径：监控配置是**设备级**的（所有 fnOS 账号共用一份，只有管理员能改），
+落在设备归属 uid（MH_DEFAULT_UID，默认 1000）的用户目录下。
 
 布局：$VAR/users/<uid>/camera.json
 
@@ -97,6 +100,33 @@ def valid_root(s):
     return valid_segments(s[1:])
 
 
+_LENS_BAD_RE = re.compile(r"[\\/\x00-\x1f\x7f:]")
+
+
+def valid_lens_name(s):
+    """镜头名会直接当录像子目录名，必须是不能逃出录像根的单个路径段。"""
+    if not isinstance(s, str):
+        return False
+    s = s.strip()
+    if not s or len(s) > 30 or s.startswith("."):
+        return False
+    if ".." in s or _LENS_BAD_RE.search(s) or not _SEG_RE.match(s):
+        return False
+    return True
+
+
+def sanitize_lens_name(s, slot=0):
+    """把任意来源（用户输入 / 摄像头轨道标签）洗成安全的镜头名。"""
+    name = s.strip()[:30] if isinstance(s, str) else ""
+    if valid_lens_name(name):
+        return name
+    # 去掉非法字符后还能用就用；否则回退到按序号起的名字
+    cleaned = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]", "", name).lstrip(".")[:30]
+    if cleaned and valid_lens_name(cleaned):
+        return cleaned
+    return "主摄" if slot == 0 else ("广角" if slot == 1 else "镜头%d" % (slot + 1))
+
+
 def valid_source(s):
     """视频源：留空，或 go2rtc 认的 URL（rtsp / rtmp / http / xiaomi）。"""
     if s in (None, ""):
@@ -140,9 +170,19 @@ def camera_dir(root, cam):
 
 
 def lens_subdir(cam, lens):
-    """镜头层目录名：多镜头才有（单镜头返回空串）。"""
+    """镜头层目录名：多镜头才有（单镜头返回空串）。
+
+    只允许单个安全路径段：名字不合法时退回镜头 id（l1..l4 / main / wide），
+    防止旧配置或坏数据把录像写到存储根外面。
+    """
     if cam.get("dual") or len(cam.get("lenses") or []) > 1:
-        return str((lens or {}).get("name") or (lens or {}).get("id") or "镜头").strip()
+        name = str((lens or {}).get("name") or "").strip()
+        if valid_lens_name(name):
+            return name
+        lid = str((lens or {}).get("id") or "").strip()
+        if valid_lens_name(lid):
+            return lid
+        return "镜头"
     return ""
 
 
@@ -181,9 +221,7 @@ def _clean_days(v, default=0):
 
 def _clean_lens(raw, slot, multi):
     o = raw if isinstance(raw, dict) else {}
-    name = o.get("name")
-    fallback = "主摄" if slot == 0 else ("广角" if slot == 1 else "镜头%d" % (slot + 1))
-    name = name.strip()[:30] if isinstance(name, str) and name.strip() else fallback
+    name = sanitize_lens_name(o.get("name"), slot)
     channel = o.get("channel")
     channel = channel.strip()[:8] if isinstance(channel, str) and channel.strip() else ""
     try:
@@ -236,12 +274,11 @@ def _clean_camera(raw, idx, seen_ids, seen_names):
         "homeId": "", "homeName": "", "roomName": "",
         "mac": normalize_mac(o.get("mac")),
     }
-    for k in ("did", "model", "accountId", "ip", "homeId", "homeName", "roomName"):
+    for k in ("did", "model", "accountId", "region", "ip", "homeId", "homeName", "roomName"):
         v = o.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()[:120]
-    if not out["region"]:
-        out["region"] = "cn"
+    out["region"] = re.sub(r"[^a-z0-9]", "", str(out.get("region") or "").lower())[:8] or "cn"
     src = o.get("source")
     if isinstance(src, str) and valid_source(src.strip()):
         out["source"] = src.strip()
@@ -282,6 +319,28 @@ def clean_state(raw, uid):
 
 def camera_path(uid):
     return os.path.join(paths.user_dir(uid), "camera.json")
+
+
+def storage_roots():
+    """所有用户的监控存储根（含默认根）。用于把监控目录排除出授权投影 / 文件管理列表。"""
+    out = []
+    try:
+        names = sorted(os.listdir(paths.users_dir()))
+    except OSError:
+        names = []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            st = load(name)
+            cands = [st.get("storageRoot"), default_storage_root(name)]
+        except Exception:
+            continue
+        for r in cands:
+            r = str(r or "").rstrip("/")
+            if r and r not in out:
+                out.append(r)
+    return out
 
 
 def load(uid):
@@ -358,6 +417,9 @@ def validate_camera(state, raw, editing_id=""):
             return None, "请填写第 %d 个镜头的名称" % (i + 1)
         if len(lname) > 30:
             return None, "第 %d 个镜头名称最长 30 个字" % (i + 1)
+        if not valid_lens_name(lname):
+            return None, ("第 %d 个镜头名称不能包含 / \\ : .. 等路径字符，"
+                          "也不能以点开头（它会用作录像子目录名）" % (i + 1))
         q = r.get("quality")
         if q not in (None, "") and q not in QUALITIES:
             return None, "第 %d 个镜头的清晰度不在支持列表里" % (i + 1)
@@ -397,6 +459,8 @@ def validate_camera(state, raw, editing_id=""):
         lnames = [l["name"] for l in lenses]
         if len(set(lnames)) != len(lnames):
             return None, "镜头名称不要相同，方便区分"
+        if source and not did:
+            return None, "手动 RTSP 源只支持单镜头；多镜头请用小米账号摄像头"
     cq = raw.get("quality")
     if cq not in (None, "") and cq not in QUALITIES:
         return None, "清晰度不在支持列表里"
@@ -434,7 +498,7 @@ def validate_camera(state, raw, editing_id=""):
         "did": did,
         "model": str(raw.get("model") or "").strip()[:80],
         "accountId": str(raw.get("accountId") or "").strip()[:32],
-        "region": str(raw.get("region") or "cn").strip()[:8] or "cn",
+        "region": re.sub(r"[^a-z0-9]", "", str(raw.get("region") or "cn").strip().lower())[:8] or "cn",
         "ip": str(raw.get("ip") or "").strip()[:64],
         "homeId": str(raw.get("homeId") or "").strip()[:32],
         "homeName": str(raw.get("homeName") or "").strip()[:60],

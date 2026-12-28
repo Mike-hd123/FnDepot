@@ -389,6 +389,19 @@ start_mixplay() {
   start_mixplay_legacy
 }
 
+mixplay_service_enabled() {
+  local f="${VAR_DIR}/mixplay-enabled.json"
+  [ -f "$f" ] || return 0
+  "$PYTHON_BIN" - "$f" <<'PY' >/dev/null 2>&1
+import json, sys
+try:
+    enabled = bool(json.load(open(sys.argv[1], encoding="utf-8")).get("enabled", True))
+except Exception:
+    enabled = True
+raise SystemExit(0 if enabled else 1)
+PY
+}
+
 stop_pid() {
   local pf="$1" marker="$2" pid
   [ -f "$pf" ] || return 0
@@ -455,7 +468,11 @@ case "${1:-}" in
     ensure_storage_port
     start_web
     start_hc
-    start_mixplay
+    if mixplay_service_enabled; then
+      start_mixplay
+    else
+      log "MiPlay 广播开关已关闭，跳过启动"
+    fi
     start_lyra
     if wait_port; then
       log "started on port ${PORT}, receive_dir=${RECEIVE_DIR}"

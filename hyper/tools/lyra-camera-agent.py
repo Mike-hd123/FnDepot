@@ -132,10 +132,15 @@ def desired_specs():
         for cam in state.get("cameras") or []:
             if not cam.get("enabled"):
                 continue
-            for lens in cam.get("lenses") or []:
+            manual_src = (cam.get("source") or "").strip()
+            manual_only = bool(manual_src and not (cam.get("did") or "").strip())
+            for idx, lens in enumerate(cam.get("lenses") or []):
                 if not lens.get("enabled"):
                     continue
-                src = (cam.get("source") or "").strip()
+                # 手动 RTSP 只支持单镜头（每路源独立）；旧配置有多镜头时只录第一个，避免重复录同一画面
+                if manual_only and idx > 0:
+                    continue
+                src = manual_src
                 if not src:
                     src = xiaomi_source(cam, lens)
                 if not src or not camera_store.valid_source(src):
@@ -463,6 +468,16 @@ class Supervisor:
         for key, sp in specs.items():
             row = self.procs.get(key)
             if row and row.get("p") is not None:
+                # 运行中的录制也要判配额：达到上限且策略为「停止录像」时立刻停掉
+                # （以前只在下一次拉起前判，正在录的进程永远停不下来）
+                if self.quota_stop(sp):
+                    if not self.stopped.get(key):
+                        log("INFO %s 达到占用上限且策略为停止录像，停止录制" % key)
+                    self._kill(row.get("p"))
+                    row["p"] = None
+                    row["error"] = "达到占用上限，已停止录像"
+                    row["next"] = time.time() + 10
+                    self.stopped[key] = True
                 continue
             if row and row.get("next", 0) > now:
                 continue
