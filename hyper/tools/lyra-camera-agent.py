@@ -441,8 +441,44 @@ class Supervisor:
         sys.exit(0)
 
 
+def cleanup_stale():
+    """启动前清掉上一次异常退出遗留的 go2rtc / ffmpeg（否则端口被占、录制成双份）。"""
+    mine = os.getuid()
+    killed = []
+    try:
+        pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return killed
+    for pid in pids:
+        try:
+            with open("/proc/%s/status" % pid, encoding="utf-8", errors="replace") as fh:
+                owner = -1
+                for line in fh:
+                    if line.startswith("Uid:"):
+                        owner = int(line.split()[1])
+                        break
+            if owner != mine:
+                continue
+            with open("/proc/%s/cmdline" % pid, "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except (OSError, ValueError):
+            continue
+        if pid == str(os.getpid()):
+            continue
+        if (GO2RTC_YAML in cmd and "go2rtc" in cmd) or ("rtsp://127.0.0.1:8554/" in cmd and "ffmpeg" in cmd):
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+                killed.append(int(pid))
+            except OSError:
+                pass
+    if killed:
+        log("启动前清理遗留进程: %s" % killed)
+    return killed
+
+
 def main():
     once = "--once" in sys.argv
+    cleanup_stale()
     sup = Supervisor()
     signal.signal(signal.SIGTERM, sup.shutdown)
     signal.signal(signal.SIGINT, sup.shutdown)
