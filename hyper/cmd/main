@@ -332,6 +332,53 @@ stop_lyra() {
   [ -x "$LYRA_SMB_SH" ] && "$LYRA_SMB_SH" stop >> "$LOG_FILE" 2>&1 || true
 }
 
+# 存储配置里的 port 必须是系统 smbd 真正监听的端口。
+# 全新安装没有 `smb ports = 445 1445` 这一行（那是管理员手工加的），系统 smbd 只在 445，
+# 配置却写 1445 → 手机与探测都连不上（2026-12-28 NUC7 实测）。
+normalize_storage_port() {
+  local cfg="${VAR_DIR}/lyra-storage.json"
+  [ -f "$cfg" ] || return 0
+  "$PYTHON_BIN" - "$cfg" <<'PY' 2>/dev/null
+import json, os, socket, sys
+path = sys.argv[1]
+
+
+def listening(p):
+    if not p:
+        return False
+    for fam, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.settimeout(0.4)
+        try:
+            s.connect((host, int(p)))
+            return True
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return False
+
+
+try:
+    cfg = json.load(open(path, encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+cur = cfg.get("port")
+if listening(cur):
+    raise SystemExit(0)
+for p in (445, 139, 1445):
+    if listening(p):
+        cfg["port"] = p
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        print("storage port %s -> %s" % (cur, p))
+        break
+PY
+}
+
 start_mixplay() {
   if [ ! -x "$MPY_PY" ]; then
     log "WARN: MiPlay 运行时缺失，跳过 MiPlay 子服务（文件互传不受影响）"
@@ -420,6 +467,7 @@ case "${1:-}" in
   start)
     init_layout
     migrate_layout
+    normalize_storage_port
     start_web
     start_hc
     start_mixplay
@@ -469,6 +517,7 @@ case "${1:-}" in
   # 内部命令：单独重启自研 Lyra 子服务（KCP / SMB），便于按子服务维护。
   lyra-restart)
     stop_lyra
+    normalize_storage_port
     start_lyra
     log "Lyra subservices restarted"
     exit 0

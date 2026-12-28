@@ -81,9 +81,12 @@ def smb_guard(fix=True):
     自己渲染的 smb.conf 直接补；系统共享配置属主是 root，只报告不修改（返回 warnings）。
     """
     out = {"ours": SMB_CONF_OURS, "system": SMB_CONF_SYSTEM, "fixed": [], "warnings": []}
+    own_smbd = os.environ.get("LYRA_SMB_OWN", "0") == "1"
     missing = _smb_conf_missing(SMB_CONF_OURS)
     if missing is None:
-        out["warnings"].append("未找到本应用 smb.conf，软链投影可能不生效")
+        # 系统 smbd 模式（默认）本来就不渲染私有 smb.conf，只有私有 smbd 才需要它
+        if own_smbd:
+            out["warnings"].append("未找到本应用 smb.conf，软链投影可能不生效")
     elif missing and fix:
         try:
             with open(SMB_CONF_OURS, "a", encoding="utf-8") as f:
@@ -126,7 +129,8 @@ def smb_guard(fix=True):
         want_inc = "include = %s" % users_map.INCLUDE_FILE
         if want_inc not in sys_text:
             out["warnings"].append("系统 /etc/samba/smb.custom.conf 缺少 %s 行"
-                                   "（手机端看不到 XiaomiStorage 共享，需重装或在应用设置里保存一次）" % want_inc)
+                                   "（手机端看不到 XiaomiStorage 共享；应用是低权用户写不进 /etc/samba，"
+                                   "让管理员补这一行并 sudo smbcontrol smbd reload-config）" % want_inc)
     except OSError:
         out["warnings"].append("读不到 %s（需要 root 执行安装回调）" % users_map.SMB_CUSTOM_CONF)
     try:
@@ -1584,11 +1588,16 @@ def account_poll(sid, gw=None):
                     users_map.import_legacy_storage(os.path.join(VAR_DIR, "lyra-storage.json"))
                     # 该用户的 [XiaomiStorage] 段按最新配置重写（没配数据根就不提供共享）
                     users_map.sync_share(uid)
+                    # 新装首次登录：先补出 lyra-identity，再初始化 storage 配置
+                    id_ok, id_msg = _ensure_identity(xuid)
+                    if not id_ok:
+                        bind_error = id_msg
                     # 新装首次登录：lyra-storage.json 还没有，先按刚建好的绑定初始化，
                     # 再让 sync_storage_to_identity 对齐（两者互相依赖会死锁）。
-                    iok, imsg = _ensure_storage_config(uid, xuid)
-                    if not iok:
-                        bind_error = imsg
+                    if not bind_error:
+                        iok, imsg = _ensure_storage_config(uid, xuid)
+                        if not iok:
+                            bind_error = imsg
         except Exception as exc:
             bind_error = "绑定失败：%s" % exc
         # 存储绑定以身份目录 account_uid 为准；登录后顺手对齐一次，
@@ -1910,6 +1919,47 @@ def _visible_devices(devices, uid):
     return [d for d in devices if str(d.get("accountUid") or "") == want]
 
 
+def _port_listening(port, timeout=0.4):
+    """本机 TCP 端口是否在监听（IPv4/IPv6 都试）。"""
+    if not port:
+        return False
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        s = socket.socket(family, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect((host, int(port)))
+            return True
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return False
+
+
+def _storage_port():
+    """lyra-storage.json 里记录的 SMB 端口（读不到返回 0）。"""
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
+            return int(json.load(f).get("port") or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _smb_probe_ports():
+    """手机能连的 SMB 端口：配置里的 port 优先，其次系统 smbd 默认的 445/139。
+
+    2026-12-28 NUC7 全新安装：没有 `smb ports = 445 1445` 这一行，系统 smbd 只在
+    445 监听，而存储配置写死 1445 → 探测与手机都报「SMB 服务没在监听」。
+    """
+    ports = []
+    for p in (_storage_port(), 445, 139, 1445):
+        if p and p not in ports and _port_listening(p):
+            ports.append(p)
+    if not ports:
+        ports = [_storage_port() or 445]
+    return ports
+
+
 def _probe_smb(uid):
     """用映射表里存下的凭据真连一次 SMB，判断手机到底能不能连上。
 
@@ -1928,31 +1978,36 @@ def _probe_smb(uid):
         # 没设数据根时本来就不会有共享段，别把「你还没设备份目录」说成「系统没开共享」
         if not (users_map.get(uid) or {}).get("dataRoot") and not users_map.folders(uid):
             return False, "你还没设备份目录（设完会自动开 %s 共享）" % users_map.HYPER_SHARE
-        return False, "系统里还没有 %s 共享（fnOS 共享设置里没开）" % users_map.HYPER_SHARE
-    try:
-        with open(os.path.join(VAR_DIR, "lyra-storage.json"), encoding="utf-8") as f:
-            port = int(json.load(f).get("port") or 1445)
-    except (OSError, ValueError):
-        port = 1445
-    cmd = ["smbclient", "//127.0.0.1/" + share["name"], "-p", str(port), "-m", "SMB3",
-           "-U", str(user), "-c", "ls"]
-    try:
-        proc = subprocess.run(cmd, input=(str(pw) + "\n").encode(),
-                              capture_output=True, timeout=8)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, "探测失败：%s" % exc
-    blob = (proc.stderr or b"") + b"\n" + (proc.stdout or b"")
-    for status, reason in (
-            (b"NT_STATUS_LOGON_FAILURE", "密码不对（你可能在系统里改过登录密码，这里要重新填一次）"),
-            (b"NT_STATUS_ACCESS_DENIED", "被拒绝访问（该账号不在共享的 valid users 里）"),
-            (b"NT_STATUS_BAD_NETWORK_NAME", "共享不存在（fnOS 共享设置里还没开 %s）" % users_map.HYPER_SHARE),
-            (b"NT_STATUS_CONNECTION_REFUSED", "SMB 服务没在监听"),
-            (b"NT_STATUS_HOST_UNREACHABLE", "连不上 SMB 服务")):
-        if status in blob:
-            return False, reason
-    if proc.returncode:
-        return False, "SMB 连接失败（返回码 %d）" % proc.returncode
-    return True, ""
+        return False, "系统里还没有 %s 共享（在 fnOS「共享」里新建同名共享指向备份目录即可）" % users_map.HYPER_SHARE
+    last = ""
+    for port in _smb_probe_ports():
+        cmd = ["smbclient", "//127.0.0.1/" + share["name"], "-p", str(port), "-m", "SMB3",
+               "-U", str(user), "-c", "ls"]
+        try:
+            proc = subprocess.run(cmd, input=(str(pw) + "\n").encode(),
+                                  capture_output=True, timeout=8)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last = "探测失败：%s" % exc
+            continue
+        blob = (proc.stderr or b"") + b"\n" + (proc.stdout or b"")
+        reason = ""
+        for status, why in (
+                (b"NT_STATUS_LOGON_FAILURE", "密码不对（你可能在系统里改过登录密码，这里要重新填一次）"),
+                (b"NT_STATUS_ACCESS_DENIED", "被拒绝访问（该账号不在共享的 valid users 里）"),
+                (b"NT_STATUS_BAD_NETWORK_NAME", "共享不存在（fnOS 共享设置里还没开 %s）" % users_map.HYPER_SHARE),
+                (b"NT_STATUS_CONNECTION_REFUSED", "SMB 服务没在监听"),
+                (b"NT_STATUS_HOST_UNREACHABLE", "连不上 SMB 服务")):
+            if status in blob:
+                reason = why
+                break
+        if reason:
+            last = reason
+            continue
+        if proc.returncode:
+            last = "SMB 连接失败（返回码 %d）" % proc.returncode
+            continue
+        return True, ""
+    return False, (last or "SMB 服务没在监听")
 
 
 def _app_user():
@@ -2139,7 +2194,7 @@ def _ensure_storage_config(uid, xuid):
     if smb_cfg and smb_cfg.get("user") and smb_cfg.get("password"):
         cfg = {
             "user": smb_cfg["user"],
-            "port": 1445,
+            "port": _smb_probe_ports()[0],
             "share": users_map.HYPER_SHARE,
             "directory": "backups",
             "localRoot": root,
@@ -2163,6 +2218,36 @@ def _ensure_storage_config(uid, xuid):
         return True, ""
     except Exception as exc:
         return False, "初始化 lyra-storage.json 失败：%s" % exc
+
+
+def _ensure_identity(xuid):
+    """全新安装首次登录：补出应用私有 lyra-identity（device-hash / account-uid 等）。
+
+    这些文件以前只在老机上从澎湃备份拷过来；新装永远缺 → 云端目录报
+    「该账号缺少 identity 目录」，sync_storage_to_identity 也读不到 account_uid。
+    """
+    ident = os.path.join(VAR_DIR, "lyra-identity")
+    if (os.path.isfile(os.path.join(ident, "account-uid.json"))
+            and os.path.isfile(os.path.join(ident, "device-hash.bin"))):
+        return True, ""
+    if not str(xuid or "").isdigit():
+        return False, "缺少合法的小米账号 userId"
+    tool = os.path.join(APP_DIR, "tools", "lyra-identity-init.py")
+    if not os.path.isfile(tool):
+        return False, "缺少 lyra-identity-init.py"
+    py = "/var/apps/python312/target/bin/python3"
+    if not os.path.isfile(py):
+        py = sys.executable
+    env = dict(os.environ, VAR_DIR=VAR_DIR)
+    try:
+        r = subprocess.run([py, tool, str(xuid)], env=env, capture_output=True,
+                           text=True, timeout=20)
+        if r.returncode == 0:
+            return True, ""
+        detail = (r.stderr or r.stdout or "").strip()
+        return False, (detail.splitlines()[-1][:160] if detail else "identity 生成失败")
+    except Exception as exc:
+        return False, "生成 identity 失败：%s" % str(exc)[:160]
 
 
 def _pid_alive(path):

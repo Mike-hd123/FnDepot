@@ -138,10 +138,17 @@ sync_passdb() {
 # 需要私有 smbd 做直连实验时设 LYRA_SMB_OWN=1。
 verify_system() {
   local port share user pw
-  port="${LYRA_SMB_PORT:-$(read_field port)}"; share="$(read_field share)"
+  share="$(read_field share)"
   user="$(read_field user)"; pw="$(read_password)"
-  if ! ss -lnt 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"; then
-    echo "系统 smbd 未监听 ${port}（确认 fnOS 共享服务在运行）" >&2; return 1
+  # 端口以系统 smbd 实际监听为准：全新安装没有 `smb ports = 445 1445`，
+  # 系统 smbd 只在 445，而存储配置里写的是 1445（2026-12-28 NUC7 实测）。
+  port=""
+  for p in "${LYRA_SMB_PORT:-$(read_field port)}" 445 139 1445; do
+    [ -n "$p" ] || continue
+    if ss -lnt 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; then port="$p"; break; fi
+  done
+  if [ -z "$port" ]; then
+    echo "系统 smbd 未监听任何 SMB 端口（确认 fnOS 共享服务在运行）" >&2; return 1
   fi
   if command -v smbclient >/dev/null 2>&1; then
     # 密码走 stdin（smbclient 无 % 时从标准输入读），不进 argv，ps 里看不到

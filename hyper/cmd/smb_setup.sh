@@ -44,7 +44,14 @@ smb_setup() {
     if [ -f "$conf" ] && ! grep -qxF "$inc" "$conf" 2>/dev/null; then
         cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
         _werr="$(printf '\n# 澎湃互联：SMB 共享由应用维护，这里只放一行 include（见 smb-xiaomi.conf）\n%s\n' "$inc" >> "$conf" 2>&1)" \
-            || echo "WARN: 写 $conf 失败（SMB 隔离不生效）：${_werr:-未知错误}" >> "$LOG"
+            || true
+        # run-as=package 的包回调不一定是 root（2026-12-28 NUC7 实测写不进 /etc/samba）。
+        # 回调环境恰好配了免密 sudo 就再试一次；没有就落到下面的复核 WARN。
+        if ! grep -qxF "$inc" "$conf" 2>/dev/null; then
+            printf '\n# 澎湃互联：SMB 共享由应用维护，这里只放一行 include（见 smb-xiaomi.conf）\n%s\n' "$inc" \
+                | sudo -n tee -a "$conf" >/dev/null 2>&1 \
+                || echo "WARN: 写 $conf 失败（SMB 隔离不生效）：${_werr:-未知错误}" >> "$LOG"
+        fi
     fi
     # 写完复核：2026-12-27 实测过「静默失败」——手机端表现为共享不存在，
     # 但日志里只有一句 WARN，排查很费劲。这里把最终状态明确记下来。
@@ -52,6 +59,7 @@ smb_setup() {
         echo "smb: custom.conf include 已在位" >> "$LOG"
     else
         echo "WARN: custom.conf 仍缺 include 行（手机端会看不到 XiaomiStorage 共享）" >> "$LOG"
+        echo "WARN: 修复（管理员 SSH 执行一次）：printf '\\n%s\\n' '$inc' | sudo tee -a $conf" >> "$LOG"
     fi
 
     # ② 写 include 链（应用可维护的那份）：smb-xiaomi.conf 只放一行 include，
