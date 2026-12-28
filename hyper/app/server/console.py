@@ -1946,18 +1946,12 @@ def _storage_port():
 
 
 def _smb_probe_ports():
-    """手机能连的 SMB 端口：配置里的 port 优先，其次系统 smbd 默认的 445/139。
+    """手机用的 SMB 专用端口：小米智能存储固定 1445，不认 445。
 
-    2026-12-28 NUC7 全新安装：没有 `smb ports = 445 1445` 这一行，系统 smbd 只在
-    445 监听，而存储配置写死 1445 → 探测与手机都报「SMB 服务没在监听」。
+    1445 由 lyra-smb.sh 保证（系统 smbd 自己监听，或应用起本机转发 1445→445），
+    这里只探测它，不回退到 445。
     """
-    ports = []
-    for p in (_storage_port(), 445, 139, 1445):
-        if p and p not in ports and _port_listening(p):
-            ports.append(p)
-    if not ports:
-        ports = [_storage_port() or 445]
-    return ports
+    return [_storage_port() or 1445]
 
 
 def _probe_smb(uid):
@@ -2194,7 +2188,7 @@ def _ensure_storage_config(uid, xuid):
     if smb_cfg and smb_cfg.get("user") and smb_cfg.get("password"):
         cfg = {
             "user": smb_cfg["user"],
-            "port": _smb_probe_ports()[0],
+            "port": 1445,
             "share": users_map.HYPER_SHARE,
             "directory": "backups",
             "localRoot": root,

@@ -13,6 +13,9 @@ VAR_DIR="${TRIM_PKGVAR:-/var/apps/mike-hyper/var}"
 STORAGE="${VAR_DIR}/lyra-storage.json"
 SB_DIR="${VAR_DIR}/lyra-samba"
 PIDFILE="${VAR_DIR}/lyra-smb.pid"
+FWD_PIDFILE="${VAR_DIR}/smb-port-fwd.pid"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+FWD_SCRIPT="${SELF_DIR}/smb-port-fwd.py"
 LOG_DIR="${LYRA_LOG_DIR:-${VAR_DIR}}"
 LOG="${LOG_DIR}/lyra-smb.log"
 SMB_CONF="${SB_DIR}/smb.conf"
@@ -138,17 +141,12 @@ sync_passdb() {
 # 需要私有 smbd 做直连实验时设 LYRA_SMB_OWN=1。
 verify_system() {
   local port share user pw
+  port="${LYRA_SMB_PORT:-$(read_field port)}"
   share="$(read_field share)"
   user="$(read_field user)"; pw="$(read_password)"
-  # 端口以系统 smbd 实际监听为准：全新安装没有 `smb ports = 445 1445`，
-  # 系统 smbd 只在 445，而存储配置里写的是 1445（2026-12-28 NUC7 实测）。
-  port=""
-  for p in "${LYRA_SMB_PORT:-$(read_field port)}" 445 139 1445; do
-    [ -n "$p" ] || continue
-    if ss -lnt 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; then port="$p"; break; fi
-  done
-  if [ -z "$port" ]; then
-    echo "系统 smbd 未监听任何 SMB 端口（确认 fnOS 共享服务在运行）" >&2; return 1
+  # 小米智能存储固定用 storage 配置里的端口（1445），不认 445。
+  if ! ss -lnt 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"; then
+    echo "系统 smbd 未监听 ${port}" >&2; return 1
   fi
   if command -v smbclient >/dev/null 2>&1; then
     # 密码走 stdin（smbclient 无 % 时从标准输入读），不进 argv，ps 里看不到
@@ -159,9 +157,53 @@ verify_system() {
   echo "OK 系统 smbd: ${port} share=${share}（本应用不起 smbd）"
 }
 
+alive_fwd() {
+  [ -f "$FWD_PIDFILE" ] || return 1
+  local pid; pid="$(cat "$FWD_PIDFILE" 2>/dev/null | tr -d '[:space:]')"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -qF 'smb-port-fwd' || return 1
+}
+
+# 系统 smbd 没监听 1445 时，用本机转发兜底（1445 -> 445）。
+# 应用是低权用户写不了 /etc/samba 的 `smb ports`，转发是唯一不依赖 root 的保证。
+start_forwarder() {
+  local port target
+  port="${LYRA_SMB_PORT:-$(read_field port)}"
+  target="${LYRA_SMB_TARGET_PORT:-445}"
+  if ! ss -lnt 2>/dev/null | grep -qE "[:.]${target}[[:space:]]"; then
+    echo "系统 smbd 未监听 ${target}，无法把 ${port} 转发过去" >&2; return 1
+  fi
+  if alive_fwd; then echo "SMB 端口转发已在运行 pid=$(cat "$FWD_PIDFILE")"; return 0; fi
+  [ -f "$FWD_SCRIPT" ] || { echo "缺少 ${FWD_SCRIPT}" >&2; return 1; }
+  nohup python3 "$FWD_SCRIPT" --listen "$port" --target "$target" >> "$LOG" 2>&1 &
+  echo $! > "$FWD_PIDFILE"
+  sleep 1
+  if alive_fwd; then
+    echo "OK SMB 端口转发 ${port} -> 127.0.0.1:${target} pid=$(cat "$FWD_PIDFILE")"
+  else
+    echo "SMB 端口转发启动失败（看 $LOG）"; tail -5 "$LOG"; rm -f "$FWD_PIDFILE"; return 1
+  fi
+}
+
+stop_forwarder() {
+  if ! alive_fwd; then rm -f "$FWD_PIDFILE"; return 0; fi
+  local pid; pid="$(cat "$FWD_PIDFILE")"
+  kill -TERM "$pid" 2>/dev/null || true
+  sleep 0.5
+  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  rm -f "$FWD_PIDFILE"
+  echo "SMB 端口转发已停止"
+}
+
 case "${1:-status}" in
   start)
-    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then verify_system; exit $?; fi
+    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then
+      verify_system && exit 0
+      start_forwarder || exit 1
+      verify_system || exit 1
+      exit 0
+    fi
     if alive; then echo "lyra-smb 已在运行 pid=$(cat "$PIDFILE")"; exit 0; fi
     [ -f "$STORAGE" ] || { echo "缺少 storage 配置 $STORAGE" >&2; exit 1; }
     render_conf || { echo "生成 smb.conf 失败" >&2; exit 1; }
@@ -180,7 +222,10 @@ case "${1:-status}" in
     if alive; then echo "OK pid=$(cat "$PIDFILE")"; else echo "启动失败，看 $LOG"; tail -8 "$LOG"; rm -f "$PIDFILE"; exit 1; fi
     ;;
   stop)
-    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then echo "系统 smbd 模式：无私有实例需停止"; exit 0; fi
+    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then
+      stop_forwarder
+      echo "系统 smbd 模式：无私有实例需停止"; exit 0
+    fi
     if ! alive; then echo "lyra-smb 未在运行"; rm -f "$PIDFILE"; exit 0; fi
     pid="$(cat "$PIDFILE")"
     kill -TERM "$pid" 2>/dev/null || true
@@ -190,7 +235,11 @@ case "${1:-status}" in
     echo "lyra-smb 已停止"
     ;;
   status)
-    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then verify_system; exit $?; fi
+    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then
+      verify_system
+      if alive_fwd; then echo "SMB 端口转发运行中 pid=$(cat "$FWD_PIDFILE")"; else echo "SMB 端口转发未运行"; fi
+      exit $?
+    fi
     if alive; then echo "lyra-smb 运行中 pid=$(cat "$PIDFILE") port=${LYRA_SMB_PORT:-$(read_field port)}"; else echo "lyra-smb 未运行"; fi
     ;;
   *) echo "用法: $0 start|stop|status" >&2; exit 2 ;;

@@ -62,6 +62,26 @@ smb_setup() {
         echo "WARN: 修复（管理员 SSH 执行一次）：printf '\\n%s\\n' '$inc' | sudo tee -a $conf" >> "$LOG"
     fi
 
+    # ①b 1445 是小米智能存储固定端口：系统 smbd 必须也监听它（`smb ports = 445 1445`）。
+    #     低权回调写不了 /etc/samba 时，由应用侧本机转发 1445→445 兜底（tools/lyra-smb.sh）。
+    if [ -f "$conf" ] && ! grep -qE '^[[:space:]]*smb[[:space:]]+ports[[:space:]]*=' "$conf" 2>/dev/null; then
+        _ptmp="$(mktemp)"
+        awk 'BEGIN{done=0} {print} /^\[global\][[:space:]]*$/ && !done {print "\tsmb ports = 445 1445"; done=1}' \
+            "$conf" > "$_ptmp" 2>/dev/null
+        if [ -s "$_ptmp" ] && grep -q 'smb ports' "$_ptmp" 2>/dev/null; then
+            cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+            if ! cat "$_ptmp" > "$conf" 2>/dev/null; then
+                sudo -n tee "$conf" < "$_ptmp" >/dev/null 2>&1 || true
+            fi
+        fi
+        rm -f "$_ptmp" 2>/dev/null || true
+    fi
+    if grep -qE '^[[:space:]]*smb[[:space:]]+ports[[:space:]]*=' "$conf" 2>/dev/null; then
+        echo "smb: smb ports 已在位（1445 由系统 smbd 监听）" >> "$LOG"
+    else
+        echo "WARN: $conf 缺少 smb ports = 445 1445（1445 由应用本机转发兜底）" >> "$LOG"
+    fi
+
     # ② 写 include 链（应用可维护的那份）：smb-xiaomi.conf 只放一行 include，
     #    真正的共享段由应用按用户生成在 shares/UID.conf（共享名固定 XiaomiStorage，
     #    小米生态按名字接入）。这样运行时改共享不需要 root、也不用重跑本脚本。
