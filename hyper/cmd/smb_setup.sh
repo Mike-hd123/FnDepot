@@ -71,7 +71,7 @@ smb_setup() {
         if [ -s "$_ptmp" ] && grep -q 'smb ports' "$_ptmp" 2>/dev/null; then
             cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
             if ! cat "$_ptmp" > "$conf" 2>/dev/null; then
-                sudo -n tee "$conf" < "$_ptmp" >/dev/null 2>&1 || true
+                sudo -n cp "$_ptmp" "$conf" 2>/dev/null || true
             fi
         fi
         rm -f "$_ptmp" 2>/dev/null || true
