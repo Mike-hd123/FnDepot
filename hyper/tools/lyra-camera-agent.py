@@ -33,7 +33,11 @@ GO2RTC_YAML = os.path.join(STATE_DIR, "go2rtc.yaml")
 STATUS_JSON = os.path.join(STATE_DIR, "status.json")
 GO2RTC_API = "http://127.0.0.1:1984"
 GO2RTC_RTSP = "rtsp://127.0.0.1:8554"
-SEGMENT_SECONDS = 600
+# 分段时长：3 分钟一段（原 10 分钟太长）。
+# 注意：不要加 -reset_timestamps 1 —— 与小米摄像头 Opus 音轨一起用时，
+# 段复用器在 3 秒左右会把音频 dts 回退（147840 >= 576），muxer 报
+# "non monotonically increasing dts"（code -22 / 234）直接退出，录像循环崩溃。
+SEGMENT_SECONDS = 180
 LOOP_SECONDS = 5
 CLEAN_EVERY = 30
 
@@ -363,7 +367,6 @@ class Supervisor:
             "-rtsp_transport", "tcp", "-i", url,
             *codec, "-f", "segment",
             "-segment_time", str(SEGMENT_SECONDS),
-            "-reset_timestamps", "1",
             "-strftime", "1",
             out_pattern,
         ]

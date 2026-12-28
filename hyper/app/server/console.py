@@ -4116,6 +4116,50 @@ def _camera_status_raw():
         return {}
 
 
+def _xiaomi_mac_map(account_id, region):
+    """从本机 go2rtc 的小米设备列表里取 did → MAC 映射（只读本地，不连云端）。"""
+    out = {}
+    try:
+        url = "http://127.0.0.1:1984/api/xiaomi?id=%s&region=%s" % (
+            urllib.parse.quote(str(account_id)), urllib.parse.quote(str(region or "cn")))
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = json.load(r)
+    except Exception:
+        return out
+    for src in (data.get("sources") or []):
+        u = urllib.parse.urlparse(src.get("url") or "")
+        qs = urllib.parse.parse_qs(u.query)
+        did = (qs.get("did") or [""])[0]
+        m = re.search(r"mac\s*[:=]\s*([0-9A-Fa-f:\-]{12,17})", str(src.get("info") or ""))
+        if did and m:
+            mac = camera_store.normalize_mac(m.group(1))
+            if mac:
+                out[did] = mac
+    return out
+
+
+def _camera_backfill_mac(uid, state):
+    """老配置没存 mac 时补上（录像目录按设备 MAC 命名）。返回是否改动。"""
+    changed = False
+    cache = {}
+    for cam in state.get("cameras") or []:
+        if camera_store.normalize_mac(cam.get("mac")):
+            continue
+        did = str(cam.get("did") or "").strip()
+        if not did:
+            continue
+        acct = str(cam.get("accountId") or "").strip()
+        if acct not in cache:
+            cache[acct] = _xiaomi_mac_map(acct, cam.get("region") or "cn")
+        mac = cache[acct].get(did) or ""
+        if mac:
+            cam["mac"] = mac
+            changed = True
+    if changed:
+        camera_store.save(uid, state)
+    return changed
+
+
 def camera_view(uid, state=None, admin=False):
     """把配置 + 实时状态合成前端要的形状（不含任何令牌）。
 
@@ -4801,7 +4845,9 @@ class Handler(BaseHTTPRequestHandler):
             })
         if p == "/api/camera":
             uid = self._camera_scope_uid()
-            return self._json({"ok": True, **camera_view(uid, admin=self._is_owner())})
+            st = camera_store.load(uid)
+            _camera_backfill_mac(uid, st)
+            return self._json({"ok": True, **camera_view(uid, st, admin=self._is_owner())})
         if p == "/api/camera/xiaomi":
             if not self._is_admin():
                 return self._json({"ok": False, "error": "仅管理员可加载小米账号下的摄像头"}, 403)
