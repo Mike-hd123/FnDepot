@@ -35,6 +35,7 @@ import socketserver
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backup_info
+import camera_store
 import backup_reception
 import mcp_service
 import paths
@@ -4087,6 +4088,51 @@ def _admin_only_api(path):
     return str(path or "").startswith(_ADMIN_ONLY_API_PREFIX)
 
 
+# ── 监控存储（go2rtc 拉流）─────────────────────────────────────────────
+def _camera_status_raw():
+    """读录制守护写的状态快照；没有就返回空 dict（页面照常显示配置）。"""
+    try:
+        with open(os.path.join(VAR_DIR, "camera", "status.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def camera_view(uid, state=None):
+    """把配置 + 实时状态合成前端要的形状（不含任何视频源凭据以外的敏感值）。"""
+    state = state or camera_store.load(uid)
+    raw = _camera_status_raw()
+    recs = raw.get("recorders") or {}
+    streams = (raw.get("go2rtc") or {}).get("streams") or {}
+    cams = []
+    for cam in state.get("cameras") or []:
+        lenses = []
+        for lens in cam.get("lenses") or []:
+            key = "%s:%s:%s" % (uid, cam.get("id"), lens.get("id"))
+            stream = "u%s-%s-%s" % (uid, cam.get("id"), lens.get("id"))
+            r = recs.get(key) or {}
+            lenses.append(dict(lens, stream=stream, status={
+                "recording": bool(r.get("running")),
+                "pid": int(r.get("pid") or 0),
+                "error": str(r.get("error") or ""),
+                "stopped": bool(r.get("stopped")),
+                "streamReady": bool((streams.get(stream) or {}).get("ready")),
+                "hasSource": bool(lens.get("source")),
+            }))
+        cams.append(dict(cam, lenses=lenses))
+    return {
+        "storageRoot": state.get("storageRoot"),
+        "cameras": cams,
+        "xiaomiAccounts": sorted(camera_store.load_accounts().keys()),
+        "status": {
+            "go2rtcRunning": bool((raw.get("go2rtc") or {}).get("running")),
+            "updated": int(raw.get("updated") or 0),
+            "disk": raw.get("disk") or {},
+        },
+    }
+
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "PengpaiConsole/1.2.0"
@@ -4204,6 +4250,47 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_file(self, path):
+        """按 Range 返回录像文件（浏览器 <video> 拖动进度条需要 206）。"""
+        size = os.path.getsize(path)
+        ctype = "video/mp4" if path.lower().endswith(".mp4") else "application/octet-stream"
+        rng = str(self.headers.get("Range") or "")
+        start, end, partial = 0, size - 1, False
+        if rng.startswith("bytes=") and "-" in rng[6:]:
+            a, b = rng[6:].split("-", 1)
+            try:
+                if a.strip() == "":
+                    start = max(0, size - int(b)); end = size - 1
+                else:
+                    start = int(a)
+                    end = int(b) if b.strip() else size - 1
+                start = max(0, min(start, size - 1))
+                end = max(start, min(end, size - 1))
+                partial = True
+            except (ValueError, TypeError):
+                start, end, partial = 0, size - 1, False
+        length = end - start + 1
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if partial:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                remain = length
+                while remain > 0:
+                    chunk = fh.read(min(65536, remain))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remain -= len(chunk)
+        except OSError:
+            pass
 
     def _static(self, rel):
         safe = os.path.normpath(rel).lstrip("/")
@@ -4437,6 +4524,41 @@ class Handler(BaseHTTPRequestHandler):
                 "dataRoot": users_map.data_root(uid) if uid else "",
                 "defaultRoot": backup_info.user_container(uid) if uid else "",
             })
+        if p == "/api/camera":
+            uid = self._scope_uid()
+            return self._json({"ok": True, **camera_view(uid)})
+        if p == "/api/camera/status":
+            uid = self._scope_uid()
+            return self._json({"ok": True, **camera_view(uid)["status"]})
+        if p == "/api/camera/file":
+            uid = self._scope_uid()
+            q = urllib.parse.parse_qs(parsed.query)
+            cam_id = (q.get("cam") or [""])[0]
+            lens_id = (q.get("lens") or [""])[0]
+            rel = (q.get("rel") or [""])[0]
+            state = camera_store.load(uid)
+            cam = camera_store.find_camera(state, cam_id)
+            if not cam:
+                return self._json({"ok": False, "error": "没有这台摄像头"}, 404)
+            lens = next((l for l in cam.get("lenses") or [] if l.get("id") == lens_id), None)
+            if not lens:
+                return self._json({"ok": False, "error": "没有这个镜头"}, 404)
+            base = camera_store.final_path(state.get("storageRoot") or "", lens.get("path", ""))
+            base_real = os.path.realpath(base)
+            full = os.path.realpath(os.path.join(base, rel))
+            if not (full == base_real or full.startswith(base_real + os.sep)):
+                return self._json({"ok": False, "error": "非法路径"}, 400)
+            if not os.path.isfile(full):
+                return self._json({"ok": False, "error": "文件不存在"}, 404)
+            self._serve_file(full)
+            return
+        if p == "/api/camera/recordings":
+            uid = self._scope_uid()
+            q = urllib.parse.parse_qs(parsed.query)
+            cam = (q.get("cam") or [""])[0]
+            day = (q.get("date") or [""])[0]
+            items = camera_store.list_recordings(uid, cam, day)
+            return self._json({"ok": True, "items": items})
         if p == "/api/my-smb":
             uid = str(self.gw.get("uid") or "")
             if not uid:
@@ -4865,6 +4987,9 @@ class Handler(BaseHTTPRequestHandler):
     # 只串一个小米账号），所以普通用户也要能扫码登录 / 退出自己的那份。
     _POST_USER_ALLOWED = ("/api/send", "/api/refresh", "/api/ping", "/api/backup/verify",
                           "/api/my-smb", "/api/account/qr", "/api/account/logout",
+                          # 监控存储：配置按 fnOS 用户各存一份，普通用户改自己那份
+                          "/api/camera/storage", "/api/camera/camera",
+                          "/api/camera/delete", "/api/camera/account",
                           "/api/fileshare/claim", "/api/diag/client",
                           # 2026-12-26 口径：这些设置按 fnOS 用户单独存，普通用户可改自己的那份
                           "/api/fileshare/revoke", "/api/backup/settings",
@@ -4926,6 +5051,68 @@ class Handler(BaseHTTPRequestHandler):
                 str(data.get("account") or "")))
         if p == "/api/backup/reception":
             return self._json(backup_reception.scan())
+        if p == "/api/camera/storage":
+            uid = self._scope_uid()
+            d = self._body_json()
+            root = str(d.get("root") or "").strip()
+            if not camera_store.valid_root(root):
+                return self._json({"ok": False,
+                                   "error": "存储根目录要填绝对路径（以 / 开头），不能含 ..、空段、反斜杠、盘符或编码空字符"}, 400)
+            state = camera_store.load(uid)
+            state["storageRoot"] = root
+            camera_store.save(uid, state)
+            exists = os.path.isdir(root)
+            writable = bool(exists and os.access(root, os.W_OK))
+            return self._json({"ok": True, "storageRoot": root, "exists": exists,
+                               "writable": writable, **camera_view(uid, state)})
+        if p == "/api/camera/camera":
+            uid = self._scope_uid()
+            d = self._body_json()
+            raw = d.get("camera") if isinstance(d.get("camera"), dict) else d
+            state = camera_store.load(uid)
+            editing = str(raw.get("id") or "")
+            if editing and not camera_store.find_camera(state, editing):
+                editing = ""
+            cam, err = camera_store.validate_camera(state, raw, editing)
+            if err:
+                return self._json({"ok": False, "error": err}, 400)
+            idx = next((i for i, c in enumerate(state["cameras"]) if c.get("id") == cam["id"]), -1)
+            if idx >= 0:
+                state["cameras"][idx] = cam
+            else:
+                if len(state["cameras"]) >= camera_store.MAX_CAMERAS:
+                    return self._json({"ok": False,
+                                       "error": "最多添加 %d 台摄像头" % camera_store.MAX_CAMERAS}, 400)
+                state["cameras"].append(cam)
+            camera_store.save(uid, state)
+            return self._json({"ok": True, "camera": cam, "added": idx < 0, **camera_view(uid, state)})
+        if p == "/api/camera/delete":
+            uid = self._scope_uid()
+            d = self._body_json()
+            cid = str(d.get("id") or "")
+            state = camera_store.load(uid)
+            before = len(state["cameras"])
+            state["cameras"] = [c for c in state["cameras"] if c.get("id") != cid]
+            if len(state["cameras"]) == before:
+                return self._json({"ok": False, "error": "没有这台摄像头"}, 404)
+            camera_store.save(uid, state)
+            return self._json({"ok": True, **camera_view(uid, state)})
+        if p == "/api/camera/account":
+            uid = self._scope_uid()
+            d = self._body_json()
+            accts = camera_store.load_accounts()
+            remove = str(d.get("remove") or "").strip()
+            if remove:
+                accts.pop(remove, None)
+                camera_store.save_accounts(accts)
+                return self._json({"ok": True, "accounts": sorted(accts.keys())})
+            parsed = camera_store.parse_account_line(d.get("line"))
+            if not parsed:
+                return self._json({"ok": False,
+                                   "error": "格式应为「小米账号数字ID: 令牌」，令牌来自 go2rtc 的 xiaomi 配置段"}, 400)
+            accts[parsed[0]] = parsed[1]
+            camera_store.save_accounts(accts)
+            return self._json({"ok": True, "accounts": sorted(accts.keys())})
         if p == "/api/my-smb":
             uid = str(self.gw.get("uid") or "")
             name = str(self.gw.get("name") or "").strip()

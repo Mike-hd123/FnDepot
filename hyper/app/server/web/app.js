@@ -132,11 +132,12 @@ function navAllowed(p) {
   if (p === 'fileshare' || p === 'backup') return navState.fileshare;    // 文件共享开关（含备份）
   if (p === 'remote') return navState.remote;        // 设备控制开关
   if (p === 'users') return !!me.admin;              // 跨用户视图 → 管理员
+  if (p === 'camera') return true;                   // 监控配置：所有登录用户可用（配置按 fnOS 用户各存一份）
   return true;                                       // 设置永远能进（开关都在那里）
 }
 
 // 当前能进的第一个页面：入口被开关收起来时兜底落点（不再硬编码 transfer/fileshare）
-const NAV_ORDER = ['transfer', 'mixplay', 'fileshare', 'backup', 'remote', 'settings'];
+const NAV_ORDER = ['transfer', 'mixplay', 'fileshare', 'backup', 'remote', 'settings', 'camera'];
 function firstAllowedPage() {
   return NAV_ORDER.find((p) => navAllowed(p)) || 'settings';
 }
@@ -183,6 +184,7 @@ function showPage(name) {
     loadDevices().catch(() => {}); loadReceived().catch(() => {}); pollTransfer();
   }
   if (name === 'settings') { loadLogging(); loadAccount(); loadMcp(); }
+  if (name === 'camera' && window.__mhCamera) window.__mhCamera.load();   // 监控配置：读服务端配置 + 录制状态
   if (name === 'backup') {
     loadBackupInfo().catch(() => {});
     loadBkpAccountFilter().catch(() => {});   // 备份页只留一个账号下拉框

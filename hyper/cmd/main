@@ -130,6 +130,7 @@ LYRA_ENABLE="${LYRA_ENABLE:-1}"
 LYRA_KCP_SH="${APP_DIR}/tools/lyra-kcp.sh"
 LYRA_ACCOUNTS_SH="${APP_DIR}/tools/lyra-accounts.sh"
 LYRA_SMB_SH="${APP_DIR}/tools/lyra-smb.sh"
+LYRA_CAMERA_SH="${APP_DIR}/tools/lyra-camera.sh"
 LOG_MPY_CORE="${LOGS_DIR}/mixplay-core.log"
 
 pid_alive() {
@@ -324,12 +325,19 @@ start_lyra() {
   else
     log "WARN: 缺少 lyra-smb.sh（${LYRA_SMB_SH}），跳过"
   fi
+  if [ -x "$LYRA_CAMERA_SH" ]; then
+    log "start lyra-camera subservice"
+    "$LYRA_CAMERA_SH" start >> "$LOG_FILE" 2>&1 || log "WARN: lyra-camera 启动失败（看 camera.log）"
+  else
+    log "WARN: 缺少 lyra-camera.sh（${LYRA_CAMERA_SH}），跳过监控存储"
+  fi
 }
 
 stop_lyra() {
   [ -x "$LYRA_ACCOUNTS_SH" ] && "$LYRA_ACCOUNTS_SH" stop >> "$LOG_FILE" 2>&1 || true
   [ -x "$LYRA_KCP_SH" ] && "$LYRA_KCP_SH" stop >> "$LOG_FILE" 2>&1 || true
   [ -x "$LYRA_SMB_SH" ] && "$LYRA_SMB_SH" stop >> "$LOG_FILE" 2>&1 || true
+  [ -x "$LYRA_CAMERA_SH" ] && "$LYRA_CAMERA_SH" stop >> "$LOG_FILE" 2>&1 || true
 }
 
 # 存储配置里的 port 必须固定 1445（小米智能存储只认这个端口）。
@@ -505,6 +513,10 @@ case "${1:-}" in
     ;;
   lyra-smb)
     [ -x "$LYRA_SMB_SH" ] && "$LYRA_SMB_SH" "${2:-status}" || exit 1
+    exit 0
+    ;;
+  lyra-camera)
+    [ -x "$LYRA_CAMERA_SH" ] && "$LYRA_CAMERA_SH" "${2:-status}" || exit 1
     exit 0
     ;;
   *)

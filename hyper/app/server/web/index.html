@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>澎湃互联</title>
-<link rel="stylesheet" href="style.css?v=20261227zze">
+<link rel="stylesheet" href="style.css?v=20261228cam1">
+<link rel="stylesheet" href="monitor.css?v=20261228cam1">
 </head>
 <body>
 <div class="app">
@@ -25,6 +26,7 @@
       <a class="nav" data-page="remote" href="#remote" title="设备控制"><i>▣</i><span>设备控制</span></a>
       <a class="nav" data-page="users" href="#users" title="用户管理"><i>◎</i><span>用户管理</span></a>
       <a class="nav" data-page="settings" href="#settings" title="设置"><i>⚙</i><span>设置</span></a>
+      <a class="nav" data-page="camera" href="#camera" title="监控配置"><i>◉</i><span>监控配置</span></a>
     </nav>
   </aside>
   <div id="navOverlay" class="nav-overlay" aria-hidden="true"></div>
@@ -87,6 +89,69 @@
         <!-- 保存会创建目录、校验可写、不重启服务即生效；「飞牛目录选择并授权」调起宿主目录选择器（实现细节） -->
         <p class="note">保存后立即生效；<b>旧目录里已有的文件不会自动搬过来</b>。</p>
       </div>
+    </section>
+
+    <!-- 监控配置（2026-12-28 新增，仅前端演示）：不接入 go2rtc，不发任何请求；数据只存浏览器 localStorage -->
+    <section id="camera" class="page">
+      <div class="block-head"><span class="badge">08</span><h2>监控配置</h2><span class="hint">go2rtc · 摄像头录像与存储（演示）</span></div>
+      <div class="notice amber">本页的摄像头配置保存在服务端（按 fnOS 用户各一份）；<b>go2rtc 拉流与 ffmpeg 分段录制由后台子服务执行</b>，实际状态以卡片上的录制标记为准。</div>
+      <div class="panel" id="camStoragePanel">
+        <div class="panel-head"><h3>摄像头存储</h3><span class="hint">所有摄像头共用一个根目录 · 每个镜头可在其下单独指定子目录</span><span class="hint" id="camStorageHint"></span></div>
+        <div class="fs-inline cam-root-row">
+          <label>存储根目录
+            <input id="camStorageRoot" type="text" placeholder="/vol2/1000/camera" autocomplete="off" spellcheck="false">
+          </label>
+          <button id="camSaveStorage" class="primary" type="button">保存路径</button>
+        </div>
+        <p class="note">填本机存储卷上的绝对路径（示例：<code class="cam-code">/vol2/1000/hyper/camera</code>）。每个镜头的录像写在「根目录/子目录/日期/时分秒.mp4」下；目录由录制子服务在开录时创建。</p>
+        <hr class="panel-sep">
+        <div class="stat-grid cam-summary">
+          <div class="stat"><span class="stat-k">摄像头</span><b class="stat-v" id="camStatCams">—</b></div>
+          <div class="stat"><span class="stat-k">已启用（配置）</span><b class="stat-v" id="camStatOn">—</b></div>
+          <div class="stat"><span class="stat-k">双摄摄像头</span><b class="stat-v" id="camStatDual">—</b></div>
+          <div class="stat"><span class="stat-k">预计占用（估算值）</span><b class="stat-v" id="camStatEst">—</b></div>
+        </div>
+        <p class="note">按当前设置的<strong>建议码率 × 24 小时连续录像 × 循环天数</strong>估算，未计入编码波动、音频与文件系统开销；<b>是估算值，实际占用以录像码率为准</b>。已停用的摄像头或镜头不计入。</p>
+      </div>
+      <div class="panel" id="camListPanel">
+        <div class="panel-head">
+          <h3>摄像头 <span class="cam-count" id="camCount" aria-hidden="true">0</span></h3>
+          <div class="actions flush cam-list-actions">
+            <button id="camReset" class="ghost" type="button">刷新列表</button>
+            <button id="camAdd" class="primary" type="button">+ 添加摄像头</button>
+          </div>
+        </div>
+        <div class="cam-filter" role="tablist" aria-label="按镜头数筛选摄像头">
+          <button type="button" role="tab" data-filter="all" class="active" aria-selected="true">全部 <span class="cam-fn" id="camFAll">0</span></button>
+          <button type="button" role="tab" data-filter="single" aria-selected="false">单摄 <span class="cam-fn" id="camFSingle">0</span></button>
+          <button type="button" role="tab" data-filter="dual" aria-selected="false">双摄 <span class="cam-fn" id="camFDual">0</span></button>
+        </div>
+        <p class="note cam-list-note">点摄像头卡片可单独设置：单摄/双摄、每个镜头的清晰度、循环天数、存放子目录与启用状态。<b>双摄的两个镜头各自一套设置</b>，互不影响。</p>
+        <div id="camCards" class="cam-grid" aria-live="polite"></div>
+      </div>
+      <div class="panel" id="camRecPanel">
+        <div class="panel-head">
+          <h3>录像</h3>
+          <div class="actions flush cam-list-actions">
+            <span class="hint" id="camRecHint">加载中…</span>
+            <button id="camRecReload" class="ghost" type="button">刷新</button>
+          </div>
+        </div>
+        <div id="camRecList" class="cam-rec-list"></div>
+        <div id="camRecPlayer" class="cam-rec-player" hidden></div>
+      </div>
+      <div class="panel" id="camAccountPanel">
+        <div class="panel-head"><h3>小米账号令牌</h3><span class="hint">可选 · 只有 xiaomi:// 视频源才需要</span></div>
+        <div class="fs-inline cam-root-row">
+          <label>账号行
+            <input id="camAccountLine" type="text" placeholder="1501373853: V1:***" autocomplete="off" spellcheck="false">
+          </label>
+          <button id="camSaveAccount" class="primary" type="button">保存令牌</button>
+        </div>
+        <p class="note">格式「小米账号数字ID: 令牌」，来自 go2rtc 的 xiaomi 配置段（登录小米账号后生成）。<b>令牌只写不读</b>，保存后不会回显。</p>
+        <div id="camAccountList" class="note"></div>
+      </div>
+      <div class="bkp-backdrop cam-backdrop" id="camBackdrop" hidden></div>
     </section>
 
     <section id="mixplay" class="page">
@@ -456,6 +521,7 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261227zze"></script>
+<script type="module" src="app.js?v=20261228cam1"></script>
+<script type="module" src="monitor.js?v=20261228cam1"></script>
 </body>
 </html>
