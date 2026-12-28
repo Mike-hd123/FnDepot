@@ -122,6 +122,7 @@ rm -f "$STAGING/wizard/install"
 [ -d tools ] || die "缺 tools/ 目录：lyra-* 子服务脚本与排障工具都在这里，必须进包"
 mkdir -p "$STAGING/app/tools"
 for f in tools/lyra-*.sh tools/lyra-*.py tools/mdns-verify.py \
+         tools/smb-port-fwd.py \
          tools/miplay-advert.sh tools/miplay-advert-meopro1.py \
          tools/migrate-pengpai-data.sh tools/migrate-v2.py tools/relay-probe.sh; do
   [ -f "$f" ] && cp -a "$f" "$STAGING/app/tools/"
