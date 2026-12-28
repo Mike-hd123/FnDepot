@@ -35,6 +35,7 @@ MAX_TEXT = 20000
 KEY_FILE = "mcp-key.json"
 _LOCK = threading.RLock()
 _STATE = {"srv": None, "thread": None, "key": "", "var_dir": ""}
+LOCAL_CALL_TOKEN = ""   # 由 console.py 启动时注入，证明调用来自同一进程
 
 
 # ── 秘钥 ────────────────────────────────────────────────────────────
@@ -120,6 +121,8 @@ def _api(path, method="GET", body=None, uid=None, timeout=45):
         "X-Trim-Isadmin": "true",
         "Accept": "application/json",
     }
+    if LOCAL_CALL_TOKEN:
+        headers["X-Local-Token"] = LOCAL_CALL_TOKEN
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -596,11 +599,13 @@ def status():
             "tools": len(_TOOLS)}
 
 
-def start(var_dir, console_port=None):
+def start(var_dir, console_port=None, local_token=""):
     """启动监听（幂等）。var_dir 用来读秘钥；console_port 默认取 PORT 环境变量。"""
-    global CONSOLE_PORT
+    global CONSOLE_PORT, LOCAL_CALL_TOKEN
     if console_port:
         CONSOLE_PORT = int(console_port)
+    if local_token:
+        LOCAL_CALL_TOKEN = local_token
     with _LOCK:
         _STATE["var_dir"] = var_dir
         ensure_key(var_dir)

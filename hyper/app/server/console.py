@@ -187,6 +187,10 @@ def _manifest_version():
 
 
 VERSION = os.environ.get("VERSION") or _manifest_version()
+# 同进程内部调用令牌：本机 TCP 上 SO_PEERCRED 取不到对端 uid（实测返回 -1），
+# 网关代理转发与 MCP 服务都跑在本进程里，靠这个启动期随机令牌证明「自己人」。
+# 客户端自带的 X-Local-Token 会在网关代理入口被剥掉，外部无法伪造。
+LOCAL_CALL_TOKEN = secrets.token_hex(24)
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 ENV_FILE = os.path.join(VAR_DIR, "env")
 # 统一广播名：妙播与文件共享共用同一个值，默认取 NAS 设备名
@@ -2524,7 +2528,7 @@ def save_mcp_enabled(enabled):
     和设备控制一样先动服务再落盘：起不来就不写开关文件，避免「界面开着但端口没开」。
     """
     if enabled:
-        ok, err = mcp_service.start(VAR_DIR, PORT)
+        ok, err = mcp_service.start(VAR_DIR, PORT, local_token=LOCAL_CALL_TOKEN)
         if not ok:
             return False, err
     else:
@@ -3947,7 +3951,8 @@ class Handler(BaseHTTPRequestHandler):
         2026-12-28：只有可信对端（root 网关 / 应用自身进程）才采信这些头；
         本机其它用户直连 18081 或 app.sock 一律当匿名（P1#5）。
         """
-        if not _trusted_peer(self.connection):
+        if not _trusted_peer(self.connection) and not secrets.compare_digest(
+                str(self.headers.get("X-Local-Token") or ""), LOCAL_CALL_TOKEN):
             return {"uid": "", "name": "", "admin": False,
                     "viaGateway": False, "trusted": False}
         return {
@@ -5394,10 +5399,11 @@ class GatewayProxyHandler(BaseHTTPRequestHandler):
         headers = {}
         for key, value in self.headers.items():
             if key.lower() in {"host", "content-length", "connection",
-                               "transfer-encoding", "upgrade"}:
+                               "transfer-encoding", "upgrade", "x-local-token"}:
                 continue
             headers[key] = value
         headers["Host"] = "127.0.0.1:%d" % PORT
+        headers["X-Local-Token"] = LOCAL_CALL_TOKEN
         headers["Connection"] = "close"
         conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
         try:
@@ -5560,7 +5566,7 @@ def main():
           flush=True)
     # AI 接口（MCP）：开关是持久值，应用起来时自己恢复监听；关着就什么都不做
     if read_mcp_enabled():
-        _mok, _merr = mcp_service.start(VAR_DIR, PORT)
+        _mok, _merr = mcp_service.start(VAR_DIR, PORT, local_token=LOCAL_CALL_TOKEN)
         app_log("info", "AI 接口（MCP）：%s" % (
             "已监听 127.0.0.1:%d" % mcp_service.status().get("port") if _mok else _merr))
     try:
