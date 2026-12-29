@@ -30,7 +30,8 @@ API_ORIGIN = "https://idm.api.io.mi.com"
 UPDATE_URI = "/appgateway/miot/miconnect_server/MiconnectService/dm/lyra/updateDevice"
 DIRECTORY_URI = "/appgateway/miot/miconnect_server/MiconnectService/dm/lyra/pullDeviceInfo"
 
-HOME_DIR = Path(os.environ.get("VAR_DIR") or "/vol2/@appdata/mike-hyper")
+HOME_DIR = Path(os.environ.get("VAR_DIR") or os.environ.get("TRIM_PKGVAR")
+                or "/var/apps/mike-hyper/var")
 SESSION_FILE = HOME_DIR / "hc-data/hyperconnect-continuity/session.json"
 IDENTITY_DIR = HOME_DIR / "lyra-identity"
 

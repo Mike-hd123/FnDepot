@@ -21,6 +21,7 @@ from discovery_version import advance_discovery_version
 from managed_storage import DEVICE_ROOTS
 from managed_storage import ManagedStorage
 from media_service import MediaService
+import runtime_paths
 
 DEMO_SHARE = 'XiaomiNativeLab'
 DEMO_DIRECTORY = 'xiaomi-native-demo-563ca330'
@@ -189,7 +190,7 @@ class DfsRuntime:
         """把存储配置被拒的真实原因落盘（事件通道不携带 detail，排障全靠这份）。"""
         import os as _os
         import time as _time
-        path = _os.environ.get('MH_STORAGE_ERROR_LOG') or '/tmp/mh-storage-error.log'
+        path = str(runtime_paths.log_file('MH_STORAGE_ERROR_LOG', 'mh-storage-error.log'))
         try:
             with open(path, 'a', encoding='utf-8') as f:
                 f.write('%s %s: %s\n' % (_time.strftime('%F %T'),
@@ -273,8 +274,7 @@ class DfsRuntime:
         """把关键事件同时写进应用日志（share/log/app.log），便于统一查看。"""
         try:
             import time as _t
-            log_dir = os.environ.get('LOG_DIR') or os.path.join(
-                os.environ.get('SHARE_ROOT', '/var/apps/mike-hyper/shares/mike-hyper'), 'log')
+            log_dir = os.environ.get('LOG_DIR') or str(runtime_paths.share_root() / 'log')
             os.makedirs(log_dir, exist_ok=True)
             with open(os.path.join(log_dir, 'app.log'), 'a', encoding='utf-8') as f:
                 f.write('[%s] [%s] %s\n' % (_t.strftime('%Y-%m-%d %H:%M:%S'), level.upper(), message))
@@ -429,7 +429,7 @@ class DfsRuntime:
 
         rpc = (DfsRpcService(self.own_short_id, smb.samba_info(), path_info_provider,
             expected_peer_device_id=peer_short, exists_provider=exists_provider, remove_metadata=remove_metadata,
-            remove_entry=(smb.delete_entry if isinstance(smb, ManagedStorage) else None),
+            remove_entry=(partial(smb.delete_entry, device_id=device_id) if isinstance(smb, ManagedStorage) else None),
             checksum_provider=checksum_provider, on_fault=report_fault,
             media_provider=media_provider, capture=self._capture_rpc)
             if logical_service==DFS_LOGICAL_SERVICE else None)
@@ -463,10 +463,28 @@ class DfsRuntime:
                     saved = json.loads(settings_path.read_text(encoding='utf-8'))
                     saved = saved.get('settings') if isinstance(saved, dict) else {}
                     saved = saved if isinstance(saved, dict) else {}
-                    if type(saved.get('dataPort')) is int and 1024 <= saved['dataPort'] <= 65535:
-                        port = saved['dataPort']
-                    if type(saved.get('dataPortRange')) is int and 1 <= saved['dataPortRange'] <= 64:
-                        port_count = saved['dataPortRange']
+                    if saved.get('proxyTargetHost'):
+                        # 代理启用：与 lyra-kcp.sh / console._reserved_kcp_ports 同口径，
+                        # 统一读 proxyDataPort / proxyDataPortRange（缺省 49522 / 16）。
+                        dp = saved.get('proxyDataPort')
+                        if type(dp) is not int:
+                            dp = saved.get('dataPort')
+                        if type(dp) is not int:
+                            dp = 49522
+                        if 1024 <= dp <= 65535:
+                            port = dp
+                        dr = saved.get('proxyDataPortRange')
+                        if type(dr) is not int:
+                            dr = saved.get('dataPortRange')
+                        if type(dr) is not int:
+                            dr = 16
+                        if 1 <= dr <= 64:
+                            port_count = dr
+                    else:
+                        if type(saved.get('dataPort')) is int and 1024 <= saved['dataPort'] <= 65535:
+                            port = saved['dataPort']
+                        if type(saved.get('dataPortRange')) is int and 1 <= saved['dataPortRange'] <= 64:
+                            port_count = saved['dataPortRange']
                     if saved.get('advertiseHost'):
                         proxy_ip = str(saved['advertiseHost']).strip()
             except (OSError, ValueError, TypeError, AttributeError):

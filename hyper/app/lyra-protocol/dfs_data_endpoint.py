@@ -12,6 +12,7 @@ import socket
 from channel_data_socket import DataSocketError, DataSocketServer
 from kcp_wire import CONV, PUSH, KcpError, KcpSession, decode_segments, timediff, u32
 from diagnostic_fault import fault_detail
+import runtime_paths
 
 
 class DfsDataEndpoint:
@@ -162,7 +163,7 @@ class DfsDataEndpoint:
             # 事件通道不带 detail，排障靠这份日志
             try:
                 import os as _os, time as _time, traceback as _tb
-                path = _os.environ.get('MH_DFS_ERROR_LOG') or '/tmp/mh-dfs-error.log'
+                path = str(runtime_paths.log_file('MH_DFS_ERROR_LOG', 'mh-dfs-error.log'))
                 with open(path, 'a', encoding='utf-8') as f:
                     f.write('%s %s: %s\n%s\n' % (_time.strftime('%F %T'),
                             type(error).__name__, error, _tb.format_exc(limit=6)))

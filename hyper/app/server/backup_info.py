@@ -34,6 +34,8 @@ import threading
 import shutil
 import time
 
+import paths
+
 # 旧版备份应用的状态文件（可选只读兼容）。默认不指向任何外部应用路径，
 # 需要读历史状态时由环境变量显式给出，避免把别的应用包名/绝对路径写死在包里。
 LEGACY_STATE = (os.environ.get("MH_LEGACY_BACKUP_STATE") or "").strip().rstrip("/")
@@ -161,11 +163,17 @@ MEDIA_ZIP = {
 }
 DEVICE_DIR_ID = re.compile(r"(?:[A-Za-z0-9_ \u4e00-\u9fff-]{1,32}--)?([0-9a-f]{12})$")
 
-# 备份根目录的候选：application.json 的 roots 优先，其次这些兜底
-FALLBACK_ROOTS = [
-    "/vol2/1000/backup/PengpaiBackup",
-    "/vol1/1000/backup/PengpaiBackup",
-]
+# 备份根目录的候选：application.json 的 roots 优先；兜底只按当前用户的卷动态算，
+# 不再写死某台开发机的 /vol2/1000。FALLBACK_ROOTS 留给预览/测试注入。
+FALLBACK_ROOTS = []
+
+
+def _legacy_default_roots():
+    """旧版澎湃备份的默认位置（按当前用户卷动态推导，只读提示用）。"""
+    uid = str(get_scope() or paths.default_uid())
+    if not uid.isdigit():
+        return []
+    return [os.path.join(user_volume(uid), uid, "backup", "PengpaiBackup")]
 
 
 def _read_json(path):
@@ -524,6 +532,7 @@ def _backup_root_candidates():
             out.append(os.path.dirname(r.rstrip("/")) or r.rstrip("/"))
     out.extend(_authorized_paths())
     out.extend(FALLBACK_ROOTS)
+    out.extend(_legacy_default_roots())
     seen, uniq = set(), []
     for base in out:
         if base and base not in seen:
@@ -821,22 +830,36 @@ def user_volume(uid):
 
 
 def user_container(uid):
-    """该 fnOS 用户的数据容器：/vol<N>/<uid>/hyper。
-    和 SMB 的 path = /vol<N>/%Y/hyper 保持同一个布局，所以不用迁数据。"""
-    return "%s/%s/hyper" % (user_volume(uid), str(uid or ""))
+    """该 fnOS 用户的备份容器：应用 share 下的 backup/<uid>。
+
+    旧版本的 /vol<N>/<uid>/hyper 仍通过已有 lyra-storage.json / 备份设置识别，
+    但新安装、新用户不再默认落到个人卷根目录。
+    """
+    return paths.share_backup_root(uid)
 
 
 def user_receive_dir(uid):
-    """该 fnOS 用户的互传接收目录：/vol<N>/<uid>/download（mike 原来就在这）。"""
-    return "%s/%s/download" % (user_volume(uid), str(uid or ""))
+    """该 fnOS 用户的互传接收目录：share/share/<uid>。"""
+    return paths.share_receive_root(uid)
+
+
+def _active_storage_root():
+    """当前 lyra-storage.json 里实际在用的备份容器（升级兼容）。"""
+    try:
+        data = json.load(open(os.path.join(VAR_DIR, "lyra-storage.json"),
+                              encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    root = str(data.get("localRoot") or "").strip().rstrip("/")
+    return root if root.startswith("/") else ""
 
 
 def _container_dir():
     """该 fnOS 用户的备份根目录。
 
     2026-12-26 口径：备份根只认**备份设置里的 path**（按 fnOS 用户单独存）；
-    没设过就回落该用户第一个授权目录；两者都没有才用他自己的默认位置
-    /vol<N>/<uid>/hyper。绝不回落到别的用户目录。
+    没设过就回落该用户第一个授权目录；两者都没有才用应用 share 下的默认位置
+    share/backup/<uid>。已有 storage 配置的 localRoot 会保留，绝不回落到别的用户目录。
     """
     cfg = _read_json(_state_path()) or {}
     configured = str(((cfg.get("settings") or {}).get("path") or "")).strip().rstrip("/")
@@ -853,25 +876,33 @@ def _container_dir():
         # 只有该路径落在本人空间里才认，否则一律用默认位置。
         if configured and os.path.isdir(configured) and _owned_by(configured, uid):
             return configured
+        # 升级兼容：已有 storage 配置的 localRoot 优先，别把老用户的数据“变没”。
+        active = _active_storage_root()
+        if active and os.path.isdir(active) and _owned_by(active, uid):
+            return active
         return user_container(uid)
     container = configured
     if not container or not os.path.isdir(container):
-        container = "/vol2/1000/hyper"
+        active = _active_storage_root()
+        container = active if active and os.path.isdir(active) else user_container("")
     return container
 
 
 def _owned_by(path, uid):
-    """这个绝对路径是否落在该 fnOS 用户的空间里（/vol<N>/<uid>/...）。
+    """这个绝对路径是否落在该 fnOS 用户的空间里。
 
     2026-12-28：先 realpath 再比前缀。原来只做字符串前缀比较，
     用户空间里放一个指向 /vol2/1000/... 的软链接就能绕过（P1#4）。
+    2026-12-29：新默认在应用 share 下，按用途再按 uid 隔离。
     """
     p = os.path.realpath(str(path or ""))
     uid = str(uid or "")
     if not uid:
         return False
-    return any(p == "/%s/%s" % (v, uid) or p.startswith("/%s/%s/" % (v, uid))
-               for v in ("vol1", "vol2", "vol3", "vol4"))
+    if any(p == "/%s/%s" % (v, uid) or p.startswith("/%s/%s/" % (v, uid))
+           for v in ("vol1", "vol2", "vol3", "vol4")):
+        return True
+    return paths.owned_share_path(p, uid)
 
 def _account_device_dirs():
     """返回公共容器下所有账号的 (账号目录名, <账号>/device 路径)。"""
@@ -932,6 +963,27 @@ def _resolve_device_dir(name, account=""):
                 hits.append(os.path.join(devdir, entry))
     if len(hits) == 1:
         return hits[0]
+    # 2026-12-30：快照/在线设备行的 model 常缺品牌前缀（"K30 Ultra"），
+    # 而目录名带品牌（"Redmi K30 Ultra--<id>"）。若 name 只给型号（无 "--"），
+    # 按目录名 "--" 前的型号段做后缀唯一匹配（"K30 Ultra" 是 "Redmi K30 Ultra"
+    # 的后缀），避免备份页点设备报「设备不存在」。仅当恰好唯一命中才采用（防误配）。
+    if not hits and "--" not in name:
+        nm = name.strip()
+        seg_hits = []
+        for _folder, devdir in pairs:
+            try:
+                entries = os.listdir(devdir)
+            except OSError:
+                continue
+            for entry in entries:
+                if "--" not in entry or not os.path.isdir(os.path.join(devdir, entry)):
+                    continue
+                model_seg = entry.split("--", 1)[0].strip()
+                # 完全相等 或 型号段以 nm 结尾（覆盖缺品牌前缀）
+                if model_seg == nm or model_seg.endswith(nm):
+                    seg_hits.append(os.path.join(devdir, entry))
+        if len(seg_hits) == 1:
+            return seg_hits[0]
     return None
 
 
@@ -1070,7 +1122,9 @@ def overview():
     readable = bool(devdir) and os.access(devdir, os.R_OK)
     # 磁盘容量（首页占比条用）：备份所在文件系统的总量/已用/可用
     disk_total = disk_free = disk_used = 0
-    probe = devdir or settings.get("path") or (FALLBACK_ROOTS[0] if FALLBACK_ROOTS else "")
+    fallback = FALLBACK_ROOTS[0] if FALLBACK_ROOTS else (
+        _legacy_default_roots()[0] if _legacy_default_roots() else "")
+    probe = devdir or settings.get("path") or fallback
     try:
         probe_dir = probe
         while probe_dir and not os.path.isdir(probe_dir):
@@ -1193,6 +1247,62 @@ def device_detail(name, account=""):
         "batches": batches,
         "linked_dirs": links,
     }
+
+
+def delete_device(name, account="", confirm=False):
+    """删除一台设备的全部备份数据（含回收站），并清掉它的设备记录。
+
+    只允许删当前账号容器里的设备目录；路径必须落在对应 device 根目录内，
+    且不能是符号链接。在线设备删掉后会由实时设备来源重新出现（无备份数据）。
+    """
+    if confirm is not True:
+        return {"ok": False, "error": "删除设备需要二次确认"}
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return {"ok": False, "error": "设备名非法"}
+    devdir = _devdir_for(account)
+    dev = _device_dir_for(name, account)
+    if not devdir or not dev:
+        return {"ok": False, "error": "设备不存在或不属于当前账号"}
+    try:
+        real_root = os.path.realpath(devdir)
+        real_dev = os.path.realpath(dev)
+    except OSError as e:
+        return {"ok": False, "error": "设备路径解析失败：%s" % e}
+    if os.path.islink(dev) or not os.path.isdir(dev) or \
+            not (real_dev == real_root or real_dev.startswith(real_root + os.sep)):
+        return {"ok": False, "error": "设备路径异常，拒绝删除"}
+    size, files = _device_size(dev, 5.0)
+    try:
+        shutil.rmtree(dev)
+    except OSError as e:
+        return {"ok": False, "error": "删除设备失败：%s" % e}
+    # 清掉持久化的设备记录，避免离线设备删完目录后仍挂在列表里。
+    try:
+        cfg = _read_json(OWN_STATE_JSON) or {}
+        rows = cfg.get("devices")
+        if isinstance(rows, list):
+            did = _device_id_of(name)
+            xuid = _scope_xiaomi_uid()
+            kept = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    kept.append(row)
+                    continue
+                rid = str(row.get("id") or row.get("deviceId") or "").strip()
+                rname = str(row.get("name") or "")
+                match = (did and rid == did) or (not did and rname == name)
+                if match and (not xuid or not row.get("accountUid")
+                              or str(row.get("accountUid")) == xuid):
+                    continue
+                kept.append(row)
+            if len(kept) != len(rows):
+                cfg["devices"] = kept
+                _write_state(cfg)
+    except Exception:
+        pass
+    op_log("delete_device", name, size=size, files=files)
+    return {"ok": True, "freed": size, "freed_human": _human(size),
+            "files": files, "name": name}
 
 
 def batch_detail(name, batch_id, account=""):

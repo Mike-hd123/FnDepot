@@ -30,6 +30,7 @@ from storage_trace import StorageTrace, TraceWindow, advertised_services
 from diagnostic_fault import fault_detail, FaultWindow
 from device_metadata import device_metadata
 from network_addresses import read_lan_bindings
+import runtime_paths
 
 KEEPALIVE_SECONDS = 20
 PEER_IDLE_SECONDS = 90
@@ -474,8 +475,9 @@ if __name__=="__main__":
     parser.add_argument("--network-file",type=Path,help="Live local LAN bindings from the console")
     parser.add_argument("--port",type=int,default=0)
     parser.add_argument("--duration",type=int,default=1800)
-    parser.add_argument("--identity",type=Path,default=Path("/opt/guicang-native-bridge/identity"))
-    parser.add_argument("--events",type=Path,default=Path("/opt/guicang-native-bridge/events.jsonl"))
+    parser.add_argument("--identity",type=Path,default=runtime_paths.identity_dir())
+    parser.add_argument("--events",type=Path,
+                        default=runtime_paths.log_file("MH_KCP_EVENTS", "lyra-kcp-events.jsonl"))
     parser.add_argument("--storage-config",type=Path)
     parser.add_argument("--account-storage",action="store_true")
     parser.add_argument("--settings-file",type=Path)

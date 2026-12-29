@@ -16,6 +16,10 @@ from dfs_rpc_service import SambaUserInfo, PathInfo
 DEVICE_ROOTS = 'device'  # 设备上级目录短名（原 guicang-devices）
 RESTORE_ROOTS = '.guicang-restore'
 BACKUP_FOLDERS = ('.AllBackup', '.AppBackup')
+# 备份根下禁止经 delete_entry 删除的内部元数据目录（顶层目录名）。
+# device/ 不在这里：设备目录下的普通文件必须允许删除，设备汇总层和设备目录本身单独拦。
+RESERVED_BACKUP_ROOTS = (RESTORE_ROOTS, '.recycle', '.guicang-trash',
+                         '.guicang-managed', '.pengpai-backup-managed', '.guicang-devices-meta')
 DEVICE_ID = re.compile(r'[0-9a-f]{12}')
 DEVICE_DIRECTORY_NAME = re.compile(r'(?:[A-Za-z0-9_ \u4e00-\u9fff-]{1,32}--)?([0-9a-f]{12})')
 
@@ -604,7 +608,8 @@ class ManagedStorage:
             return True
         real = target.resolve(strict=False)
         # 备份根（localRoot）下的普通文件/文件夹也应允许删除；
-        # 系统授权目录只用于放行投影软链。根、device 汇总层和设备目录本身禁止删除。
+        # 系统授权目录只用于放行投影软链。根、device 汇总层、设备目录本身，
+        # 以及还原/回收站等内部元数据目录禁止删除。
         roots = [self.root] + list(self.authorized_roots())
         if not roots:
             raise ValueError("Delete outside authorized directory")
@@ -613,8 +618,26 @@ class ManagedStorage:
             raise ValueError("Delete outside authorized directory")
         if real == owner or real.parent == real:
             raise ValueError("Refusing to delete authorized root")
-        if owner == self.root and (real == self.devices_root or real.parent == self.devices_root):
-            raise ValueError("Refusing to delete backup device directory")
+        if owner == self.root:
+            rel_parts = real.relative_to(self.root).parts
+            if not rel_parts or rel_parts[0] in RESERVED_BACKUP_ROOTS:
+                raise ValueError("Refusing to delete backup metadata area")
+            if rel_parts[0] == DEVICE_ROOTS:
+                # device 汇总层和单个设备目录本身不可删；其下的用户文件/目录放行。
+                if len(rel_parts) <= 2:
+                    raise ValueError("Refusing to delete backup device directory")
+                # .AllBackup/.AppBackup 目录本身不可整目录删除。
+                if rel_parts[-1] in BACKUP_FOLDERS:
+                    raise ValueError("Refusing to delete backup metadata area")
+                # 备份容器下的直接子目录（批次/包目录）不可整目录删除；
+                # 批次内的普通文件与更深层子目录仍可删。
+                if real.is_dir() and len(rel_parts) >= 2 and rel_parts[-2] in BACKUP_FOLDERS:
+                    raise ValueError("Refusing to delete backup metadata area")
+                # .AppBackup 的另一种布局：<包名>/<批次>/，批次目录本身也保护。
+                if (real.is_dir() and len(rel_parts) >= 4
+                        and rel_parts[2] == '.AppBackup'
+                        and re.fullmatch(r'[0-9]{8}_[0-9]{6}', rel_parts[-1])):
+                    raise ValueError("Refusing to delete backup metadata area")
         if not real.exists():
             return True          # 已经不存在，按成功处理
         mode = self.delete_mode()

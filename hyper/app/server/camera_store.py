@@ -7,7 +7,7 @@
 
     {
       "v": 2,
-      "storageRoot": "/vol2/1000/hyper/camera",
+      "storageRoot": "<应用共享目录>/camera/<uid>",
       "enabled": true,                 // 本用户监控总开关
       "days": 7,                       // 全局循环天数（1/3/5/7/30）
       "quality": "original",           // 全局清晰度
@@ -28,8 +28,8 @@
       ]
     }
 
-录像路径：<存储根>/<摄像头ID前 8 位>/<YYYYMMDD>/[<镜头名>]/%H%M%S.mp4
-（单镜头没有镜头层）
+录像路径：<存储根>/<设备MAC或摄像头ID>/[<镜头名>]/<YYYYMMDD>/%H%M%S.mp4
+（单镜头没有镜头层；多镜头按 MAC / 镜头名 / 日期 / 文件）
 
 循环天数只有 1 / 3 / 5 / 7 / 30；清晰度见 QUALITIES。镜头上的 quality/days 留空
 或 0 表示跟随全局。设置高于摄像头能力时由录制端按摄像头最高清晰度取（不放大）。
@@ -39,10 +39,10 @@
 """
 
 import json
+import math
 import os
 import re
 
-import backup_info
 import paths
 
 CAMERA_VERSION = 2
@@ -65,7 +65,7 @@ QUALITIES = {
 }
 DEFAULT_QUALITY = "original"
 
-_SEG_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
+_SEG_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff ()（）]+$")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _CTRL_RE = re.compile(r"[\u0000-\u001f\u007f\\]")
 
@@ -121,7 +121,7 @@ def sanitize_lens_name(s, slot=0):
     if valid_lens_name(name):
         return name
     # 去掉非法字符后还能用就用；否则回退到按序号起的名字
-    cleaned = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]", "", name).lstrip(".")[:30]
+    cleaned = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff ()（）]", "", name).lstrip(".")[:30]
     if cleaned and valid_lens_name(cleaned):
         return cleaned
     return "主摄" if slot == 0 else ("广角" if slot == 1 else "镜头%d" % (slot + 1))
@@ -140,8 +140,8 @@ def valid_source(s):
 
 
 def default_storage_root(uid):
-    """默认存储根：该用户数据容器下的 camera/。"""
-    return backup_info.user_container(uid).rstrip("/") + "/camera"
+    """默认存储根：应用共享目录下的 camera/<uid>/（旧配置的 storageRoot 优先）。"""
+    return paths.share_camera_root(uid)
 
 
 # ── 路径拼接 ─────────────────────────────────────────────────────────────
@@ -186,21 +186,6 @@ def lens_subdir(cam, lens):
     return ""
 
 
-def lens_dir(root, cam, lens):
-    """镜头录像根目录：<存储根>/<设备MAC>/<镜头名>（单镜头无镜头层）。
-
-    目录顺序（2026-12-28 按用户要求调整）：MAC / 镜头(多镜头时) / 日期 / 文件。
-    """
-    base = camera_dir(root, cam)
-    sub = lens_subdir(cam, lens)
-    return "%s/%s" % (base, sub) if sub else base
-
-
-def final_path(root, cam, lens):
-    """兼容旧调用：返回镜头录像根目录。"""
-    return camera_dir(root, cam)
-
-
 # ── 规范化 ───────────────────────────────────────────────────────────────
 
 def _clean_quality(v, default=""):
@@ -227,6 +212,8 @@ def _clean_lens(raw, slot, multi):
     try:
         qn = float(o.get("quotaGB") or 0)
     except (TypeError, ValueError):
+        qn = 0
+    if not math.isfinite(qn):
         qn = 0
     quota = int(min(QUOTA_MAX_GB, max(1, round(qn)))) if qn > 0 else 0
     on_limit = o.get("onLimit") if o.get("onLimit") in ON_LIMITS else "overwrite"
@@ -261,6 +248,18 @@ def _clean_camera(raw, idx, seen_ids, seen_names):
         lenses = [_clean_lens(None, 0, False)]
     else:
         lenses = [_clean_lens(rl[i], i, multi) for i in range(min(len(rl), MAX_LENSES))]
+    if len(lenses) > 1:
+        used = set()
+        for lens in lenses:
+            base = lens["name"]
+            cand = base
+            n = 2
+            while cand in used:
+                suffix = " %d" % n
+                cand = base[:30 - len(suffix)] + suffix
+                n += 1
+            lens["name"] = cand
+            used.add(cand)
     out = {
         "id": cid,
         "name": name,
@@ -322,7 +321,7 @@ def camera_path(uid):
 
 
 def storage_roots():
-    """所有用户的监控存储根（含默认根）。用于把监控目录排除出授权投影 / 文件管理列表。"""
+    """所有用户显式配置的监控存储根（不含默认根）。用于把监控目录排除出授权投影 / 文件管理列表。"""
     out = []
     try:
         names = sorted(os.listdir(paths.users_dir()))
@@ -332,14 +331,15 @@ def storage_roots():
         if not name.isdigit():
             continue
         try:
-            st = load(name)
-            cands = [st.get("storageRoot"), default_storage_root(name)]
-        except Exception:
+            with open(camera_path(name), encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
             continue
-        for r in cands:
-            r = str(r or "").rstrip("/")
-            if r and r not in out:
-                out.append(r)
+        if not isinstance(raw, dict):
+            continue
+        r = str(raw.get("storageRoot") or "").rstrip("/")
+        if r and valid_root(r) and r not in out:
+            out.append(r)
     return out
 
 
@@ -438,7 +438,8 @@ def validate_camera(state, raw, editing_id=""):
                 qn = float(quota_raw)
             except (TypeError, ValueError):
                 qn = -1
-            if qn != int(qn) or qn < 1 or qn > QUOTA_MAX_GB:
+            if (not math.isfinite(qn) or qn != int(qn)
+                    or qn < 1 or qn > QUOTA_MAX_GB):
                 return None, "第 %d 个镜头的占用上限要填 1–%d 的整数 GB，或留空不设上限" % (i + 1, QUOTA_MAX_GB)
             quota = int(qn)
         on_limit = r.get("onLimit") if r.get("onLimit") in ON_LIMITS else "overwrite"
@@ -561,3 +562,28 @@ def list_recordings(uid, camera_id="", day="", limit=400):
                 })
     items.sort(key=lambda x: x["mtime"], reverse=True)
     return items[: max(1, min(int(limit or 400), 2000))]
+
+
+def recording_usage(uid):
+    """统计该用户监控根下已配置摄像头的录像文件实际总大小与个数（不设条目上限）。
+
+    与 list_recordings 一样只扫配置里出现过的目录，避免越权读别人目录。
+    """
+    state = load(uid)
+    total = 0
+    count = 0
+    root = state.get("storageRoot") or ""
+    for c in state.get("cameras") or []:
+        base = camera_dir(root, c)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, _dirs, files in os.walk(base):
+            for fn in files:
+                if not fn.lower().endswith((".mp4", ".mkv", ".ts", ".flv")):
+                    continue
+                try:
+                    total += os.stat(os.path.join(dirpath, fn)).st_size
+                    count += 1
+                except OSError:
+                    continue
+    return {"bytes": total, "files": count}

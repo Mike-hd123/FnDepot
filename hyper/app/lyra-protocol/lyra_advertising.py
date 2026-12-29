@@ -83,12 +83,18 @@ def tlv(kind, value):
 
 
 def common(device_digest, account_digest, *, device_type=20, flags=0,
-           group_id=0, no_group_id=0):
+           group_id=0, no_group_id=0, short_id=None):
     """Common 7-byte header plus optional account/group identifiers.
 
     Account/group presence bits are owned by this encoder. Other flags must
     describe the caller's actual configuration; no phone capabilities are copied.
     Native GenerateAccount omits a zero identifier, including account hash 0000.
+
+    short_id overrides the advertised 4-byte device label. A second Xiaomi
+    account on the same physical device shares the device digest, so the
+    default label would collide with the primary account's instance and the
+    phone's mDNS cache would keep only one of them. Callers pass a distinct
+    label matching their own instance name to keep both visible.
     """
     device_digest = _digest(device_digest, "device_digest")
     account_digest = _digest(account_digest, "account_digest")
@@ -98,13 +104,19 @@ def common(device_digest, account_digest, *, device_type=20, flags=0,
         raise ValueError("Account presence bits are encoder-owned")
     _uint(group_id, 16, "group_id")
     _uint(no_group_id, 24, "no_group_id")
+    if short_id is not None:
+        if not isinstance(short_id, bytes) or len(short_id) != 4:
+            raise ValueError("short_id must be exactly 4 bytes")
+        device_label = short_id
+    else:
+        device_label = device_digest[:4]
     suffix = bytearray()
     account_id = int.from_bytes(account_digest[:2], "big")
     for bit, value, length in ((1, account_id, 2), (2, group_id, 2), (4, no_group_id, 3)):
         if value:
             flags |= bit
             suffix.extend(value.to_bytes(length, "big"))
-    return struct.pack(">HB", flags, device_type) + device_digest[:4] + bytes(suffix)
+    return struct.pack(">HB", flags, device_type) + device_label + bytes(suffix)
 
 
 def head_extension(*, advertisement_index=0, capability_flags=0,
@@ -135,7 +147,8 @@ def connect_info(kcp_port):
 def networking_app_data(device_digest, account_digest, *, kcp_port,
                         state_version, device_type=20, flags=0,
                         advertisement_index=0, capability_flags=0,
-                        connection_medium=None, compatibility_flags=3):
+                        connection_medium=None, compatibility_flags=3,
+                        device_short_id=None):
     """One owned networking service: common/account, head, connect, bitmap, data.
 
     state_version is the actual local networking state version. Native mDNS
@@ -144,7 +157,8 @@ def networking_app_data(device_digest, account_digest, *, kcp_port,
     version. Common/account identifiers and the KCP port remain big-endian.
     """
     _uint(state_version, 16, "state_version")
-    output = common(device_digest, account_digest, device_type=device_type, flags=flags)
+    output = common(device_digest, account_digest, device_type=device_type, flags=flags,
+                    short_id=device_short_id)
     output += head_extension(advertisement_index=advertisement_index,
                              capability_flags=capability_flags,
                              connection_medium=connection_medium,

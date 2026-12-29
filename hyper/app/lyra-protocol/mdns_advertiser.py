@@ -15,8 +15,8 @@ from lyra_advertising import (networking_app_data,instance_name,host_name,SRV_PO
     connection_medium_from_link_medium,wifi_capability_flags)
 from mdns_wire import lyra_records,answer,questions
 from network_addresses import usable_unicast_ipv4
-from discovery_targets import (TargetSettings, AssistSettings, targets_for_host,
-                               target_sources, send_directed)
+from discovery_targets import TargetSettings, AssistSettings, target_sources, send_directed
+import runtime_paths
 
 MDNS_MULTICAST = ('224.0.0.251', 5353)
 ASSIST_PORT = 15353
@@ -169,7 +169,8 @@ def main():
     parser.add_argument("--unicast-only",action="store_true")
     parser.add_argument("--link-medium",type=int,help="Override the detected discovery interface type")
     parser.add_argument("--instance-id",help="Override the mDNS instance/host label (same device on a second account)")
-    parser.add_argument("--identity",type=Path,default=Path("/opt/guicang-native-bridge/identity"))
+    parser.add_argument("--device-short-id",help="Override the AppData 4-byte device label (8 uppercase hex chars); must match --instance-id")
+    parser.add_argument("--identity",type=Path,default=runtime_paths.identity_dir())
     args=parser.parse_args()
     if not usable_unicast_ipv4(args.host) or (args.peer and not usable_unicast_ipv4(args.peer)):
         raise ValueError("Expected usable NAS/phone IPv4 unicast addresses")
@@ -189,6 +190,11 @@ def main():
             if type(configured_port) is not int or not 1024 <= configured_port <= 65535:
                 raise ValueError('Invalid advertiseKcpPort')
             advertise_kcp_port=configured_port
+        reach_port=saved.get('assistReachPort')
+        if reach_port is not None:
+            if type(reach_port) is not int or not 1 <= reach_port <= 65535:
+                raise ValueError('Invalid assistReachPort')
+            args.assist_reach_port=reach_port
     except (OSError, ValueError, TypeError, AttributeError):
         advertise_host=args.host
         advertise_kcp_port=args.kcp_port
@@ -202,6 +208,7 @@ def main():
     account_digest=hashlib.sha256(account.encode()).digest()
     del account
     instance=instance_name(digest);hostname=host_name(digest)
+    device_short_id=None
     if args.instance_id:
         # 同一台设备的第二个小米账号共用 device-hash 时，实例名会与主账号撞车，
         # 对端 mDNS 缓存按实例名去重，副账号的广播就会被顶掉。允许显式指定一个
@@ -210,6 +217,19 @@ def main():
         if not re.fullmatch(r"[A-Z0-9]{4,16}", override):
             raise SystemExit("Invalid --instance-id (4-16 uppercase alphanumeric)")
         instance=override;hostname=override+".local."
+    if args.device_short_id:
+        # 手机侧按 AppData 的 device_short_id 关联实例；副账号与主账号共用
+        # device-hash 时两者都是主账号的短 ID，会被手机当成同一台设备而忽略。
+        # 这里把短 ID 对齐到实例名，保证实例名/短 ID/云端记录三者一致。
+        text=str(args.device_short_id).strip().upper()
+        if not re.fullmatch(r"[A-F0-9]{8}", text):
+            raise SystemExit("Invalid --device-short-id (8 uppercase hex chars)")
+        device_short_id=bytes.fromhex(text)
+    elif args.instance_id and re.fullmatch(r"[A-F0-9]{8}", str(args.instance_id).strip().upper()):
+        # 手机侧按 AppData 的 device_short_id 去重设备。副账号与主账号共用
+        # device-hash 时短 ID 相同，手机会认定是同一台设备、只连主账号的实例。
+        # 实例名是 8 位 hex 时把短 ID 对齐到它，让两个账号在手机侧可区分。
+        device_short_id=bytes.fromhex(str(args.instance_id).strip().upper())
     known={SERVICE_TYPE.lower(),(instance+"."+SERVICE_TYPE).lower(),hostname.lower()}
     sender=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
     sender.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -273,7 +293,8 @@ def main():
         lyra_enabled = str(listener).encode() in command and str(args.identity).encode() in command
         data=networking_app_data(digest,account_digest,kcp_port=advertise_kcp_port,state_version=version&0xffff,flags=0x10,
             connection_medium=connection_medium,
-            capability_flags=current_wifi_flags(wireless)|(0x10 if lyra_enabled else 0))
+            capability_flags=current_wifi_flags(wireless)|(0x10 if lyra_enabled else 0),
+            device_short_id=device_short_id)
         return answer(lyra_records(instance,hostname,advertise_host,SRV_PORT,data,ttl=ttl,link_medium=link_medium))
     def log(event,**values):print(json.dumps({"time_unix":int(time.time()),"event":event,**values}),flush=True)
     started=time.monotonic();next_send=started;sent=matched=0

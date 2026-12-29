@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
 # lyra-accounts.sh — 多账号同时在线（轻量）：为主账号之外的已启用账号各起
 #   native_udp_server.py + mdns_advertiser.py 一对轻量进程。
-# 共用 mike-hyper-core、系统 smbd（共享根 /vol2/1000/hyper）与证书，
+# 共用 mike-hyper-core、系统 smbd（共享根默认在应用 share 下）与证书，
 # 仅按账号区分 account-uid.json / storage 配置 / KCP 端口 / mDNS 实例名。
 # 用法: bash tools/lyra-accounts.sh start|stop|status
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_DIR="${TRIM_APPDEST:-/vol2/@appcenter/mike-hyper}"
+APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/mike-hyper}"
 VAR_DIR="${TRIM_PKGVAR:-/var/apps/mike-hyper/var}"
+if [ -z "${SHARE_ROOT:-}" ]; then
+  SHARE_ROOT="${TRIM_DATA_SHARE_PATHS:-}"
+  SHARE_ROOT="${SHARE_ROOT%%:*}"
+fi
+SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyper/shares/mike-hyper}"
+export SHARE_ROOT
 PROTO="${APP_DIR}/lyra-protocol"
 PYLIBS="${APP_DIR}/pylibs"
 MAIN_IDENTITY="${VAR_DIR}/lyra-identity"
 MAIN_STORAGE="${VAR_DIR}/lyra-storage.json"
 ACCOUNTS_JSON="${VAR_DIR}/backup-accounts.json"
+SETTINGS_FILE="${VAR_DIR}/lyra-settings.json"
+# 与主账号 lyra-kcp.sh 保持一致：文件管理/备份广播用 WIFI_LAN(128)，
+# 不能落回自动检测的以太网 8192，否则手机端会忽略该存储实例。
+LINK_MEDIUM="${LYRA_LINK_MEDIUM:-128}"
 PY_BIN="/usr/local/bin/python3.12"
 [ -x "$PY_BIN" ] || PY_BIN="/var/apps/python312/target/bin/python3"
 # 不给就用本机 LAN：不要写死开发机网段（换台 NAS 就广播不可达地址）
@@ -94,12 +104,19 @@ prepare_account() {
     case "$b" in
       account-uid.json) printf '{"account_uid": "%s"}\n' "$uid" > "$ident/$b" ;;
       discovery-version.json) [ -f "$ident/$b" ] || cp "$f" "$ident/$b" ;;
+      # 锁文件必须每个身份各自一份普通文件：dfs_runtime 用 O_NOFOLLOW 打开，
+      # 共享成符号链接会直接 ELOOP，存储配置每秒被拒。
+      discovery-version.lock)
+        if [ -L "$ident/$b" ]; then rm -f "$ident/$b"; fi
+        [ -e "$ident/$b" ] || : > "$ident/$b"
+        chmod 600 "$ident/$b"
+        ;;
       *) [ -e "$ident/$b" ] || ln -s "$f" "$ident/$b" ;;
     esac
   done
-  "$PY_BIN" - "$VAR_DIR" "$key" "$uid" > "$dir/.owner" <<'PY'
+  "$PY_BIN" - "$VAR_DIR" "$key" "$uid" "$SHARE_ROOT" > "$dir/.owner" <<'PY'
 import json, os, sys
-root, key, xuid = sys.argv[1:4]
+root, key, xuid, share_root = sys.argv[1:5]
 fn_uid = smb_user = profile = container = ''
 try:
     for name in sorted(os.listdir(os.path.join(root, 'users'))):
@@ -117,10 +134,14 @@ try:
         smb = data.get('smb') if isinstance(data.get('smb'), dict) else {}
         smb_user = str(smb.get('user') or '')
         profile = path
-        for vol in ('vol2', 'vol1', 'vol3', 'vol4'):
-            if os.path.isdir('/%s/%s' % (vol, name)):
-                container = '/%s/%s/hyper' % (vol, name)
+        # 已有旧容器就继续用，避免升级后老副账号数据“消失”；新用户默认 share/backup/<uid>。
+        for vol in ('vol1', 'vol2', 'vol3', 'vol4'):
+            legacy = '/%s/%s/hyper' % (vol, name)
+            if os.path.isdir(legacy):
+                container = legacy
                 break
+        if not container:
+            container = os.path.join(share_root, 'backup', name)
         break
 except Exception:
     pass
@@ -129,25 +150,28 @@ PY
   IFS='|' read -r fn_uid smb_user profile container < "$dir/.owner"
   rm -f "$dir/.owner"
   "$PY_BIN" - "$MAIN_STORAGE" "$dir/lyra-storage.json" "$folder" "$key" "$uid" \
-    "$fn_uid" "$smb_user" "$profile" "$container" <<'PY'
+    "$fn_uid" "$smb_user" "$profile" "$container" "$SHARE_ROOT" <<'PY'
 import json, os, sys
-src, dst, folder, key, uid, fn_uid, smb_user, profile, container = sys.argv[1:10]
+src, dst, folder, key, uid, fn_uid, smb_user, profile, container, share_root = sys.argv[1:11]
 d = json.load(open(src, encoding='utf-8'))
-d['accountFolder'] = folder
+# 已绑定 fnOS 用户的账号使用「每用户一个根」的扁平布局，不再写账号层目录；
+# 未绑定的账号仍保留旧账号层，避免升级时找不到历史数据。
+d['accountFolder'] = '' if (fn_uid and container and profile) else folder
 d['accountKey'] = key
 d['directory'] = 'backups'
 # 密码只留在 users/<uid>/profile.json；子账号配置只放指针，不复制密码。
 d.pop('password', None)
 if fn_uid and container and profile:
     # 副账号绑定的是哪个 fnOS 用户，就落到那个用户的容器、用那个用户的 SMB 凭据；
-    # 不能沿用主账号的 /vol2/1000/hyper 与 users/1000/profile.json。
+    # 不能沿用主账号的旧容器与 users/1000/profile.json。
     d['localRoot'] = container
     d['smbProfile'] = profile
     if smb_user:
         d['user'] = smb_user
 else:
     # 未绑定任何 fnOS 用户时保持旧行为（沿用主账号配置），避免把账号弄坏。
-    d.setdefault('localRoot', '/vol2/1000/hyper')
+    default_uid = os.environ.get('MH_DEFAULT_UID') or '1000'
+    d.setdefault('localRoot', os.path.join(share_root, 'backup', str(default_uid)))
     d['smbProfile'] = os.path.join(os.path.dirname(os.path.dirname(dst)), 'users', uid, 'profile.json')
 tmp = dst + '.tmp'
 with open(tmp, 'w', encoding='utf-8') as fh:
@@ -167,16 +191,9 @@ start_one() {
   local ident="$dir/identity"
   prepare_account "$key" "$uid" "$folder"
   if ! alive "$dir/kcp.pid"; then
-    local inst_id
-    inst_id="$("$PY_BIN" - "$ident/device-hash.bin" "$uid" <<'PY'
-import hashlib, sys
-digest = open(sys.argv[1], 'rb').read()
-print(hashlib.sha256(digest + sys.argv[2].encode()).digest()[:4].hex().upper())
-PY
-)"
     nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/mdns_advertiser.py" \
       --host "$KCP_HOST" --identity "$ident" --kcp-port "$port" --duration 0 \
-      --assist-port 0 --instance-id "$inst_id" \
+      --link-medium "$LINK_MEDIUM" --assist-port 0 \
       --settings-file "${VAR_DIR}/lyra-settings.json" \
       >> "$dir/mdns.log" 2>&1 &
     echo $! > "$dir/mdns.pid"

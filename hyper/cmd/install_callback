@@ -12,10 +12,7 @@ if [ -z "${TRIM_PKGVAR:-}" ]; then
 fi
 : "${TRIM_APPDEST:=/var/apps/mike-hyper}"
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
-mkdir -p "${TRIM_PKGVAR}/logs" 2>/dev/null || true
-LOG="${TRIM_PKGVAR}/logs/install.log"
 ENV_FILE="${TRIM_PKGVAR}/env"
-echo "===== install_callback $(date) =====" >> "$LOG"
 
 resolve_share_root() {
   local _app="$1" _name="$2" _paths="$3" _c
@@ -34,7 +31,12 @@ if [ -z "${SHARE_ROOT}" ]; then
   echo "FATAL: data-share 目录不可用，请检查 config/resource" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
   exit 1
 fi
-mkdir -p "${SHARE_ROOT}/data" "${SHARE_ROOT}/mixplay/config" "${SHARE_ROOT}/mixplay/logs" "${SHARE_ROOT}/mixplay/run" || {
+mkdir -p "${SHARE_ROOT}/log" 2>/dev/null || true
+LOG="${SHARE_ROOT}/log/install.log"
+echo "===== install_callback $(date) =====" >> "$LOG"
+mkdir -p "${SHARE_ROOT}/data" "${SHARE_ROOT}/mixplay/config" "${SHARE_ROOT}/mixplay/logs" \
+         "${SHARE_ROOT}/mixplay/run" "${SHARE_ROOT}/backup" "${SHARE_ROOT}/camera" \
+         "${SHARE_ROOT}/share" || {
   echo "FATAL: share 数据目录创建失败" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"; exit 1; }
 
 env_set() {

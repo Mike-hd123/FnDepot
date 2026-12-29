@@ -282,6 +282,11 @@ details.bkp-adv[open]>summary::before{content:"▾"}
 details.bkp-adv>summary .hint{font-weight:400;color:var(--muted);font-size:12px}
 details.bkp-adv[open]>summary{border-bottom:1px solid var(--line)}
 details.bkp-adv>.panel{margin:16px 20px 20px;box-shadow:none}
+details.panel>summary{cursor:pointer;display:flex;align-items:center;gap:8px;font-size:15px;font-weight:600;color:var(--ink);list-style:none}
+details.panel>summary::-webkit-details-marker{display:none}
+details.panel>summary::before{content:"▸";color:var(--blue);font-size:12px}
+details.panel[open]>summary::before{content:"▾"}
+details.panel>summary .hint{font-weight:400;color:var(--muted);font-size:12px;margin-left:auto}
 .bkp-acct:focus-visible,.bkp-dev:focus-visible,.bkp-record:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 #bkpAcctNotice{margin:0 0 10px}
 @media(max-width:860px){
@@ -398,3 +403,19 @@ body[data-owner="0"] .owner-nav{display:none}
 .discovery-row input[aria-invalid="true"]{border-color:#b35e56}
 .discovery-row .ghost{padding:4px 10px;font-size:12px}
 #discoveryPanel .actions{align-items:center;gap:10px}
+
+/* 广播与发现：分段卡片（2026-12-29） */
+#broadcastPanel .panel-head + .panel-sec{padding-top:0;border-top:0}
+#broadcastPanel > .panel-sec:last-of-type{padding-bottom:0}
+#broadcastPanel .panel-sec-head b{font-size:13px;color:var(--ink)}
+.broadcast-name label{flex:1 1 300px}
+.broadcast-name button{flex:none}
+.switch-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.switch-grid .switch-line{margin-top:0;background:#f8fafc;border:1px solid #eef2f7}
+.discovery-assist{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line)}
+.discovery-assist .switch-line{margin-top:0}
+#discoveryPanel .panel-sec-head .switch{margin:0}
+@media(max-width:860px){
+  .switch-grid{grid-template-columns:1fr}
+  .broadcast-name button{flex:1 1 auto}
+}

@@ -16,7 +16,7 @@
     - 字段收敛：两种来源的行都补成同一形状（folders 一定存在、dataRoot 不再落盘）
 
 用法：
-    VAR_DIR=/vol1/@appdata/mike-hyper python3 tools/migrate-v2.py [--dry-run]
+    VAR_DIR=<应用私有目录> python3 tools/migrate-v2.py [--dry-run]
 """
 
 import argparse

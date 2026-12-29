@@ -17,6 +17,87 @@ import tempfile
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 
 
+def _clean_root(value):
+    value = str(value or "").strip()
+    return value.rstrip("/") if value else ""
+
+
+def default_uid():
+    """设备级默认归属 uid；仅用于没有请求上下文的旧接口。"""
+    return str(os.environ.get("MH_DEFAULT_UID") or "1000").strip() or "1000"
+
+
+def share_root():
+    """应用共享目录根。
+
+    解析顺序与 cmd/main 一致：显式 SHARE_ROOT > TRIM_DATA_SHARE_PATHS 第一项
+    > fnOS 应用共享目录兜底。所有用户数据默认都从这里派生，不能指向某台开发机。
+    """
+    root = _clean_root(os.environ.get("SHARE_ROOT") or os.environ.get("MH_SHARE_ROOT"))
+    if root:
+        return root
+    raw = os.environ.get("TRIM_DATA_SHARE_PATHS") or ""
+    for item in raw.split(":"):
+        item = _clean_root(item)
+        if item and not item.startswith("/vol0/"):
+            return item
+    # 独立启动 console 时可能只传了 MIXPLAY_CONF_DIR，从 .../mixplay/config 反推。
+    conf = _clean_root(os.environ.get("MIXPLAY_CONF_DIR"))
+    if conf:
+        parts = conf.split("/")
+        if len(parts) >= 3 and parts[-1] == "config" and parts[-2] == "mixplay":
+            return "/".join(parts[:-3]) or "/"
+    return "/var/apps/mike-hyper/shares/mike-hyper"
+
+
+def share_path(*parts):
+    return os.path.join(share_root(), *[str(p).strip("/") for p in parts if str(p)])
+
+
+def share_user_dir(uid, *parts):
+    """share 下按用户隔离的目录：share/<用途>/<uid>/..."""
+    uid = str(uid or "").strip() or default_uid()
+    if not uid.isdigit():
+        uid = default_uid()
+    return os.path.join(share_root(), *[str(p).strip("/") for p in parts if str(p)],
+                        uid)
+
+
+def share_backup_root(uid=""):
+    return share_user_dir(uid, "backup")
+
+
+def share_camera_root(uid=""):
+    return share_user_dir(uid, "camera")
+
+
+def share_receive_root(uid=""):
+    return share_user_dir(uid, "share")
+
+
+def share_data_root():
+    return share_path("data")
+
+
+def share_log_root():
+    return share_path("log")
+
+
+def _under(path, base):
+    path = os.path.realpath(str(path or ""))
+    base = os.path.realpath(str(base or ""))
+    return bool(base) and (path == base or path.startswith(base + os.sep))
+
+
+def owned_share_path(path, uid):
+    """该路径是否落在本 fnOS 用户在 share 下的隔离目录里。"""
+    uid = str(uid or "").strip()
+    if not uid.isdigit():
+        return False
+    return any(_under(path, share_user_dir(uid, name))
+               for name in ("backup", "camera", "share"))
+
+
 def users_dir():
     return os.path.join(VAR_DIR, "users")
 

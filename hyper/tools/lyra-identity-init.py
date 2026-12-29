@@ -6,7 +6,7 @@ device-hash.bin、signing-key.pem、account-uid.json、discovery-version.json。
 以前这些文件只在老机上从澎湃备份拷过来，全新安装永远缺，
 界面报「该账号缺少 identity 目录」、sync_storage_to_identity 也读不到 account_uid。
 
-用法：VAR_DIR=/vol1/@appdata/mike-hyper python3 tools/lyra-identity-init.py <小米数字UID>
+用法：VAR_DIR=<应用私有目录> python3 tools/lyra-identity-init.py <小米数字UID>
 幂等：已有 account-uid.json 且绑定同一账号时不会改动密钥。
 """
 import json

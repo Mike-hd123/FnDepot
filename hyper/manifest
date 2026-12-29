@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.2：副账号绑定正确的 fnOS 用户容器与 SMB 凭据（不再沿用主账号 /vol2/1000/hyper，避免删文件报 Storage symlink escape）；副账号 mDNS 实例名独立（同设备多小米账号广播不撞车）；KCP 端口自动避让同网段代理与主账号端口；bulk user_info 解析失败时保留诊断日志
+changelog                  = 1.4.2：默认数据路径统一到应用 share 下按用途分目录（backup/camera/share 等），不再写死 /vol2/1000/hyper；旧配置与已有 localRoot 保留；修复备份删除误拦 device 下正常文件；保存接收目录不再把 account_scope=off 改回 same；妙播关闭时不再误报已重启；副账号绑定正确的 fnOS 用户容器与 SMB 凭据；副账号 mDNS 实例名独立；KCP 端口自动避让同网段代理与主账号端口；bulk user_info 解析失败时保留诊断日志

@@ -28,6 +28,11 @@ def normalize_targets(values):
 
 
 class TargetSettings:
+    """定向发现目标；targetedDiscovery 关闭时返回空列表，不发送额外公告。
+
+    旧配置没有 targetedDiscovery 键时默认开启，保持升级前行为。
+    """
+
     def __init__(self, path=None):
         self.path = Path(path) if path else None
         self.signature = None
@@ -44,7 +49,11 @@ class TargetSettings:
             if signature == self.signature:
                 return self.targets
             document = json.loads(self.path.read_text(encoding='utf-8'))
-            targets = normalize_targets(document.get('settings', {}).get('broadcastTargets', []))
+            settings = document.get('settings', {})
+            raw_enabled = settings.get('targetedDiscovery')
+            enabled = True if raw_enabled is None else raw_enabled is True
+            targets = (normalize_targets(settings.get('broadcastTargets', []))
+                       if enabled else ())
         except (OSError, ValueError, TypeError, AttributeError):
             # Bad or unavailable configuration disables only extra destinations.
             self.signature = None
@@ -57,9 +66,10 @@ class TargetSettings:
 class AssistSettings:
     """Read the opt-in assist-broadcast switch and its explicit peer targets.
 
-    The multi-IP discovery list doubles as the peer allowlist.  When the
-    switch is off (or the file is missing/invalid) the returned target tuple is
-    empty, so neither probes nor relayed announcements are sent.
+    新版把「手机定向发现」和「NAS 协助对端」拆成两份列表：手机目标仍是
+    broadcastTargets，NAS 对端用 assistTargets。旧配置没有 assistTargets
+    时回退到 broadcastTargets，避免升级后原有协助对端全部失效。
+    开关关闭（或文件缺失/无效）时返回空列表，既不探测也不中继。
     """
 
     def __init__(self, path=None):
@@ -81,7 +91,11 @@ class AssistSettings:
             document = json.loads(self.path.read_text(encoding='utf-8'))
             settings = document.get('settings', {})
             enabled = settings.get('assistBroadcast') is True
-            targets = normalize_targets(settings.get('broadcastTargets', [])) if enabled else ()
+            raw_targets = settings.get('assistTargets')
+            if raw_targets is None:
+                # 兼容 1.4.2 及更早：旧版协助对端与手机目标共用 broadcastTargets。
+                raw_targets = settings.get('broadcastTargets', [])
+            targets = normalize_targets(raw_targets) if enabled else ()
         except (OSError, ValueError, TypeError, AttributeError):
             # Bad or unavailable configuration disables assist broadcasting.
             self.signature = None

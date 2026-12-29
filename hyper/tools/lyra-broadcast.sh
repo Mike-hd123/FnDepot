@@ -16,7 +16,7 @@
 set -uo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VAR_DIR="${TRIM_PKGVAR:-/vol2/@appdata/mike-hyper}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/mike-hyper/var}"
 PROTO="${APP_DIR}/lyra-protocol"
 PY_BIN="${PY_BIN:-/usr/local/bin/python3.12}"
 CHECK="${PROTO}/lyra_broadcast_check.py"
@@ -59,11 +59,17 @@ print(r.get("state_version",""))' 2>/dev/null)
 cmd_restart() {
   local pid_file="${VAR_DIR}/lyra-mdns.pid"
   if [ -f "$pid_file" ]; then
-    kill "$(cat "$pid_file")" 2>/dev/null
-    sleep 1
+    local pid
+    pid="$(cat "$pid_file" 2>/dev/null | tr -d '[:space:]')"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
+      && tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -qF "mdns_advertiser.py"; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    fi
   fi
-  echo "→ 交给 lyra-kcp.sh 重新拉起（广播与 KCP 同生命周期）"
-  "${APP_DIR}/tools/lyra-kcp.sh" restart
+  echo "→ 重启共用广播进程（KCP/SMB 保持不变）"
+  "${APP_DIR}/tools/lyra-kcp.sh" start
 }
 
 case "${1:-status}" in

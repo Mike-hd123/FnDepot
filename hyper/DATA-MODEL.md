@@ -18,7 +18,7 @@
 |---|---|---|---|
 | L1 系统用户 | fnOS uid | `X-Trim-Userid` 注入的 1000 / 1002 | 系统 |
 | L2 账号绑定 | uid ↔ 小米账号 | `users-map.json` 的 `xiaomi` | 仅本机所有者（uid 1000 管理员） |
-| L3 用户数据 | uid 自己的目录 | `/vol<N>/<uid>/hyper`、`/vol<N>/<uid>/download` | 该 uid（经应用） |
+| L3 用户数据 | 应用 share 下按用途/uid 隔离 | `$SHARE_ROOT/backup/<uid>`、`$SHARE_ROOT/camera/<uid>`、`$SHARE_ROOT/share/<uid>` | 该 uid（经应用） |
 | L4 设备级 | 整机一份 | 设备名、妙播、日志级别默认值、远程协助开关 | 仅本机所有者 |
 
 **规则**
@@ -30,7 +30,15 @@
 ## 1.5 目录结构（2026-12-27 起：一个用户一个目录）
 
 ```
-$VAR/
+$SHARE_ROOT/                      # 应用共享目录（用户数据默认都落这里）
+├── data/                         # 通用数据
+├── log/                          # 运行日志
+├── mixplay/                      # 妙播配置/日志/运行数据
+├── backup/<uid>/                 # 备份容器（设备目录在 device/）
+├── camera/<uid>/                 # 监控录像
+└── share/<uid>/                  # 互传接收目录（share/ 根保留给全局回落）
+
+$VAR/                             # 私有运行态（凭据/PID/身份/配置）
 ├── users/<uid>/                 # ★ 一个 fnOS 用户 = 一个目录，自包含
 │   ├── profile.json             # schemaVersion / username / folders[] / xiaomi? / smb?
 │   └── settings.json            # schemaVersion / backup(path,retention,crossDeviceRestore,last_run,last_result) /
@@ -38,8 +46,6 @@ $VAR/
 │                                #   定时维护的 scheduleEnabled/scheduleTime **不在这里**（全局一份，见 2.3）
 ├── accounts/<tail8>/            # 小米会话（按账号 key，不是按人）
 ├── shares/<uid>.conf            # samba include 链挂载点（%Y 展开），生成物不算数据源
-├── logs/                        # 全部日志（2026-12-27 起）：hc/mixplay/lyra-*/remote/
-│                                #   cloud-heartbeat + 事件流 jsonl，由 MH_LOG_DIR 统一下发
 ├── legacy/                      # 迁移前的旧文件与历史备份（.bak_* / dbg-* / app.log）
 └── （根目录只留配置与运行态：env / users-map 已迁走 / lyra-storage / backup-state …）
 ```
@@ -58,9 +64,9 @@ $VAR/
 | 数据 | 落点 | 说明 |
 |---|---|---|
 | 文件管理授权目录 | `users/<uid>/profile.json → folders[]` | 有序、去重；**只认应用里授权过的**，系统里"顺手共享"的目录不再自动补进来 |
-| 备份根（= SMB 共享根） | `user-settings/<uid>.json → backup.path` | 未设置 → 回落 `folders[0]` → 再回落 `/vol<N>/<uid>/hyper`；未设置且默认位置不存在时接口返回空 + `suggestedPath` |
+| 备份根（= SMB 共享根） | `user-settings/<uid>.json → backup.path` | 未设置 → 回落 `folders[0]` → 再回落 `$SHARE_ROOT/backup/<uid>`；已有 `lyra-storage.json` 的 `localRoot` 保留兼容 |
 | 备份数据 | `<备份根>/<账号目录>/device/<设备>--<id>/` | 目录即隔离，跨账号不回退 |
-| 互传接收目录 | `/vol<N>/<uid>/download` | 常驻列表，不可取消 |
+| 互传接收目录 | `$SHARE_ROOT/share/<uid>` | 常驻列表，不可取消；显式设置过的旧目录保留 |
 | 备份/日志/删除方式/保留份数/跨设备恢复 | `users/<uid>/settings.json` | 调度线程按用户各跑一遍，last_run/last_result 各自记 |
 | 定时维护配置（开关+时间） | `backup-state.json → settings.scheduleEnabled/scheduleTime` | **全局一份，仅管理员可改**（见 2.3） |
 | SMB 共享段 | `shares/<uid>.conf` | `path` = 该用户备份根；`valid users` = 该用户；由 `smb-xiaomi.conf` 的 `%Y` 链挂载 |
@@ -154,7 +160,7 @@ HC 可以同时持有多份小米会话（主账号在 `data_dir/`，副账号�
 
 - `users-map.json` 的 `dataRoot` 降级为 `folders[0]`，老代码只读 `dataRoot` 的行为不变。
 - `users/<uid>/settings.json` 缺失时回落全局旧键（`backup-state.json` 的 `settings`、`logging.json`、`lyra-settings.json`），升级后行为不变。
-- 首次升级不搬家：旧数据目录原样保留；新用户走 `/vol<N>/<uid>/hyper` 默认容器。
+- 首次升级不搬家：旧数据目录原样保留；新用户走 `$SHARE_ROOT/backup/<uid>`、`$SHARE_ROOT/camera/<uid>`、`$SHARE_ROOT/share/<uid>` 默认目录。
 
 ## 6. 验证清单（双身份，网关头直连 18081）
 

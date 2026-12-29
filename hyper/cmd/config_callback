@@ -16,10 +16,7 @@ fi
 : "${TRIM_APPDEST:=/var/apps/mike-hyper}"
 export TRIM_PKGVAR TRIM_APPDEST
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
-mkdir -p "${TRIM_PKGVAR}/logs" 2>/dev/null || true
-LOG="${TRIM_PKGVAR}/logs/config.log"
 ENV_FILE="${TRIM_PKGVAR}/env"
-echo "===== config_callback $(date) =====" >> "$LOG"
 
 resolve_share_root() {
   local _app="$1" _name="$2" _paths="$3" _c
@@ -35,13 +32,19 @@ resolve_share_root() {
 }
 SHARE_ROOT="$(resolve_share_root "mike-hyper" "mike-hyper" "${TRIM_DATA_SHARE_PATHS:-}")"
 SHARE_ROOT="${SHARE_ROOT:-/var/apps/mike-hyper/shares/mike-hyper}"
+mkdir -p "${SHARE_ROOT}/log" 2>/dev/null || true
+LOG="${SHARE_ROOT}/log/config.log"
+echo "===== config_callback $(date) =====" >> "$LOG"
+mkdir -p "${SHARE_ROOT}/data" "${SHARE_ROOT}/mixplay/config" "${SHARE_ROOT}/mixplay/logs" \
+         "${SHARE_ROOT}/mixplay/run" "${SHARE_ROOT}/backup" "${SHARE_ROOT}/camera" \
+         "${SHARE_ROOT}/share" 2>/dev/null || true
 
 # 读旧值作为留空回退
 OLD_RECEIVE_DIR=""
 [ -f "$ENV_FILE" ] && OLD_RECEIVE_DIR="$(grep '^RECEIVE_DIR=' "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2-)"
 eval "OLD_RECEIVE_DIR=${OLD_RECEIVE_DIR:-NULL}" 2>/dev/null || true
 [ "$OLD_RECEIVE_DIR" = "NULL" ] && OLD_RECEIVE_DIR=""
-[ -n "$OLD_RECEIVE_DIR" ] || OLD_RECEIVE_DIR="${SHARE_ROOT}/receive"
+[ -n "$OLD_RECEIVE_DIR" ] || OLD_RECEIVE_DIR="${SHARE_ROOT}/share"
 
 NEW_RECEIVE_DIR="${wizard_receive_dir:-$OLD_RECEIVE_DIR}"
 case "$NEW_RECEIVE_DIR" in

@@ -17,9 +17,6 @@ fi
 : "${TRIM_APPDEST:=/var/apps/mike-hyper}"
 export TRIM_PKGVAR TRIM_APPDEST
 mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
-mkdir -p "${TRIM_PKGVAR}/logs" 2>/dev/null || true
-LOG="${TRIM_PKGVAR}/logs/upgrade.log"
-echo "===== upgrade_callback $(date) ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?} =====" >> "$LOG"
 
 resolve_share_root() {
   local _app="$1" _name="$2" _paths="$3" _c
@@ -36,11 +33,15 @@ resolve_share_root() {
 
 SHARE_ROOT="$(resolve_share_root "mike-hyper" "mike-hyper" "${TRIM_DATA_SHARE_PATHS:-}")"
 if [ -z "${SHARE_ROOT}" ]; then
-  echo "FAIL: 没有可用 data-share" >> "$LOG"
   echo "FATAL: data-share 目录不可用" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
   exit 1
 fi
-mkdir -p "${SHARE_ROOT}/data"
+mkdir -p "${SHARE_ROOT}/log" 2>/dev/null || true
+LOG="${SHARE_ROOT}/log/upgrade.log"
+echo "===== upgrade_callback $(date) ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?} =====" >> "$LOG"
+mkdir -p "${SHARE_ROOT}/data" "${SHARE_ROOT}/mixplay/config" "${SHARE_ROOT}/mixplay/logs" \
+         "${SHARE_ROOT}/mixplay/run" "${SHARE_ROOT}/backup" "${SHARE_ROOT}/camera" \
+         "${SHARE_ROOT}/share" 2>/dev/null || true
 
 # 一次性搬迁旧数据（幂等：只在 share 里还没有时才拷，绝不覆盖已有数据）
 if [ ! -f "${SHARE_ROOT}/config.yaml" ]; then

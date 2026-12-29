@@ -23,7 +23,9 @@ const USER_POST_ALLOWED = ['/api/backup/verify', '/api/ping',
                            '/api/backup/migrate',    // 迁移旧备份路径只动自己容器
                            '/api/cloud-registration',// 云端登记按自己小米账号
                            '/api/settings/receive-dir',
-                           '/api/settings/delete-mode'];
+                           '/api/settings/delete-mode',
+                           // 设备备份删除：后端按账号容器校验，只动自己的设备目录
+                           '/api/backup/device/delete'];
 const api = async (p, opt) => {
   const method = String((opt && opt.method) || 'GET').toUpperCase();
   if (method !== 'GET' && me.loaded && !me.admin &&
@@ -44,6 +46,10 @@ let trimApp = null;
 let trimAppPromise = null;
 let qrTimer = null;
 let authAppliedPath = '';
+// 后端真实的 account_scope；下拉只有 same/all 两档，off 由互传总开关表示。
+// 保存接收目录时不能把后端 off 用下拉的假 same 覆盖掉。
+let savedAccountScope = 'same';
+let accountScopeDirty = false;
 
 function toast(msg, bad) {
   const t = $('#toast');
@@ -183,7 +189,10 @@ function showPage(name) {
     // 互传页：进页面就拉设备与收发进度，不等轮询那 5 秒
     loadDevices().catch(() => {}); loadReceived().catch(() => {}); pollTransfer();
   }
-  if (name === 'settings') { loadLogging(); loadAccount(); loadMcp(); }
+  if (name === 'settings') {
+    loadLogging(); loadAccount(); loadMcp(); loadDiscoveryTargets();
+    loadProxySettings();
+  }
   if (name === 'camera' && window.__mhCamera) window.__mhCamera.load();   // 监控配置：读服务端配置 + 录制状态
   if (name === 'backup') {
     loadBackupInfo().catch(() => {});
@@ -604,6 +613,8 @@ function renderLocalAudio() {
   box.innerHTML = audioDevices.length
     ? audioDevices.map((d) => `<label class="audio-row"><input type="checkbox" class="audio-cb" value="${esc(d.value)}" ${audioSelected.includes(String(d.value)) ? 'checked' : ''}><span>${esc(d.label)}</span></label>`).join('')
     : '<div class="empty">没有可用声卡</div>';
+  const mx = $('#mixEnabled');
+  if (mx) mx.disabled = !audioDevices.length;
   syncLocalAudioVisibility();
 }
 
@@ -657,40 +668,75 @@ if ($('#saveDeviceName')) $('#saveDeviceName').addEventListener('click', saveDev
 
 /* ── 定向发现（broadcastTargets）：向额外 IP 发送 mDNS 公告 ─────────── */
 const DISC_MAX = 32;
-function discRender(targets) {
-  const box = $('#discoveryList');
+let discSaved = {targets: [], targetedDiscovery: true, assist: false, assistTargets: []};
+function discRenderList(boxId, list, attr, delAttr, countId, emptyText) {
+  const box = $(boxId);
   if (!box) return;
-  const list = Array.isArray(targets) ? targets : [];
-  box.innerHTML = list.length
-    ? list.map((t, i) => '<div class="discovery-row">' +
-        '<input type="text" inputmode="decimal" maxlength="15" data-broadcast-target value="' + esc(t) + '" placeholder="10.20.0.255" aria-label="广播目标 ' + (i + 1) + '">' +
-        '<button class="ghost" type="button" data-disc-del="' + i + '">删除</button></div>').join('')
-    : '<p class="note">尚未添加额外目标</p>';
-  const cnt = $('#discoveryCount');
-  if (cnt) cnt.textContent = list.length + '/' + DISC_MAX;
+  const arr = Array.isArray(list) ? list : [];
+  box.innerHTML = arr.length
+    ? arr.map((t, i) => '<div class="discovery-row">' +
+        '<input type="text" inputmode="decimal" maxlength="15" ' + attr + ' value="' + esc(t) + '" placeholder="192.168.1.10" aria-label="' + (attr === 'data-assist-target' ? 'NAS 对端' : '发现目标') + ' ' + (i + 1) + '">' +
+        '<button class="ghost" type="button" ' + delAttr + '="' + i + '">删除</button></div>').join('')
+    : (emptyText ? '<p class="note">' + emptyText + '</p>' : '');
+  const cnt = $(countId);
+  if (cnt) cnt.textContent = arr.length + '/' + DISC_MAX;
+}
+function discRender(targets, assistTargets) {
+  discRenderList('#discoveryList', targets, 'data-broadcast-target', 'data-disc-del',
+    '#discoveryCount', '');
+  discRenderList('#assistList', assistTargets, 'data-assist-target', 'data-assist-del',
+    '#assistCount', '尚未添加 NAS 对端');
+  discUpdateAssistHint();
 }
 function discAssistRender(on) {
   const box = $('#assistBroadcast');
   if (box) box.checked = !!on;
   const label = $('#assistBroadcastLabel');
-  if (label) label.textContent = (on ? '已开启' : '关闭') + ' · 仅文件管理，需两台 NAS 都开启';
+  if (label) label.textContent = on ? '已开启' : '已关闭';
+  const cfg = $('#assistConfig');
+  if (cfg) cfg.classList.toggle('hidden', !on);
+  discUpdateAssistHint();
+}
+function discTargetedRender(on) {
+  const box = $('#targetedDiscovery');
+  if (box) box.checked = !!on;
+  const label = $('#targetedDiscoveryLabel');
+  if (label) label.textContent = on ? '已开启' : '已关闭';
+  const cfg = $('#discoveryTargetsConfig');
+  if (cfg) cfg.classList.toggle('hidden', !on);
+}
+function discUpdateAssistHint() {
+  const hint = $('#assistEmptyHint');
+  if (!hint) return;
+  const on = !!($('#assistBroadcast') && $('#assistBroadcast').checked);
+  const empty = !discValues('#assistList', 'data-assist-target').length;
+  hint.classList.toggle('hidden', !(on && empty));
 }
 async function loadDiscoveryTargets() {
+  if (!isAdmin()) return;
   try {
     const r = await api('/api/settings/broadcast-targets');
-    if (r && r.ok) { discRender(r.targets || []); discAssistRender(!!r.assist); }
+    if (r && r.ok) {
+      discSaved = {targets: r.targets || [],
+        targetedDiscovery: r.targetedDiscovery !== false,
+        assist: !!r.assist, assistTargets: r.assistTargets || []};
+      discRender(discSaved.targets, discSaved.assistTargets);
+      discTargetedRender(discSaved.targetedDiscovery);
+      discAssistRender(discSaved.assist);
+    }
   } catch (e) { /* 读取失败不打断设置页 */ }
 }
-function discValues() {
-  const box = $('#discoveryList');
+function discValues(boxId, attr) {
+  const box = $(boxId);
   if (!box) return [];
-  return [...box.querySelectorAll('[data-broadcast-target]')].map((i) => i.value.trim()).filter(Boolean);
+  return [...box.querySelectorAll('[' + attr + ']')].map((i) => i.value.trim()).filter(Boolean);
 }
 if ($('#discoveryAdd')) $('#discoveryAdd').addEventListener('click', () => {
-  const vals = discValues();
+  const vals = discValues('#discoveryList', 'data-broadcast-target');
   if (vals.length >= DISC_MAX) { toast('定向发现最多添加 ' + DISC_MAX + ' 个目标 IP', true); return; }
   vals.push('');
-  discRender(vals);
+  discRenderList('#discoveryList', vals, 'data-broadcast-target', 'data-disc-del',
+    '#discoveryCount', '');
   const box = $('#discoveryList');
   const last = box && box.querySelector('[data-broadcast-target]:last-of-type');
   if (last) last.focus();
@@ -698,24 +744,91 @@ if ($('#discoveryAdd')) $('#discoveryAdd').addEventListener('click', () => {
 if ($('#discoveryList')) $('#discoveryList').addEventListener('click', (e) => {
   const b = e.target.closest ? e.target.closest('[data-disc-del]') : null;
   if (!b) return;
-  const vals = discValues();
+  const vals = discValues('#discoveryList', 'data-broadcast-target');
   vals.splice(Number(b.dataset.discDel), 1);
-  discRender(vals);
+  discRenderList('#discoveryList', vals, 'data-broadcast-target', 'data-disc-del',
+    '#discoveryCount', '');
+});
+if ($('#assistAdd')) $('#assistAdd').addEventListener('click', () => {
+  const vals = discValues('#assistList', 'data-assist-target');
+  if (vals.length >= DISC_MAX) { toast('协助广播最多添加 ' + DISC_MAX + ' 个 NAS 对端', true); return; }
+  vals.push('');
+  discRenderList('#assistList', vals, 'data-assist-target', 'data-assist-del',
+    '#assistCount', '尚未添加 NAS 对端');
+  discUpdateAssistHint();
+  const box = $('#assistList');
+  const last = box && box.querySelector('[data-assist-target]:last-of-type');
+  if (last) last.focus();
+});
+if ($('#assistList')) $('#assistList').addEventListener('click', (e) => {
+  const b = e.target.closest ? e.target.closest('[data-assist-del]') : null;
+  if (!b) return;
+  const vals = discValues('#assistList', 'data-assist-target');
+  vals.splice(Number(b.dataset.assistDel), 1);
+  discRenderList('#assistList', vals, 'data-assist-target', 'data-assist-del',
+    '#assistCount', '尚未添加 NAS 对端');
+  discUpdateAssistHint();
+});
+if ($('#assistBroadcast')) $('#assistBroadcast').addEventListener('change', (e) => {
+  discAssistRender(e.target.checked);
+});
+if ($('#targetedDiscovery')) $('#targetedDiscovery').addEventListener('change', (e) => {
+  discTargetedRender(e.target.checked);
 });
 async function saveDiscovery() {
-  const vals = discValues();
-  const bad = vals.find((v) => !/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(v));
-  if (bad) { toast('广播目标应为有效 IPv4 地址：' + bad, true); return; }
+  const vals = discValues('#discoveryList', 'data-broadcast-target');
+  const assistVals = discValues('#assistList', 'data-assist-target');
+  const re = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+  const bad = vals.find((v) => !re.test(v)) || assistVals.find((v) => !re.test(v));
+  if (bad) { toast('目标应为有效 IPv4 地址：' + bad, true); return; }
+  const targeted = !!($('#targetedDiscovery') && $('#targetedDiscovery').checked);
   const assist = !!($('#assistBroadcast') && $('#assistBroadcast').checked);
-  const r = await api('/api/settings/broadcast-targets', {method: 'POST',
-    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: vals, assist})});
-  if (!r || !r.ok) { toast('保存失败：' + ((r && r.error) || '未知错误'), true); return; }
-  discRender(r.targets || []);
-  discAssistRender(!!r.assist);
-  toast(r.message || '已保存');
+  const btn = $('#discoverySave');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/settings/broadcast-targets', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({targets: vals, targetedDiscovery: targeted,
+        assist, assistTargets: assistVals})});
+    if (!r || !r.ok) {
+      discTargetedRender(discSaved.targetedDiscovery);
+      discAssistRender(discSaved.assist);
+      toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+      return;
+    }
+    discSaved = {targets: r.targets || [],
+      targetedDiscovery: r.targetedDiscovery !== false,
+      assist: !!r.assist, assistTargets: r.assistTargets || []};
+    discRender(discSaved.targets, discSaved.assistTargets);
+    discTargetedRender(discSaved.targetedDiscovery);
+    discAssistRender(discSaved.assist);
+    // 高级代理面板已隐藏：目标 NAS 取协助广播对端列表第一项，端口沿用现有/默认值。
+    const proxyBody = Object.assign({}, proxySaved,
+      {proxyTargetHost: assistVals[0] || ''});
+    const pr = await api('/api/settings/proxy', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(proxyBody)});
+    if (!pr || !pr.ok) {
+      toast('定向发现已保存，但代理目标同步失败：' + ((pr && pr.error) || '未知错误'), true);
+      return;
+    }
+    proxySaved = pr.settings || proxyBody;
+    toast(r.warning || r.message || '已保存');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 if ($('#discoverySave')) $('#discoverySave').addEventListener('click', saveDiscovery);
-if ($('#assistBroadcast')) $('#assistBroadcast').addEventListener('change', saveDiscovery);
+
+/* ── 同网段代理：面板已隐藏，目标由协助广播 NAS 列表第一项自动同步 ── */
+let proxySaved = {};
+async function loadProxySettings() {
+  if (!isAdmin()) return;
+  try {
+    const r = await api('/api/settings/proxy');
+    if (!r || !r.ok) return;
+    proxySaved = r.settings || {};
+  } catch (e) { /* 读取失败不打断设置页 */ }
+}
 if ($('#resetDeviceName')) $('#resetDeviceName').addEventListener('click', async () => {
   const r = await api('/api/device-name');
   if (!r || !r.default) { toast('读取设备名失败', true); return; }
@@ -730,7 +843,8 @@ if ($('#transferEnabled')) $('#transferEnabled').addEventListener('change', asyn
   const sel = $('#accountScope');
   const scope = on ? ((sel && sel.value && sel.value !== 'off') ? sel.value : 'same') : 'off';
   await saveAccountScope(scope);
-  if (sel) sel.value = scope;
+  // 下拉只有 same/all 两档；off 由设置页总开关控制，不要把下拉设成不存在的选项
+  if (sel && Array.from(sel.options).some((o) => o.value === scope)) sel.value = scope;
   navState.transfer = on;
   applyNavVisibility();
   ensureVisiblePage();
@@ -1028,7 +1142,12 @@ async function loadConfig() {
     dirBox.placeholder = c.default_receive_dir || '';
     if (!authAppliedPath && !dirBox.value.trim()) dirBox.value = c.receive_dir || c.default_receive_dir || '';
   }
-  if ($('#accountScope')) $('#accountScope').value = c.account_scope || 'same';
+  if ($('#accountScope')) {
+    const scope = c.account_scope || 'same';
+    savedAccountScope = scope;
+    accountScopeDirty = false;
+    $('#accountScope').value = scope === 'off' ? 'same' : scope;
+  }
   if ($('#deviceName')) {
     $('#deviceName').value = c.device_name || '';
     $('#deviceName').placeholder = c.device_name_default || '';
@@ -1280,31 +1399,45 @@ async function saveAccountScope(scope) {
     body: JSON.stringify({account_scope: scope})});
   toast(r.ok ? (r.message || '已保存') : ('失败：' + (r.error || '未知错误')), !r.ok);
   // 开关/下拉改完必须刷新状态栏与设备列表，否则顶部 chip 和互传状态还是旧值
-  if (r.ok) { await loadStatus(); await loadDevices(); }
-  if (r.ok) syncTransferSwitch(scope !== 'off');
+  if (r.ok) {
+    savedAccountScope = scope;
+    accountScopeDirty = false;
+    await loadStatus();
+    await loadDevices();
+    syncTransferSwitch(scope !== 'off');
+  }
   return !!r.ok;
 }
+$('#accountScope') && $('#accountScope').addEventListener('change', () => {
+  accountScopeDirty = true;
+});
 // 互传设置只有一个保存按钮：范围 + 接收目录一起提交
 $('#saveTransferSettings') && $('#saveTransferSettings').addEventListener('click', async () => {
   const scopeEl = $('#accountScope');
   const scope = scopeEl ? scopeEl.value : 'same';
+  // 后端已是 off 且用户没有动过下拉时，保持 off，只保存接收目录。
+  const preserveOff = !!(me && me.admin && scopeEl
+    && savedAccountScope === 'off' && !accountScopeDirty);
   const dir = ($('#receiveDir').value || '').trim();
   if (!dir || !dir.startsWith('/')) {
     toast('接收目录必须是绝对路径', true);
     return;
   }
-  // 账号范围是全局设置（仅管理员）；接收目录按 fnOS 用户各存一份，普通用户只提交目录
-  if (me && me.admin) {
+  // 账号范围是全局设置（仅管理员）；只有下拉存在时才提交，避免管理员保存接收目录
+  // 把已选的「任何人的」重置回默认 same。接收目录按 fnOS 用户各存一份，普通用户只提交目录。
+  if (me && me.admin && scopeEl && !preserveOff) {
     const r1 = await api('/api/settings/account-scope', {method: 'POST',
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify({account_scope: scope})});
     if (!r1.ok) { toast('范围保存失败：' + (r1.error || '未知错误'), true); return; }
+    savedAccountScope = scope;
+    accountScopeDirty = false;
   }
   const r2 = await api('/api/settings/receive-dir', {method: 'POST',
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify({receive_dir: dir})});
   if (!r2.ok) { toast('目录保存失败：' + (r2.error || '未知错误'), true); return; }
   toast(r2.message || '已保存');
   await loadStatus(); await loadDevices(); await loadReceived();
-  if (me && me.admin) syncTransferSwitch(scope !== 'off');
+  if (me && me.admin && scopeEl) syncTransferSwitch(preserveOff ? false : scope !== 'off');
 });
 
 // ---- 设备控制（HyperClix 远程控制）----
@@ -1322,8 +1455,8 @@ function renderRemote(r) {
   const ph = $('#remotePlaceholder');
   if (ph && !r.running) {
     ph.innerHTML = isAdmin()
-      ? '设备控制未开启：到「设置 → 广播名称与开关」打开「设备控制」，服务会自动启动，这里显示手机画面。<a class="link-btn" href="#settings">前往设置</a>'
-      : '设备控制未开启，请管理员到「设置 → 广播名称与开关」打开「设备控制」。';
+      ? '设备控制未开启：到「设置 → 广播与发现 → 广播开关」打开「设备控制」，服务会自动启动，这里显示手机画面。<a class="link-btn" href="#settings">前往设置</a>'
+      : '设备控制未开启，请管理员到「设置 → 广播与发现 → 广播开关」打开「设备控制」。';
   }
   const acctHint = $('#remoteAcctHint');
   if (acctHint) {
@@ -1444,7 +1577,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261227zze';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261229ui4';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -1989,27 +2122,6 @@ async function loadFileShare() {
     list.innerHTML = '<div class="empty">' + esc(r.reason || '读取软链接列表失败') + '</div>';
     return;
   }
-  // 数据目录：授权进来的那个就是备份根（备份设置全局一份、不按用户分）；
-  // 还没授权时告诉他默认位置就是这个 fnOS 用户自己的文件夹。
-  const rootHint = document.getElementById('fsRootHint');
-  const bkRoot = String(r.backup_root || '').trim();
-  const dr = String(r.data_root || '').trim();
-  const df = String(r.default_root || '').trim();
-  if (rootHint) {
-    // 只在你真的设过、且目录确实存在时才说「备份目录是 X」，
-    // 否则用户会看到一个自己从没建过的路径（2026-12-27 反馈「路径串了」）。
-    const configured = r.backup_root_configured !== false;
-    const exists = r.backup_root_exists !== false;
-    if (bkRoot && configured && exists) {
-      rootHint.textContent = '备份目录：' + bkRoot + '（手机浏览与 SMB 共享 XiaomiStorage 都用它）';
-    } else if (bkRoot && configured && !exists) {
-      rootHint.textContent = '备份目录：' + bkRoot + '（目录还没创建，保存备份设置或首次备份时会建）';
-    } else {
-      rootHint.textContent = '还没设定备份目录。默认位置：' + (bkRoot || df || '—') +
-        (bkRoot && exists ? '' : '（尚未创建）') +
-        '；请在「备份」页设定，或点「＋ 添加软链接目录」添加要共享的文件夹。';
-    }
-  }
   const rows = Array.isArray(r.rows) && r.rows.length
     ? r.rows
     : (r.folders || []).map((d) => ({ path: d, exists: true, readable: true, projection: '' }));
@@ -2035,7 +2147,7 @@ async function loadFileShare() {
   }).join('');
   list.innerHTML = dirHtml;
   list.querySelectorAll('.dir-del').forEach((b) => b.addEventListener('click', async () => {
-    if (!(await uiConfirm({ title: '删除目录授权', body: '手机将无法再浏览这个目录：\n' + b.dataset.path, ok: '删除', danger: true }))) return;
+    if (!(await uiConfirm({ title: '不再共享此目录', body: '手机将无法再浏览这个目录，可再添加恢复：\n' + b.dataset.path, ok: '不再共享', danger: true }))) return;
     const rr = await api('/api/fileshare/revoke', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({path: b.dataset.path}),
@@ -2596,6 +2708,28 @@ function bytesLabel(n) {
 
 // 备份页交互：抽屉关闭（按钮/背景/Esc）、刷新按钮、页内 20s 轮询
 $('#bkpDrawerClose') && $('#bkpDrawerClose').addEventListener('click', bkpCloseDrawer);
+$('#bkpDeleteDevice') && $('#bkpDeleteDevice').addEventListener('click', async () => {
+  if (!bkCurrent) return;
+  const label = (document.getElementById('bkpDrawerTitle') || {}).textContent || bkCurrent;
+  if (!(await uiConfirm({
+    title: '删除设备',
+    body: '将删除“' + label + '”的全部备份数据和回收站内容，不可恢复。' +
+          '如果手机仍在线，删除后会重新出现在列表里，但备份数据为空。',
+    ok: '删除设备', danger: true,
+  }))) return;
+  const btn = document.getElementById('bkpDeleteDevice');
+  if (btn) btn.disabled = true;
+  const r = await api('/api/backup/device/delete', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: bkCurrent, account: bkCurrentAccount || '', confirm: true }),
+  });
+  if (btn) btn.disabled = false;
+  if (!r.ok) { toast(r.error || '删除设备失败', true); return; }
+  toast('已删除设备：' + (r.freed_human || ''));
+  bkpCloseDrawer();
+  loadBackupInfo().catch(() => {});
+  bkpLoadTrash();
+});
 $('#bkpBackdrop') && $('#bkpBackdrop').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) bkpCloseDrawer();
 });
@@ -2750,7 +2884,7 @@ const ADMIN_HIDE = [
   // 备份设置 / 删除方式 2026-12-26 起按 fnOS 用户单独存，普通用户可改自己那份
   'bkpCleanup',
   'saveDeviceName', 'resetDeviceName', 'saveLogging', 'dlLogs',
-  'discoveryAdd', 'discoverySave',
+  'discoveryAdd', 'discoverySave', 'assistAdd',
   'saveMiplayOutputs', 'miplayAccountBox', 'miplayAccountSelect',
   'acctLogin', 'regPublish', 'regRetire',
   // 2026-12-26 补漏：设置类下拉、危险操作、日志入口都不该给普通用户
@@ -2760,7 +2894,7 @@ const ADMIN_HIDE = [
 ];
 // 开关类保留可见（要看得到当前状态），只禁操作
 const ADMIN_DISABLE = ['transferEnabled', 'mixEnabled', 'fsBroadcast', 'remoteEnabled', 'cameraEnabled',
-  'assistBroadcast',
+  'targetedDiscovery', 'assistBroadcast',
                        // 广播名是全局设置：普通用户只读（接收目录已改为按用户各一份）
                        'deviceName',
                        // 定时维护是全局设置：普通用户只读（执行时按用户逐个跑）
@@ -3223,7 +3357,7 @@ window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersM
   await handleAuthCallback();
   await loadWhoami();          // 先认人，再决定哪些按钮出现
   await loadStatus();
-  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadMySmb(), loadDiscoveryTargets()]);
+  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadMySmb(), loadDiscoveryTargets(), loadProxySettings()]);
   applyPermissions();   // 上面几个 load 会重设按钮的 class，这里再压一次
   loadMcp();            // 认完人再拉 AI 接口状态（面板 admin-only）
   // 页面在后台时不轮询，回到前台立刻补一次（省电、省日志）

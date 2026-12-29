@@ -14,6 +14,7 @@ from channel_data_socket import _read_tlv, _tlv
 
 import distributedfile_wire as codec
 from diagnostic_fault import fault_detail
+import runtime_paths
 
 # Map only known SDK operations to constant diagnostic categories. The media
 # family is implemented behind media_provider; these labels remain for the
@@ -302,7 +303,7 @@ class DfsRpcService:
         # 排障：记录手机发来的每个 RPC（方法 + 参数摘要）
         try:
             import os as _os, time as _time
-            _p = _os.environ.get('MH_DFS_RPC_LOG') or '/tmp/mh-dfs-rpc.log'
+            _p = str(runtime_paths.log_file('MH_DFS_RPC_LOG', 'mh-dfs-rpc.log'))
             with open(_p, 'a', encoding='utf-8') as f:
                 f.write('%s IN  %s params=%s\n' % (_time.strftime('%F %T'), method, repr(params)[:300]))
         except OSError:
@@ -321,7 +322,7 @@ class DfsRpcService:
             # 排障落盘：手机每次被拒的 RPC（方法/错误码/参数/异常）
             try:
                 import os as _os, time as _time
-                path = _os.environ.get('MH_DFS_RPC_LOG') or '/tmp/mh-dfs-rpc.log'
+                path = str(runtime_paths.log_file('MH_DFS_RPC_LOG', 'mh-dfs-rpc.log'))
                 with open(path, 'a', encoding='utf-8') as f:
                     f.write('%s %s code=%s stage=%s params=%s error=%s\n' % (
                         _time.strftime('%F %T'), method, code, stage,
@@ -396,7 +397,7 @@ class DfsRpcService:
                 paths = self.path_info_provider(peer)
                 try:
                     import os as _os, time as _time
-                    _p = _os.environ.get('MH_DFS_RPC_LOG') or '/tmp/mh-dfs-rpc.log'
+                    _p = str(runtime_paths.log_file('MH_DFS_RPC_LOG', 'mh-dfs-rpc.log'))
                     # 打 absolute_path：手机就是拿它拼 SMB 路径的，排障第一现场
                     _desc = '; '.join('%s(type=%s,subs=%d)' % (getattr(x, 'absolute_path', '?'),
                                                               getattr(x, 'kind', '?'),

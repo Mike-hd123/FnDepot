@@ -101,7 +101,11 @@ def decode_quick_connect(private_data, *, allowed_services=("00150323",),cached_
             try:
                 selected=cached_resolver(sync)
             except QuickConnectError as error:
-                if str(error)!='cached_verified_key_unavailable':raise
+                # 缓存凭据的账号特征对不上时同样回落到完整握手：手机换了账号、
+                # 或本机副账号与主账号共用 device-hash 导致缓存混淆时，直接拒绝
+                # 会让手机永远连不上。这里只要求重新认证，不授予任何信任。
+                if str(error) not in ('cached_verified_key_unavailable',
+                                      'cached_account_feature_invalid'):raise
                 # Native ResponseIdle @9c1330 -> @9c1684 -> @9c1bc0
                 # replies with SYNC_INFO/key_index=0, then awaits normal
                 # request/auth6. The encrypted cached request is discarded.

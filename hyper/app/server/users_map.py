@@ -344,11 +344,12 @@ def backup_related(path, backup_root):
     return p == root or p.startswith(root + "/") or root.startswith(p + "/")
 
 
-def camera_related(path):
-    """这个路径是不是监控录像存储根（含其上下级）。
+def camera_related(path, uid=None):
+    """这个路径是不是监控录像存储根（含其子目录或祖先目录）。
 
     监控目录由相机模块自己授权给应用（pickDir 会写进 TRIM_DATA_ACCESSIBLE_PATHS），
     但它不是「文件管理授权目录」：不该投影成软链给手机，也不该能被手机删录像。
+    用户自己的数据根如果恰好是录像根的上级，仍按数据根放行，避免误伤主目录。
     """
     p = str(path or "").rstrip("/")
     if not p:
@@ -356,9 +357,19 @@ def camera_related(path):
     try:
         import camera_store
         roots = camera_store.storage_roots()
+        if uid:
+            current = str((camera_store.load(str(uid)) or {}).get("storageRoot") or "").rstrip("/")
+            if current and current not in roots:
+                roots.append(current)
     except Exception:
         roots = []
-    return any(p == c or p.startswith(c + "/") or c.startswith(p + "/") for c in roots)
+    if any(p == c or p.startswith(c + "/") for c in roots):
+        return True
+    if any(c.startswith(p + "/") for c in roots):
+        if uid and p == data_root(str(uid)):
+            return False
+        return True
+    return False
 
 
 def link_targets(uid, backup_root=""):
@@ -370,7 +381,7 @@ def link_targets(uid, backup_root=""):
         except Exception:
             backup_root = ""
     return [p for p in folders(uid)
-            if not backup_related(p, backup_root) and not camera_related(p)]
+            if not backup_related(p, backup_root) and not camera_related(p, uid)]
 
 
 def add_folder(uid, path):
@@ -388,6 +399,8 @@ def add_folder(uid, path):
     users = load_map()
     row = users.get(uid) or {}
     cur = _folders_of(row)
+    if camera_related(path, uid):
+        return False, "监控录像存储目录或其上级目录不能加入文件管理", cur
     if path not in cur:
         cur.append(path)
     row["folders"] = cur
@@ -753,7 +766,15 @@ def share_path(uid):
             return str(root).rstrip("/")
     except Exception:
         pass
-    return str(data_root(uid) or "").rstrip("/")
+    root = str(data_root(uid) or "").rstrip("/")
+    if root:
+        return root
+    # 新用户没有单独设置时，默认共享根也落到应用 share 下，不能返回空让 SMB 消失。
+    try:
+        import backup_info
+        return backup_info.user_container(uid).rstrip("/")
+    except Exception:
+        return ""
 
 
 def share_file(uid):
@@ -788,6 +809,11 @@ def sync_share(uid):
             return False, "清理旧共享段失败：%s" % exc
         return True, "未配置数据根，不提供 %s 共享" % HYPER_SHARE
     try:
+        # 新用户默认根可能还没建；Samba 的 path 不存在会表现为共享打不开。
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            pass
         os.makedirs(SHARES_DIR, exist_ok=True)
         body = SHARE_BODY.format(share=HYPER_SHARE, path=path, user=user,
                                  uid=uid, force_user=_force_user())

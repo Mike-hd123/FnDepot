@@ -3,7 +3,7 @@
 #
 # 语义（按用户约定）：
 #   - 手机在 guicang-devices/<设备>/ 层新建文件夹 → 拦截：
-#     真实目录建到 LYRA_NEWFOLDER_TARGET（默认 /vol2/1000），设备层留软链指向它。
+#     真实目录建到 LYRA_NEWFOLDER_TARGET（默认应用 share 下的 share/），设备层留软链指向它。
 #   - 软链内部（download 或新建软链里）建子目录 → 不监控、正常创建。
 #   - .AllBackup 是真实备份目录，硬性排除，永不 mv。
 #   - 目标与源同文件系统(copy 时已确认 device 57)，mv 为原子 rename，写入不丢。
@@ -41,6 +41,18 @@ EXCLUDE = {".AllBackup", ".recycle", ".pengpai-backup-managed",
            ".guicang-managed", ".guicang-restore", ".guicang-trash"}
 
 
+def share_root():
+    root = os.environ.get("SHARE_ROOT") or os.environ.get("MH_SHARE_ROOT") or ""
+    if root:
+        return Path(root.rstrip("/"))
+    raw = os.environ.get("TRIM_DATA_SHARE_PATHS") or ""
+    for item in raw.split(":"):
+        item = item.strip().rstrip("/")
+        if item and not item.startswith("/vol0/"):
+            return Path(item)
+    return Path("/var/apps/mike-hyper/shares/mike-hyper")
+
+
 def log(msg):
     try:
         with open(LOG, "a", encoding="utf-8") as f:
@@ -50,14 +62,14 @@ def log(msg):
 
 
 def read_target():
-    """可配置目标：env LYRA_NEWFOLDER_TARGET > env文件 > 默认 /vol2/1000"""
+    """可配置目标：env LYRA_NEWFOLDER_TARGET > env文件 > 默认 share/share。"""
     t = os.environ.get("LYRA_NEWFOLDER_TARGET", "")
     if not t and ENV_FILE.exists():
         for line in ENV_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("LYRA_NEWFOLDER_TARGET="):
                 t = line.split("=", 1)[1].strip()
                 break
-    return t or "/vol2/1000"
+    return t or str(share_root() / "share")
 
 
 def find_backups_root():

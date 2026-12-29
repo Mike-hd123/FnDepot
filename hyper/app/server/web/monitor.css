@@ -92,28 +92,12 @@
   .cam-thumb{height:120px}
 }
 
-/* ── 录像列表 / 播放（2026-12-28）────────────────────────────────── */
-/* 录像列表：固定窗口约 5 行（行高 39 + 间距 6），超出滚动，避免把下面的面板挤下去 */
-.cam-rec-list{display:flex;flex-direction:column;gap:6px;max-height:219px;overflow-y:auto;overscroll-behavior:contain;padding-right:2px}
-.cam-rec-list::-webkit-scrollbar{width:8px}
-.cam-rec-list::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:8px}
-.cam-rec-row{display:grid;grid-template-columns:1fr auto auto auto;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;background:#f8fafc;font-size:12px}
-.cam-rec-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-.cam-rec-size,.cam-rec-time{color:var(--muted);font-size:11px;white-space:nowrap}
-.cam-rec-play{padding:3px 10px;font-size:12px}
-.cam-rec-player{margin-top:10px}
-.cam-rec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;font-size:12px;color:var(--muted)}
-.cam-rec-player video{width:100%;max-height:420px;background:#000;border-radius:10px}
 .cam-lens-s.on{color:#dc2626;font-weight:600}
-@media(max-width:860px){
-  .cam-rec-row{grid-template-columns:1fr auto;row-gap:4px}
-  .cam-rec-time{grid-column:1/-1}
-  .cam-rec-list{max-height:269px}
-}
 
 /* ── 存储与录像设置行（2026-12-28）────────────────────────────────── */
 .cam-path-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 0 10px}
 .cam-path-k{font-size:12px;color:var(--muted);white-space:nowrap}
+.cam-actual-v{font-size:14px}
 .cam-path-row .cam-code{flex:1 1 260px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:6px 8px}
 .cam-set-row{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin:10px 0 8px}
 .cam-set-row>label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}

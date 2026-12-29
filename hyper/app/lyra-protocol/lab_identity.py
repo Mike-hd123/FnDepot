@@ -9,6 +9,7 @@ import uuid
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from certificate_identity import create_csr
+import runtime_paths
 
 
 def load_identity(root):
@@ -91,6 +92,6 @@ def csr_for_account(root,account_uid):
 if __name__=="__main__":
     import sys
     request=json.loads(sys.stdin.readline())
-    root=Path("/opt/guicang-native-bridge/identity")
+    root=runtime_paths.identity_dir()
     result=csr_for_account(root,request["account_uid"]) if request["action"]=="csr" else public_identity(root)
     print(json.dumps(result))

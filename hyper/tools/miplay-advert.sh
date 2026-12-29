@@ -21,7 +21,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PY="${PY:-python3}"
 SCRIPT="${HERE}/miplay-advert-meopro1.py"
-RUN_DIR="${RUN_DIR:-/vol2/1000/workspace/miplay-advert}"
+RUN_DIR="${RUN_DIR:-${TRIM_PKGVAR:-/var/apps/mike-hyper/var}/miplay-advert}"
 PIDFILE="${RUN_DIR}/advert.pid"
 LOG="${LOG:-${RUN_DIR}/events.jsonl}"
 OUT="${RUN_DIR}/stdout.log"

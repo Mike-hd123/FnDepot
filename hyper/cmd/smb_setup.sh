@@ -37,7 +37,7 @@ smb_setup() {
         unset IFS
         tpl="$out"
     fi
-    [ -n "${tpl:-}" ] || tpl="/vol2/%Y/hyper"
+    [ -n "${tpl:-}" ] || tpl="${SHARE_ROOT:-/var/apps/mike-hyper/shares/mike-hyper}/backup/%Y"
     echo "smb: dataRoot=${root:-?} template=${tpl}" >> "$LOG"
 
     # ① custom.conf 里只留一行 include（已有就不动，避免重复堆叠）

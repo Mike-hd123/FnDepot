@@ -26,6 +26,7 @@ from qr_directory_probe import authorize, QRAuthorizationExpired, signed_call
 from storage_brand import STORAGE_NAME, STORAGE_MODEL, STORAGE_VERSION, storage_name
 from persistent_authorization import (load_authorization, save_authorization,
     forget_authorization, validate_or_refresh, SavedAuthorizationInvalid, login_device_id)
+import runtime_paths
 
 SESSION_SECONDS = 7 * 24 * 60 * 60
 UPDATE_URI = '/appgateway/miot/miconnect_server/MiconnectService/dm/lyra/updateDevice'
@@ -583,7 +584,7 @@ def unbind_account(root):
 if __name__ == '__main__':
     sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, default=Path('/opt/guicang-native-bridge'))
+    parser.add_argument('--root', type=Path, default=runtime_paths.var_dir() / 'lyra-bridge')
     parser.add_argument('--storage-config', type=Path)
     parser.add_argument('--resume-only', action='store_true')
     parser.add_argument('--logout', action='store_true')

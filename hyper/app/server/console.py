@@ -212,10 +212,10 @@ MCP_API = "/api/mcp"
 # 妙播广播开关：独立于 local_speaker.enabled（后者是声卡输出开关，不是服务开关）
 MIXPLAY_ENABLED_FILE = os.path.join(VAR_DIR, "mixplay-enabled.json")
 MIXPLAY_CONF_DIR = os.environ.get("MIXPLAY_CONF_DIR") or \
-    "/var/apps/mike-hyper/shares/mike-hyper/mixplay/config"
+    os.path.join(paths.share_root(), "mixplay", "config")
 MIXPLAY_CONFIG = os.path.join(MIXPLAY_CONF_DIR, "config.json")
-# 应用共享目录：.../shares/mike-hyper/mixplay/config 往上三层，再拼 share。
-_SHARE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(MIXPLAY_CONF_DIR))))
+# 应用共享目录：优先 SHARE_ROOT；独立启动时从 mixplay/config 反推。
+_SHARE_ROOT = paths.share_root()
 DEFAULT_RECEIVE_DIR = os.path.join(_SHARE_ROOT, "share")
 HC_DATA_DIR = os.environ.get("HC_DATA_DIR") or os.path.join(VAR_DIR, "hc-data")
 HC_ACCOUNT_DIR = os.path.join(HC_DATA_DIR, "hyperconnect-continuity")
@@ -238,7 +238,7 @@ MULTI_OUTPUT_UNSUPPORTED_REASON = "当前引擎不支持多台同时播放"
 REMOTE_DIR = os.environ.get("HCX_DIR") or os.path.join(APP_DIR, "remote")
 REMOTE_PORT = int(os.environ.get("HCX_PORT", "18082") or 18082)
 REMOTE_DATA = os.path.join(VAR_DIR, "hcx-data")
-LOGS_DIR = os.environ.get("MH_LOG_DIR") or os.path.join(VAR_DIR, "logs")
+LOGS_DIR = os.environ.get("MH_LOG_DIR") or paths.share_log_root()
 REMOTE_LOG = os.path.join(LOGS_DIR, "remote.log")
 REMOTE_PID = os.path.join(VAR_DIR, "remote.pid")
 REMOTE_ACCOUNTS = os.path.join(REMOTE_DATA, "hyperclix", "accounts")
@@ -634,6 +634,56 @@ def app_log(level, message):
         pass
 
 
+_DIAG_LOCK = threading.Lock()
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)\b(token|access_token|auth|authorization|password|passwd|secret|key)=([^&\s]+)")
+
+
+def _redact_text(value):
+    """日志里不落 token/密码等查询值。"""
+    try:
+        return _SECRET_QUERY_RE.sub(lambda m: m.group(1) + "=[REDACTED]", str(value or ""))
+    except Exception:
+        return ""
+
+
+def _diag_url(raw):
+    """返回 (path, query_keys, has_token)，只保留参数名，不保留参数值。"""
+    try:
+        parts = urllib.parse.urlsplit(str(raw or ""))
+        keys = sorted({str(k) for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)})
+        has_token = any(k.lower() in {"token", "access_token", "auth", "authorization", "key"} for k in keys)
+        return parts.path or "/", keys, has_token
+    except Exception:
+        return str(raw or "").split("?", 1)[0] or "/", [], False
+
+
+def web_diag_log(kind, **fields):
+    """写 web-diag.log（JSONL）。用于排查「页面空白但后端没收到 API」。
+
+    只记录路径/参数名/身份/状态码/耗时，不记录 token、密码或完整查询串。
+    文件由 trim_var_logs 统一按 2MB 截断。
+    """
+    try:
+        rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": str(kind)}
+        for key, value in fields.items():
+            if value is None:
+                continue
+            if isinstance(value, str):
+                rec[key] = _redact_text(value)[:800]
+            else:
+                rec[key] = value
+        line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+        os.makedirs(LOG_DIR, exist_ok=True)
+        target = os.path.join(LOG_DIR, "web-diag.log")
+        with _DIAG_LOCK:
+            _trim_log(target, 512 * 1024, 2 * 1024 * 1024)
+            with open(target, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
+
+
 def prune_logs(force=False):
     """按大小截断常驻日志 + 按保留天数清理历史日志（app.log 按日期改名归档）。"""
     # 体积截断很便宜（十几条 stat），每次都做，避免 6 小时窗口里把盘吃满
@@ -1004,7 +1054,7 @@ def save_lyra_setting(key, value):
 MAX_BROADCAST_TARGETS = 32
 
 
-def normalize_broadcast_targets(values):
+def normalize_broadcast_targets(values, label="广播目标"):
     """定向发现目标：最多 32 个有效 IPv4（不含回环/链路本地/组播/保留），去重。
 
     与 mdns_advertiser.py / discovery_targets.py 的校验口径保持一致。
@@ -1021,12 +1071,12 @@ def normalize_broadcast_targets(values):
         try:
             a = ipaddress.IPv4Address(s)
         except (ipaddress.AddressValueError, TypeError):
-            return None, ("第 %d 个广播目标应为有效 IPv4 地址，不支持回环、链路本地、"
-                          "组播或保留地址" % (i + 1))
+            return None, ("第 %d 个%s应为有效 IPv4 地址，不支持回环、链路本地、"
+                          "组播或保留地址" % (i + 1, label))
         first = int(a) >> 24
         if not (0 < first < 224) or a.is_loopback or a.is_link_local:
-            return None, ("第 %d 个广播目标应为有效 IPv4 地址，不支持回环、链路本地、"
-                          "组播或保留地址" % (i + 1))
+            return None, ("第 %d 个%s应为有效 IPv4 地址，不支持回环、链路本地、"
+                          "组播或保留地址" % (i + 1, label))
         s = str(a)
         if s not in out:
             out.append(s)
@@ -1043,10 +1093,110 @@ def load_broadcast_targets():
     return [str(x) for x in raw if isinstance(x, str)]
 
 
+def load_targeted_discovery():
+    """定向发现开关；旧配置没有该键时默认开启，保持升级前行为。"""
+    settings = load_lyra_settings().get("settings")
+    if not isinstance(settings, dict):
+        return True
+    raw = settings.get("targetedDiscovery")
+    return True if raw is None else raw is True
+
+
 def load_assist_broadcast():
     """协助广播开关：只有显式开启才允许探测/中继其他 NAS 的公告。"""
     settings = load_lyra_settings().get("settings")
     return bool(isinstance(settings, dict) and settings.get("assistBroadcast") is True)
+
+
+def load_assist_targets():
+    """NAS 协助对端列表；旧配置没有 assistTargets 时回退到旧的共用列表。"""
+    settings = load_lyra_settings().get("settings")
+    if not isinstance(settings, dict):
+        return []
+    raw = settings.get("assistTargets")
+    if raw is None:
+        raw = settings.get("broadcastTargets")
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw if isinstance(x, str)]
+
+
+PROXY_SETTING_KEYS = ("proxyTargetHost", "proxyListenKcpPort", "proxyTargetKcpPort",
+                      "proxyListenSmbPort", "proxyTargetSmbPort", "proxyDataPort",
+                      "proxyDataPortRange", "advertiseHost", "advertiseKcpPort",
+                      "assistReachPort")
+
+
+def load_proxy_settings():
+    """读取同网段代理/对外发布覆盖设置（lyra-settings.json 的 settings 段）。"""
+    settings = load_lyra_settings().get("settings")
+    if not isinstance(settings, dict):
+        return {}
+    return {k: settings.get(k) for k in PROXY_SETTING_KEYS if settings.get(k) is not None}
+
+
+def normalize_proxy_settings(data):
+    """校验代理/对外发布设置，返回 (updates, err)；值为 None 表示清除该键。"""
+    if not isinstance(data, dict):
+        return None, "参数必须是对象"
+    updates = {}
+    for name in ("proxyTargetHost", "advertiseHost"):
+        if name not in data:
+            continue
+        v = data.get(name)
+        s = str(v).strip() if v is not None else ""
+        if not s:
+            updates[name] = None
+            continue
+        try:
+            ipaddress.ip_address(s)
+        except ValueError:
+            return None, "%s 必须是合法 IP 地址" % name
+        updates[name] = s
+    for name, lo, hi in (("proxyListenKcpPort", 1024, 65535),
+                         ("proxyTargetKcpPort", 1024, 65535),
+                         ("proxyListenSmbPort", 1024, 65535),
+                         ("proxyTargetSmbPort", 1024, 65535),
+                         ("proxyDataPort", 1024, 65535),
+                         ("advertiseKcpPort", 1024, 65535),
+                         ("assistReachPort", 1, 65535),
+                         ("proxyDataPortRange", 1, 64)):
+        if name not in data:
+            continue
+        v = data.get(name)
+        if v is None or (isinstance(v, str) and not v.strip()):
+            updates[name] = None
+            continue
+        if isinstance(v, bool):
+            return None, "%s 必须是整数" % name
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            return None, "%s 必须是整数" % name
+        if not lo <= iv <= hi:
+            return None, "%s 超出范围（%d-%d）" % (name, lo, hi)
+        updates[name] = iv
+    return updates, ""
+
+
+def save_lyra_settings(updates):
+    """批量改 lyra-settings.json 的 settings 段；值为 None 表示删除该键。"""
+    data = load_lyra_settings()
+    settings = data.get("settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    for key, value in updates.items():
+        if value is None:
+            settings.pop(key, None)
+        else:
+            settings[key] = value
+    data["settings"] = settings
+    path = os.path.join(VAR_DIR, "lyra-settings.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def delete_mode(uid=None):
@@ -1140,10 +1290,10 @@ CLOUD_REG_SETTING = "/api/cloud-registration"
 LOGGING_SETTING = "/api/settings/logging"
 DELETE_MODE_SETTING = "/api/settings/delete-mode"
 BROADCAST_TARGETS_SETTING = "/api/settings/broadcast-targets"
+LYRA_PROXY_SETTING = "/api/settings/proxy"
 DELETE_MODES = ("system", "direct")
 DELETE_MODE_LABELS = {"system": "放到系统回收站", "direct": "直接删除"}
-LOG_DIR = os.environ.get("LOG_DIR") or os.path.join(
-    os.environ.get("SHARE_ROOT", "/var/apps/mike-hyper/shares/mike-hyper"), "log")
+LOG_DIR = os.environ.get("LOG_DIR") or paths.share_log_root()
 LOG_CONFIG_FILE = os.path.join(VAR_DIR, "logging.json")
 LOG_LEVELS = ("debug", "info", "error")
 LOG_KEEP_DAYS = (1, 3, 5, 7)
@@ -1866,7 +2016,7 @@ def record_backup_account():
     return cur, ""
 
 
-# ── 副账号目录软隔离（统一共享根 /vol2/1000/hyper，一套凭据 + 目录权限隔离）──
+# ── 副账号目录软隔离（统一 share 备份根，一套凭据 + 目录权限隔离）──
 # 说明：早期版本按账号建系统用户 + /etc/samba/users/<user>.share.conf，并在
 # backup-accounts.json 里存明文 SMB 口令。这条路已废弃：
 #   - 审核不接受「应用去改系统 Samba 配置 / 建系统用户」；
@@ -1883,8 +2033,8 @@ def sync_secondary_smb_state():
         folder = acc.get("folder") or ""
         if not folder or folder == active:
             continue
-        path = os.path.join(HYPER_CONTAINER, folder)
-        if not os.path.isdir(path):
+        path = _account_storage_dir(acc)
+        if not path or not os.path.isdir(path):
             continue
         want = 0o750 if logged else 0o550
         try:
@@ -1894,6 +2044,32 @@ def sync_secondary_smb_state():
         except OSError:
             pass
     return changed
+
+
+def _account_storage_dir(acc):
+    """副账号备份落盘目录（localRoot/accountFolder）；读不到时回退旧布局。"""
+    key = str(acc.get("accountKey") or "")
+    folder = str(acc.get("folder") or "")
+    if key:
+        cfg_path = os.path.join(VAR_DIR, "accounts", key[:8], "lyra-storage.json")
+        try:
+            cfg = json.load(open(cfg_path, encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = None
+        if isinstance(cfg, dict):
+            root = str(cfg.get("localRoot") or "").rstrip("/")
+            # accountFolder 为空字符串表示扁平布局；不能再用 `or folder`
+            # 回落到旧账号目录，否则会把旧目录当成当前数据目录。
+            if "accountFolder" in cfg:
+                af = str(cfg.get("accountFolder") or "").rstrip("/")
+            else:
+                af = str(folder or "").rstrip("/")
+            if root:
+                return os.path.join(root, af) if af else root
+    if folder:
+        return os.path.join(backup_info.user_container(
+            backup_info.get_scope() or paths.default_uid()), folder)
+    return ""
 
 
 def _reserved_kcp_ports():
@@ -1955,7 +2131,9 @@ def ensure_account_ports():
     return changed
 
 
-HYPER_CONTAINER = "/vol2/1000/hyper"
+# 旧代码把备份容器写死成 /vol2/1000/hyper；现在按 share/backup/<uid> 派生。
+# 保留常量名给旧调用点，但值随 SHARE_ROOT / MH_DEFAULT_UID 变化。
+HYPER_CONTAINER = backup_info.user_container(paths.default_uid())
 
 
 def storage_account_folder():
@@ -2116,7 +2294,15 @@ def migrate_account_data(uid):
     同卷是 rename，秒级；跨卷才会真搬。目标已有数据时拒绝，避免覆盖。
     迁移完由调用方再跑 sync_storage_to_identity() 让配置跟上。
     """
-    target_root = users_map.data_root(uid)
+    # 备份根以该用户的备份设置为准；users_map.data_root() 只是文件管理列表
+    # 的第一项，副账号可能把它设成下载目录，不能拿来当备份根。
+    try:
+        import user_settings
+        target_root = str(user_settings.backup_root(uid) or "").rstrip("/")
+    except Exception:
+        target_root = ""
+    if not target_root:
+        target_root = users_map.data_root(uid)
     if not target_root:
         return False, "该用户还没配数据根"
     try:
@@ -2192,19 +2378,35 @@ def sync_storage_to_identity(force_write=False):
         return False, "身份目录 account_uid 不合法"
     key = _backup_account_key(ident_uid)
     folder = _account_folder_name(ident_uid, key)
-    # 多用户改造：该小米账号一旦绑定了 fnOS 用户、且管理员给它配了数据根，
+    # 多用户改造：该小米账号一旦绑定了 fnOS 用户、且管理员给它配了备份根，
     # 就走「每用户一个根、去掉账号层」的布局（DFS 根 /XiaomiStorage/backups，
-    # 落盘 <数据根>/device/）。没配数据根时保持原来的账号目录布局，升级零影响。
+    # 落盘 <备份根>/device/）。没配备份根时保持原来的账号目录布局，升级零影响。
     hit = users_map.find_by_xiaomi(key)
-    root = users_map.data_root(hit["uid"]) if hit else ""
+    root = ""
+    if hit:
+        try:
+            import user_settings
+            root = str(user_settings.backup_root(hit["uid"]) or "").rstrip("/")
+        except Exception:
+            root = ""
+        if not root:
+            root = users_map.data_root(hit["uid"])
     smb_cfg = users_map.smb(hit["uid"]) if hit else None
-    target_root = root or HYPER_CONTAINER
-    target_folder = "" if root else folder
     path = os.path.join(VAR_DIR, "lyra-storage.json")
     try:
         data = json.load(open(path, encoding="utf-8"))
     except (OSError, ValueError):
         return False, "缺少 lyra-storage.json，请先完成小米账号登录"
+    existing_root = str(data.get("localRoot") or "").strip().rstrip("/")
+    if root:
+        target_root = root
+    elif (existing_root and os.path.isdir(existing_root)
+          and (not hit or backup_info._owned_by(existing_root, hit["uid"]))):
+        # 升级兼容：已有 localRoot 仍可用就保留，不把老用户的数据切走。
+        target_root = existing_root
+    else:
+        target_root = backup_info.user_container(hit["uid"] if hit else "")
+    target_folder = "" if root else folder
     want_user = (smb_cfg or {}).get("user") or data.get("user")
     want_pass = (smb_cfg or {}).get("password") or ""
     want_profile = ""
@@ -2228,7 +2430,7 @@ def sync_storage_to_identity(force_write=False):
         os.makedirs(os.path.join(target_root, target_folder, "device") if target_folder
                     else os.path.join(target_root, "device"), exist_ok=True)
     except OSError as e:
-        return False, "建账号目录失败：%s" % e
+        return False, "建备份目录失败：%s" % e
     data["accountKey"] = key
     data["accountFolder"] = target_folder
     data["localRoot"] = target_root
@@ -2252,7 +2454,7 @@ def sync_storage_to_identity(force_write=False):
         return False, "写入存储配置失败：%s" % e
     _relink_projection()
     _notify_runtime({"action": "reload-storage"})
-    return True, folder
+    return True, ""
 
 
 def _ensure_storage_config(uid, xuid):
@@ -2269,14 +2471,16 @@ def _ensure_storage_config(uid, xuid):
     if os.path.isfile(path) or not xuid:
         return True, ""
     uid = str(uid or "")
-    root = users_map.data_root(uid)
+    try:
+        import user_settings
+        root = str(user_settings.backup_root(uid) or "").rstrip("/")
+    except Exception:
+        root = ""
     if not root:
-        for item in (os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or "").split(os.pathsep):
-            if item.strip() and os.path.isdir(item.strip()):
-                root = item.strip()
-                break
+        root = users_map.data_root(uid)
     if not root:
-        root = HYPER_CONTAINER
+        # 新安装默认落在应用 share 下；系统授权目录只用于文件管理投影，不再当备份根。
+        root = backup_info.user_container(uid)
     try:
         os.makedirs(root, exist_ok=True)
     except OSError:
@@ -2869,25 +3073,13 @@ def save_backup_root(new_path, uid=None):
     try:
         with open(cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
-        # 备份根是公共容器（所有小米账号共用），账号层由 accountFolder 表达。
-        # 旧实现按「扫到第一个含 device 的目录」推账号层：多账号并存时会误选旧账号，
-        # 并把 localRoot 写成账号目录本身 → ManagedStorage 拼出 <容器>/<账号>/<账号>
-        # 的嵌套空目录，DFS 根看着对、物理路径却是空的，手机打开什么都看不到。
-        # 改为按身份精确算，localRoot 永远留容器。
-        folder = storage_account_folder()
-        if not folder:
-            uid_file = os.path.join(VAR_DIR, "lyra-identity", "account-uid.json")
-            uid = ""
-            if os.path.isfile(uid_file):
-                uid = str(json.load(open(uid_file, encoding="utf-8")).get("account_uid") or "")
-            if uid.isdigit():
-                folder = _account_folder_name(uid, _backup_account_key(uid))
-        if folder:
-            try:
-                os.makedirs(os.path.join(new_path, folder, "device"), exist_ok=True)
-            except OSError:
-                pass
-            cfg["accountFolder"] = folder
+        # 当前多用户布局：每个 fnOS 用户一个备份根，数据直接在 <根>/device。
+        # 不再生成「小米账号-…」账号层，也不把账号目录写回配置。
+        try:
+            os.makedirs(os.path.join(new_path, "device"), exist_ok=True)
+        except OSError:
+            pass
+        cfg["accountFolder"] = ""
         cfg["localRoot"] = new_path
         cfg["directory"] = "backups"   # 虚拟 DFS 前缀，手机侧路径不变
         tmp = cfg_path + ".tmp"
@@ -2899,14 +3091,14 @@ def save_backup_root(new_path, uid=None):
         return False, "写入存储配置失败：%s" % e
     _relink_projection()
     _notify_runtime({"action": "reload-storage"})
-    return True, "已保存；备份根切到 %s（账号目录自动匹配，重启应用后 SMB 共享生效）" % new_path
+    return True, "已保存；备份根切到 %s（数据落盘 <根>/device，重启应用后 SMB 共享生效）" % new_path
 
 
 # ── 多用户互传接收目录（2026-12-27）─────────────────────────────────────
 # 一个 fnOS 用户绑一个小米账号；HC 按小米账号分目录落盘，Web 按 fnOS 用户读。
 # 两边用同一份「fnOS 用户 → 小米账号 → 目录」的表，由 push_receive_dirs() 下发。
 def receive_dir_for(uid):
-    """该 fnOS 用户的互传接收目录：自己设过就用它，否则默认 /vol<N>/<uid>/download。"""
+    """该 fnOS 用户的互传接收目录：自己设过就用它，否则默认 share/share/<uid>。"""
     uid = str(uid or "")
     if not uid:
         return RECEIVE_DIR
@@ -2917,7 +3109,12 @@ def receive_dir_for(uid):
         val = ""
     if val.startswith("/"):
         return val.rstrip("/") or val
-    return backup_info.user_receive_dir(uid)
+    default = backup_info.user_receive_dir(uid)
+    try:
+        os.makedirs(default, exist_ok=True)
+    except OSError:
+        pass
+    return default
 
 
 def _hc_account_map():
@@ -2975,13 +3172,86 @@ def _receive_dirs_sync_loop():
         time.sleep(300)
 
 
-def save_receive_dir(new_dir, uid=None):
-    """更新 RECEIVE_DIR 并热更新 HC；不重启 Web（否则会掐断当前请求）。
+def _set_global_receive_dir(new_dir):
+    """把全局 RECEIVE_DIR 落盘到 $VAR/env 并热更新 HC 的回落目录。
 
-    接收目录本批仍是全局单值（互传归管理员）；保存后默认追加进当前用户的
-    文件管理列表，方便在「文件管理」页看到它（口径见 README P0 #3）。
+    HC 的 SessionConfig::receive_dir_for() 在 receive_dirs 表里查不到对端小米账号时
+    回落到 download_dir（即这里的 fileTransferSaveDirectory）。「任何人的」模式下
+    未绑定账号就落这个目录，所以它必须与管理员（1000）配置的接收目录保持一致。
     """
     global RECEIVE_DIR
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        lines = []
+        if os.path.isfile(ENV_FILE):
+            with open(ENV_FILE, "r", encoding="utf-8") as f:
+                lines = [ln for ln in f if not ln.startswith("RECEIVE_DIR=")]
+        tmp = "%s.tmp.%d" % (ENV_FILE, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+            f.write("RECEIVE_DIR=%s\n" % new_dir)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ENV_FILE)
+    except Exception as e:
+        err = "写入 %s 失败：%s" % (ENV_FILE, e)
+        write_user_error(err)
+        return False, err
+    RECEIVE_DIR = new_dir
+    # HC 支持热更新；Web 自身继续用当前进程，不重启，避免请求被自己掐断。
+    res = HC.call("interconnect.setFeatureSetting", {
+        "key": "fileTransferSaveDirectory", "value": new_dir}, timeout=8)
+    if res.get("_error"):
+        # 热更新失败不算保存失败：env 已落盘，下次 HC 启动会按新目录初始化。
+        write_user_error("接收目录已保存，但 HC 热更新失败：%s" % res.get("_error"))
+    return True, ""
+
+
+def _bootstrap_receive_dir():
+    """启动兜底：env 缺 RECEIVE_DIR 时从管理员(1000)的 receiveDir 补全局。
+
+    1.4.1 时代保存接收目录只写 user_settings 不写 env，升级后全局 RECEIVE_DIR 仍空，
+    导致「任何人的」模式下未绑定小米账号回落到 HC 默认目录而非管理员目录。
+    这里只补全局 + 落盘 env，不调 HC：HC 连接时 _connect() 会按 RECEIVE_DIR 自动下发
+    fileTransferSaveDirectory，无需在此等待连接。
+    """
+    global RECEIVE_DIR
+    if RECEIVE_DIR:
+        return
+    try:
+        import user_settings
+        admin_dir = (user_settings.get("1000", "receiveDir") or "").strip()
+    except Exception:
+        admin_dir = ""
+    if not admin_dir:
+        return
+    try:
+        os.makedirs(VAR_DIR, exist_ok=True)
+        lines = []
+        if os.path.isfile(ENV_FILE):
+            with open(ENV_FILE, "r", encoding="utf-8") as f:
+                lines = [ln for ln in f if not ln.startswith("RECEIVE_DIR=")]
+        tmp = "%s.tmp.%d" % (ENV_FILE, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+            f.write("RECEIVE_DIR=%s\n" % admin_dir)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ENV_FILE)
+        RECEIVE_DIR = admin_dir
+        app_log("info", "启动兜底：RECEIVE_DIR 未配置，从管理员(1000)接收目录补全局=%s" % admin_dir)
+    except Exception as e:
+        write_user_error("启动兜底 RECEIVE_DIR 失败：%s" % e)
+
+
+def save_receive_dir(new_dir, uid=None):
+    """更新接收目录并热更新 HC；不重启 Web（否则会掐断当前请求）。
+
+    普通用户按 fnOS 用户各存一份；管理员（1000）保存时额外同步全局 RECEIVE_DIR，
+    作为「任何人的」模式下未绑定小米账号的回落目录。
+    """
     new_dir = (new_dir or "").strip()
     if not new_dir.startswith("/") or not re.match(r"^/\S+$", new_dir):
         return False, "接收目录必须是绝对路径"
@@ -3010,38 +3280,16 @@ def save_receive_dir(new_dir, uid=None):
             users_map.add_folder(uid, new_dir)
         except Exception:
             pass
+        # 管理员 1000 的目录同时是未绑定账号的回落目录，必须同步给 HC。
+        if str(uid) == "1000":
+            ok, err = _set_global_receive_dir(new_dir)
+            if not ok:
+                return False, err
         push_receive_dirs()
         return True, ""
-    try:
-        os.makedirs(VAR_DIR, exist_ok=True)
-        lines = []
-        if os.path.isfile(ENV_FILE):
-            with open(ENV_FILE, "r", encoding="utf-8") as f:
-                lines = [ln for ln in f if not ln.startswith("RECEIVE_DIR=")]
-        tmp = "%s.tmp.%d" % (ENV_FILE, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-            f.write("RECEIVE_DIR=%s\n" % new_dir)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, ENV_FILE)
-    except Exception as e:
-        err = "写入 %s 失败：%s" % (ENV_FILE, e)
-        write_user_error(err)
+    ok, err = _set_global_receive_dir(new_dir)
+    if not ok:
         return False, err
-    RECEIVE_DIR = new_dir
-    # HC 支持热更新；Web 自身继续用当前进程，不重启，避免请求被自己掐断。
-    res = HC.call("interconnect.setFeatureSetting", {
-        "key": "fileTransferSaveDirectory", "value": new_dir}, timeout=8)
-    if res.get("_error"):
-        # 热更新失败不算保存失败：env 已落盘，下次 HC 启动会按新目录初始化。
-        write_user_error("接收目录已保存，但 HC 热更新失败：%s" % res.get("_error"))
-    if uid:
-        try:
-            users_map.add_folder(uid, new_dir)
-        except Exception:
-            pass
     return True, ""
 
 
@@ -3085,6 +3333,9 @@ def save_account_scope(allow):
 
 
 def restart_mixplay():
+    # 妙播已关闭时不拉起子服务，也不算重启失败；调用方按开关决定文案。
+    if not read_mixplay_enabled():
+        return True, ""
     main = cmd_main_path()
     try:
         r = subprocess.run([main, "mixplay-restart"], capture_output=True,
@@ -3095,6 +3346,28 @@ def restart_mixplay():
         return False, err
     if r.returncode != 0:
         err = "妙播 重启失败（%s）：%s" % (r.returncode, (r.stderr or r.stdout or "").strip()[-300:])
+        write_user_error(err)
+        return False, err
+    return True, ""
+
+
+def restart_broadcast():
+    """重启文件共享侧的 mDNS 广播进程；KCP/SMB/妙播不受影响。"""
+    script = os.path.join(APP_DIR, "tools", "lyra-broadcast.sh")
+    if not os.path.isfile(script):
+        err = "缺少广播控制脚本：%s" % script
+        write_user_error(err)
+        return False, err
+    try:
+        r = subprocess.run(["bash", script, "restart"], capture_output=True,
+                           text=True, timeout=60, check=False)
+    except Exception as e:
+        err = "调用广播服务重启失败：%s" % e
+        write_user_error(err)
+        return False, err
+    if r.returncode != 0:
+        err = "广播服务重启失败（%s）：%s" % (
+            r.returncode, (r.stderr or r.stdout or "").strip()[-300:])
         write_user_error(err)
         return False, err
     return True, ""
@@ -4161,6 +4434,81 @@ def service_status():
     }
 
 
+def _mdns_process_running():
+    """主 mDNS 广播进程是否在跑（只认 PID 文件 + /proc 命令行，不猜）。"""
+    try:
+        with open(os.path.join(VAR_DIR, "lyra-mdns.pid"), encoding="utf-8") as f:
+            pid = int((f.read() or "0").strip() or 0)
+        if pid <= 0:
+            return False
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+        return "mdns_advertiser.py" in cmd
+    except (OSError, ValueError):
+        return False
+
+
+def mdns_discovery_diagnostics():
+    """从 lyra-mdns.log 汇总发现/协助广播的最近状态，供设置页只读诊断卡片。"""
+    events = []
+    raw = ""
+    # 正常运行写 MH_LOG_DIR（默认 VAR_DIR/logs）；独立启动脚本可能落 VAR_DIR 根，两处都找。
+    for log_path in (os.path.join(LOGS_DIR, "lyra-mdns.log"),
+                     os.path.join(VAR_DIR, "lyra-mdns.log")):
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 256 * 1024))
+                raw = f.read().decode("utf-8", "replace")
+            break
+        except OSError:
+            continue
+    for line in raw.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("event"), str):
+            events.append(obj)
+    last = {}
+    for ev in events:
+        last[ev["event"]] = ev
+    peers = {}
+    recent = []
+    for ev in events:
+        name = ev["event"]
+        if name == "assist_peer_verified":
+            key = ev.get("host") or ev.get("source") or ""
+            peers[key] = {
+                "host": ev.get("host") or "",
+                "source": ev.get("source") or "",
+                "time": ev.get("time_unix") or 0,
+            }
+        if name in ("assist_peer_unreachable", "assist_rejected", "assist_send_failed",
+                    "assist_announce_rejected", "mdns_directed_failed"):
+            recent.append({k: ev.get(k) for k in
+                           ("time_unix", "event", "host", "source", "target", "type", "error")
+                           if ev.get(k) is not None})
+    assist_targets = load_assist_targets()
+    proxy = load_proxy_settings()
+    return {
+        "running": _mdns_process_running(),
+        "log_available": bool(raw),
+        "assist": {
+            "enabled": load_assist_broadcast(),
+            "targets": len(assist_targets),
+            "peer_count": len(peers),
+            "peers": list(peers.values())[-10:],
+        },
+        "assist_reach_port": proxy.get("assistReachPort") or 1445,
+        "last_started": last.get("mdns_started"),
+        "last_announced": last.get("mdns_announced"),
+        "last_assist_updated": last.get("mdns_assist_updated"),
+        "recent_events": recent[-10:],
+    }
+
+
 def camera_status_summary(uid):
     """顶部状态条用：监控是否开着、go2rtc 是否在跑、有几个镜头在录。"""
     try:
@@ -4454,8 +4802,7 @@ def _probe_stream_tracks(src, timeout=12):
     go2rtc = ""
     for cand in (os.path.join(APP_DIR, "bin", "go2rtc"),
                  os.path.join(os.environ.get("TRIM_APPDEST", ""), "bin", "go2rtc"),
-                 os.path.join(app_root, "bin", "go2rtc"),
-                 "/vol1/@appcenter/mike-hyper/bin/go2rtc"):
+                 os.path.join(app_root, "bin", "go2rtc")):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             go2rtc = cand
             break
@@ -5028,6 +5375,9 @@ class Handler(BaseHTTPRequestHandler):
             day = (q.get("date") or [""])[0]
             items = camera_store.list_recordings(uid, cam, day)
             return self._json({"ok": True, "items": items})
+        if p == "/api/camera/usage":
+            uid = self._camera_scope_uid()
+            return self._json({"ok": True, **camera_store.recording_usage(uid)})
         if p == "/api/my-smb":
             uid = str(self.gw.get("uid") or "")
             if not uid:
@@ -5159,6 +5509,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._is_owner():
                 data["remote"] = dict(data["remote"], accounts=[])
             return self._json(data)
+        if p == "/api/diagnostics/discovery":
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可查看发现诊断"}, 403)
+            return self._json({"ok": True, **mdns_discovery_diagnostics()})
         if p == "/api/devices":
             res = HC.call("interconnect.listDevices", {}, timeout=10)
             devices = res.get("devices") if isinstance(res.get("devices"), list) else HC.devices_cache
@@ -5309,9 +5663,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "delete_mode": delete_mode(self._scope_uid()),
                                "modes": list(DELETE_MODES), "labels": DELETE_MODE_LABELS})
         if p == BROADCAST_TARGETS_SETTING:
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可查看定向发现设置"}, 403)
             return self._json({"ok": True, "targets": load_broadcast_targets(),
+                               "targetedDiscovery": load_targeted_discovery(),
                                "assist": load_assist_broadcast(),
+                               "assistTargets": load_assist_targets(),
                                "max": MAX_BROADCAST_TARGETS})
+        if p == LYRA_PROXY_SETTING:
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可查看代理设置"}, 403)
+            return self._json({"ok": True, "settings": load_proxy_settings()})
         if p == "/api/settings/logging":
             level, days = load_logging_config(self._scope_uid())
             return self._json({"ok": True, "level": level, "keep_days": days,
@@ -5481,7 +5843,9 @@ class Handler(BaseHTTPRequestHandler):
                           # 迁移旧备份路径：只作用于该 fnOS 用户自己的容器
                           "/api/backup/migrate",
                           # 互传接收目录：普通用户改自己那份（后端校验只能选自己空间里的目录）
-                          "/api/settings/receive-dir")
+                          "/api/settings/receive-dir",
+                          # 设备备份数据删除：只作用于自己容器里的设备目录
+                          "/api/backup/device/delete")
 
     # 设备级 / 全局配置的写操作不在上面的白名单里 → 只有管理员能改（2026-12-27 口径统一：
     # 「管理员」就是 fnOS 管理员，不再区分 uid 1000）。数据类操作按 _scope_uid 隔离在自己容器里。
@@ -5524,6 +5888,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(backup_info.trash_batch(
                 str(data.get("name") or ""), str(data.get("batch") or ""),
                 str(data.get("account") or "")))
+        if p == "/api/backup/device/delete":
+            data = self._body_json()
+            return self._json(backup_info.delete_device(
+                str(data.get("name") or ""), str(data.get("account") or ""),
+                data.get("confirm") is True))
         if p == "/api/backup/restore":
             data = self._body_json()
             return self._json(backup_info.restore_trash(
@@ -5540,6 +5909,19 @@ class Handler(BaseHTTPRequestHandler):
             if not camera_store.valid_root(root):
                 return self._json({"ok": False,
                                    "error": "存储根目录要填绝对路径（以 / 开头），不能含 ..、空段、反斜杠、盘符或编码空字符"}, 400)
+            if not os.path.isdir(root):
+                # 默认根（应用 share 下的 camera/<uid>）可能还没建，保存时自动创建；
+                # 用户手填的其他不存在目录仍拒绝，避免静默落到错误位置。
+                if root.rstrip("/") == camera_store.default_storage_root(uid).rstrip("/"):
+                    try:
+                        os.makedirs(root, exist_ok=True)
+                    except OSError as exc:
+                        return self._json({"ok": False,
+                                           "error": "无法创建默认存储根目录：%s" % exc}, 400)
+                else:
+                    return self._json({"ok": False, "error": "存储根目录不存在：%s" % root}, 400)
+            if not os.access(root, os.W_OK):
+                return self._json({"ok": False, "error": "存储根目录不可写：%s" % root}, 400)
             state = camera_store.load(uid)
             state["storageRoot"] = root
             camera_store.save(uid, state)
@@ -5862,15 +6244,15 @@ class Handler(BaseHTTPRequestHandler):
                                             skip_validate=cur)
             if not ok:
                 return self._json({"ok": False, "error": err}, 400)
+            ok, err = save_mixplay_enabled(enabled)
+            if not ok:
+                return self._json({"ok": False, "error": err}, 500)
             if enabled:
                 ok, err = restart_mixplay()
                 msg = "声卡已保存，妙播 子服务已重启"
             else:
                 ok, err = stop_mixplay()
                 msg = "妙播 接收端已停用"
-            if not ok:
-                return self._json({"ok": False, "error": err}, 500)
-            ok, err = save_mixplay_enabled(enabled)
             if not ok:
                 return self._json({"ok": False, "error": err}, 500)
             return self._json({"ok": True, "devices": devices, "enabled": enabled,
@@ -5893,11 +6275,14 @@ class Handler(BaseHTTPRequestHandler):
             if not ok:
                 return self._json({"ok": False, "error": warning}, 400)
             if added:
-                rok, rerr = restart_mixplay()
-                if not rok:
-                    return self._json({"ok": False, "added": added,
-                                       "error": "已同步音箱，但 妙播 重启失败：%s" % rerr}, 500)
-                msg = "已同步 %d 台新音箱，妙播 已重启" % len(added)
+                if read_mixplay_enabled():
+                    rok, rerr = restart_mixplay()
+                    if not rok:
+                        return self._json({"ok": False, "added": added,
+                                           "error": "已同步音箱，但 妙播 重启失败：%s" % rerr}, 500)
+                    msg = "已同步 %d 台新音箱，妙播 已重启" % len(added)
+                else:
+                    msg = "已同步 %d 台新音箱（妙播已关闭，未重启）" % len(added)
             else:
                 msg = "已是最新，没有新音箱"
             return self._json({"ok": True, "added": added, "message": msg})
@@ -5908,21 +6293,38 @@ class Handler(BaseHTTPRequestHandler):
             ok, err = save_device_name(name)
             if not ok:
                 return self._json({"ok": False, "error": err}, 400)
-            ok, err = restart_mixplay()
-            if not ok:
-                return self._json({"ok": False, "error": err}, 500)
-            return self._json({"ok": True, "name": name, "message": "妙播 名称已保存并重启生效"})
+            if read_mixplay_enabled():
+                ok, err = restart_mixplay()
+                if not ok:
+                    return self._json({"ok": False, "error": err}, 500)
+                msg = "妙播 名称已保存并重启生效"
+            else:
+                msg = "妙播 名称已保存（妙播已关闭，未重启）"
+            return self._json({"ok": True, "name": name, "message": msg})
         if p == "/api/device-name":
             data = self._body_json()
             name = str(data.get("name") or "").strip()
             ok, err = save_device_name(name)
             if not ok:
                 return self._json({"ok": False, "error": err}, 400)
-            ok, err = restart_mixplay()
+            restarted = []
+            ok, err = restart_broadcast()
             if not ok:
                 return self._json({"ok": False, "error": err, "name": name}, 500)
+            restarted.append("广播服务")
+            if read_mixplay_enabled():
+                ok, err = restart_mixplay()
+                if not ok:
+                    return self._json({"ok": False, "error": err, "name": name,
+                                       "restarted": restarted}, 500)
+                restarted.append("妙播")
+            msg = "广播名称已保存，广播服务已重启"
+            if "妙播" in restarted:
+                msg += "，妙播已同步重启"
+            elif not read_mixplay_enabled():
+                msg += "（妙播已关闭）"
             return self._json({"ok": True, "name": name,
-                               "message": "广播名称已保存，妙播已重启生效"})
+                               "restarted": restarted, "message": msg})
         if p == "/api/account/qr":
             try:
                 sid, s = account_start(self._scope_uid())
@@ -6116,23 +6518,64 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "仅管理员可修改定向发现"}, 403)
             data = self._body_json()
             targets = load_broadcast_targets()
+            targeted = load_targeted_discovery()
+            assist_targets = load_assist_targets()
             if "targets" in data:
                 targets, err = normalize_broadcast_targets(data.get("targets"))
                 if err:
                     return self._json({"ok": False, "error": err}, 400)
+            if "assistTargets" in data:
+                assist_targets, err = normalize_broadcast_targets(
+                    data.get("assistTargets"), label=" NAS 对端")
+                if err:
+                    return self._json({"ok": False, "error": err}, 400)
             if "assist" in data and not isinstance(data.get("assist"), bool):
                 return self._json({"ok": False, "error": "协助广播开关必须是布尔值"}, 400)
+            if ("targetedDiscovery" in data
+                    and not isinstance(data.get("targetedDiscovery"), bool)):
+                return self._json({"ok": False, "error": "定向发现开关必须是布尔值"}, 400)
             try:
                 if "targets" in data:
                     save_lyra_setting("broadcastTargets", targets)
+                if "targetedDiscovery" in data:
+                    save_lyra_setting("targetedDiscovery",
+                                      bool(data.get("targetedDiscovery")))
+                if "assistTargets" in data:
+                    save_lyra_setting("assistTargets", assist_targets)
                 if "assist" in data:
                     save_lyra_setting("assistBroadcast", bool(data.get("assist")))
             except Exception as exc:
                 return self._json({"ok": False, "error": "写入设置失败：%s" % exc}, 500)
+            targeted = load_targeted_discovery()
+            assist = load_assist_broadcast()
+            warning = ""
+            if targeted and not targets:
+                warning = "定向发现已开启，但还没有填写目标 IP，不会发送额外公告。"
+            if assist and not assist_targets:
+                msg = "协助广播已开启，但还没有填写 NAS 对端 IP，不会探测或中继。"
+                warning = (warning + " " + msg) if warning else msg
             return self._json({"ok": True, "targets": targets,
-                               "assist": load_assist_broadcast(),
-                               "message": "已保存定向发现（%d 个目标，协助广播%s）"
-                                          % (len(targets), "已开启" if load_assist_broadcast() else "已关闭")})
+                               "targetedDiscovery": targeted,
+                               "assist": assist,
+                               "assistTargets": assist_targets,
+                               "warning": warning,
+                               "message": "已保存定向发现（手机目标 %d 个，定向发现%s，NAS 对端 %d 个，协助广播%s）"
+                                          % (len(targets), "已开启" if targeted else "已关闭",
+                                             len(assist_targets),
+                                             "已开启" if assist else "已关闭")})
+        if p == LYRA_PROXY_SETTING:
+            if not self._is_owner():
+                return self._json({"ok": False, "error": "仅管理员可修改代理设置"}, 403)
+            data = self._body_json()
+            updates, err = normalize_proxy_settings(data)
+            if err:
+                return self._json({"ok": False, "error": err}, 400)
+            try:
+                save_lyra_settings(updates)
+            except Exception as exc:
+                return self._json({"ok": False, "error": "写入设置失败：%s" % exc}, 500)
+            return self._json({"ok": True, "settings": load_proxy_settings(),
+                               "message": "代理设置已保存"})
         if p == ACCOUNT_SCOPE_SETTING:
             data = self._body_json()
             ok, err = save_account_scope(str(data.get("account_scope") or ""))
@@ -6147,6 +6590,9 @@ class Handler(BaseHTTPRequestHandler):
             tag = str(data.get("tag") or "")[:40]
             msg = " ".join(str(data.get("msg") or "").split())[:600]
             extra = " ".join(str(data.get("extra") or "").split())[:300]
+            web_diag_log("client", tag=tag, msg=_redact_text(msg), extra=_redact_text(extra),
+                         uid=self.gw.get("uid") or "", user=self.gw.get("name") or "",
+                         admin=bool(self.gw.get("admin")))
             app_log("warn", "客户端报错[%s] uid=%s user=%s admin=%s: %s%s"
                     % (tag, self.gw.get("uid") or "-", self.gw.get("name") or "-",
                        bool(self.gw.get("admin")), msg,
@@ -6242,11 +6688,36 @@ class GatewayProxyHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         app_log("debug", "gateway: " + fmt % args)
 
+    def _diag_request(self, status, started=None, **extra):
+        try:
+            path, query_keys, has_token = _diag_url(self.path)
+            uid = str(self.headers.get("X-Trim-Userid") or "")
+            user = str(self.headers.get("X-Trim-Username") or "")
+            admin = str(self.headers.get("X-Trim-Isadmin") or "").lower() == "true"
+            fields = {
+                "method": self.command,
+                "path": path,
+                "query_keys": query_keys,
+                "has_token": has_token,
+                "uid": uid,
+                "user": user,
+                "admin": admin,
+                "status": status,
+                "ms": int((time.monotonic() - started) * 1000) if started is not None else None,
+                "ua": str(self.headers.get("User-Agent") or "")[:180],
+            }
+            fields.update(extra)
+            web_diag_log("gateway", **fields)
+        except Exception:
+            pass
+
     def _proxy(self):
+        started = time.monotonic()
         # 身份头只认网关（root）注入的。本机其它用户连 app.sock 直接拒绝，不能只删头再转发：
         # 转发连接来自本进程（uid 887），18081 会把它当可信运维通道（owner + 默认 uid 1000），
         # 等于本地用户绕过权限（2026-12-28 修 P1#5）。
         if not _trusted_peer(self.connection):
+            self._diag_request(403, started, error="untrusted_peer")
             body = '{"ok": false, "error": "仅统一网关可访问"}'.encode("utf-8")
             self.send_response(403)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -6256,23 +6727,29 @@ class GatewayProxyHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(body)
             return
-        raw_path = self.path or "/"
+        full_path = self.path or "/"
+        raw_path = full_path.split("?", 1)[0]
         prefix = "/app/mike-hyper"
         # WebSocket 不能在 http.client 里转发：升级后改走原始 socket 隧道。
         if (self.headers.get("Upgrade") or "").strip().lower() == "websocket":
-            rest = raw_path[len(prefix):] if raw_path.startswith(prefix) else raw_path
+            rest = full_path[len(prefix):] if full_path.startswith(prefix) else full_path
             if not rest.startswith("/"):
                 rest = "/" + rest
+            self._diag_request(101, started, upgrade="websocket")
             return _tunnel_websocket(self, PORT, rest)
         # 网关入口不带尾斜杠时，相对资源会被解析到 /app/style.css；301 到带斜杠路径。
+        # 必须保留 query（app center 的 token 就在 query 里），否则跳转后会被判 invalid token。
         if raw_path == prefix:
+            suffix = full_path[len(raw_path):]
+            self._diag_request(301, started, location_path=prefix + "/",
+                               location_has_token=bool(suffix))
             self.send_response(301)
-            self.send_header("Location", prefix + "/")
+            self.send_header("Location", prefix + "/" + suffix)
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "close")
             self.end_headers()
             return
-        path = raw_path[len(prefix):] if raw_path.startswith(prefix) else raw_path
+        path = full_path[len(prefix):] if full_path.startswith(prefix) else full_path
         if not path.startswith("/"):
             path = "/" + path
         length = int(self.headers.get("Content-Length") or 0)
@@ -6300,9 +6777,11 @@ class GatewayProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
             self.end_headers()
+            self._diag_request(resp.status, started, upstream_bytes=len(data))
             if self.command != "HEAD":
                 self.wfile.write(data)
         except Exception as exc:
+            self._diag_request(502, started, error=type(exc).__name__)
             try:
                 self.send_error(502, "gateway proxy failed: %s" % type(exc).__name__)
             except Exception:
@@ -6362,6 +6841,11 @@ def main():
     # 多用户（2026-12-27）：启动后把「fnOS 用户 → 小米账号 → 接收目录」整表下发给 HC，
     # 之后每 5 分钟对账一次（HC 重启也不会丢）。
     threading.Thread(target=_receive_dirs_sync_loop, name="receive-dirs", daemon=True).start()
+    # 启动兜底：env 缺 RECEIVE_DIR 时从管理员(1000)的 receiveDir 补全局（1.4.1 迁移缺口）
+    try:
+        _bootstrap_receive_dir()
+    except Exception:
+        pass
     app_log("info", "启动：日志等级=%s 保留=%d 天" % (LOG_STATE["level"], LOG_STATE["keep_days"]))
     ensure_default_mixplay_name()
     start_speaker_stream()

@@ -6,12 +6,9 @@ set -u
 
 APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/mike-hyper}"
 VAR_DIR="${TRIM_PKGVAR:-/var/apps/mike-hyper/var}"
-# 日志统一落 $VAR/logs（2026-12-27）：以前 hc.log / mixplay-core.log / lyra-*.log
-# 平铺在 $VAR 根目录，跟配置混在一起。子服务通过 MH_LOG_DIR 继承同一个目录。
-LOGS_DIR="${MH_LOG_DIR:-${VAR_DIR}/logs}"
-export MH_LOG_DIR="$LOGS_DIR"
 ENV_FILE="${VAR_DIR}/env"
-LOG_FILE="${VAR_DIR}/app.log"
+# share 解析完成前不落任何日志；解析后切到 $SHARE_ROOT/log/app.log。
+LOG_FILE="/dev/null"
 die() {
   echo "FATAL: $1" >&2
   [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "FATAL: $1" > "${TRIM_TEMP_LOGFILE}"
@@ -69,15 +66,21 @@ APP_VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*//p' "$(dirname "${_SE
 
 SHARE_ROOT="$(resolve_share_root "mike-hyper" "mike-hyper" "${TRIM_DATA_SHARE_PATHS:-}")" \
   || die "找不到 data-share 目录，请检查 config/resource 的 data-share 声明"
+export SHARE_ROOT
 # 日志统一放应用 share 目录下的 log/
 LOG_DIR="${SHARE_ROOT}/log"
 mkdir -p "$LOG_DIR" 2>/dev/null || true
 LOG_FILE="${LOG_DIR}/app.log"
-export LOG_DIR LYRA_LOG_DIR="${LYRA_LOG_DIR:-$LOG_DIR}"
+# 运行日志统一放应用 share/log；私有身份/PID/配置仍留在 VAR_DIR。
+LOGS_DIR="${MH_LOG_DIR:-$LOG_DIR}"
+export LOG_DIR LYRA_LOG_DIR="${LYRA_LOG_DIR:-$LOG_DIR}" MH_LOG_DIR="$LOGS_DIR"
 DATA_DIR="${SHARE_ROOT}/data"
 # 允许用 MIXPLAY_DATA_DIR 指向等价的 mixplay 数据根（便于隔离验证）；默认仍是 share/mixplay。
 # 注意与 MIXPLAY_CONF_DIR 区分：后者是 console.py 用的 config 子目录。
 MIX_DIR="${MIXPLAY_DATA_DIR:-${SHARE_ROOT}/mixplay}"
+# 统一骨架：用户数据都从 share 根派生，按用途分目录。
+mkdir -p "$DATA_DIR" "$LOG_DIR" "$MIX_DIR/config" "$MIX_DIR/logs" "$MIX_DIR/run" \
+         "$SHARE_ROOT/share" "$SHARE_ROOT/backup" "$SHARE_ROOT/camera" 2>/dev/null || true
 # 默认接收目录为应用共享目录下的 share/；老配置仍以 env 里的 RECEIVE_DIR 为准。
 if [ -z "${RECEIVE_DIR}" ] && [ -d "${SHARE_ROOT}/share" ] && [ -w "${SHARE_ROOT}/share" ]; then
   RECEIVE_DIR="${SHARE_ROOT}/share"
@@ -499,6 +502,10 @@ case "${1:-}" in
   # 内部命令：只重启 MiPlay 子服务（声卡保存后生效），不动控制台与 HyperConnect。
   mixplay-restart)
     init_layout
+    if ! mixplay_service_enabled; then
+      log "MiPlay 广播开关已关闭，跳过重启"
+      exit 0
+    fi
     # 两种引擎都先停：旧引擎的 pid_alive 会让 start_mixplay_legacy 直接返回，
     # 不先停就会出现“保存声卡后没真正重启”的假成功。
     stop_pid "$PID_MPY_CORE" "miplay_core.cli"
