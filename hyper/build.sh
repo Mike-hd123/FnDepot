@@ -68,7 +68,9 @@ done
 scan_placeholders() {
   local hits sidecar_hits
   # 注意：这里不要在源码里写出连续的占位符字面量，否则用户全局替换时会连扫描规则一起改掉。
-  hits="$(grep -RInE '<[^>]{1,60}>' \
+  # 用 PCRE 后视断言排除 shell heredoc（<<'X' / <<EOF / <<"X" 的 `<` 前面紧跟 `<` 或内容含 `<`），
+  # 只留真正的模板占位符 <NAME>；否则 `cmd <<'PY' >/dev/null` 这类行会被误判为未替换占位符。
+  hits="$(grep -RInP '(?<!<)<[^<>]{1,60}>' \
             manifest cmd config ui wizard 2>/dev/null \
           | grep -vE ':[0-9]+:[[:space:]]*#' \
           | grep -vE '<(unset|nonexistent|stderr|stdout)>' || true)"
