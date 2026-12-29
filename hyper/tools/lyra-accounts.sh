@@ -37,13 +37,24 @@ fi
 # 缺失时按序号 base+index 兜底，保证 start/status 与云端记录一致。
 list_accounts() {
   [ -f "$ACCOUNTS_JSON" ] || return 0
-  "$PY_BIN" - "$ACCOUNTS_JSON" "$VAR_DIR/backup-accounts" "$KCP_PORT" <<'PY'
+  "$PY_BIN" - "$ACCOUNTS_JSON" "$VAR_DIR/backup-accounts" "$KCP_PORT" "${SETTINGS_FILE:-}" <<'PY'
 import json, os, sys
-cfg, sdir, base = sys.argv[1], sys.argv[2], int(sys.argv[3])
+cfg, sdir, base, settings_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 try:
     items = json.load(open(cfg, encoding='utf-8')).get('accounts') or []
 except Exception:
     items = []
+reserved = {base}
+try:
+    settings = (json.load(open(settings_path, encoding='utf-8')).get('settings') or {}
+                if settings_path else {})
+    if settings.get('proxyTargetHost'):
+        reserved.add(int(settings.get('proxyListenKcpPort') or 49521))
+        data_port = int(settings.get('proxyDataPort') or 49522)
+        data_range = int(settings.get('proxyDataPortRange') or 16)
+        reserved.update(range(data_port, data_port + max(0, data_range)))
+except Exception:
+    pass
 idx = 0
 for a in items:
     key = str(a.get('accountKey') or '')
@@ -60,8 +71,13 @@ for a in items:
         port = int(a.get('kcpPort') or 0)
     except (TypeError, ValueError):
         port = 0
-    if not 1024 < port < 65536:
-        port = base + idx
+    if not 1024 < port < 65536 or port in reserved:
+        port = base + 1
+        while port in reserved:
+            port += 1
+        reserved.add(port)
+    else:
+        reserved.add(port)
     print('|'.join((key, uid, folder, str(port))))
 PY
 }
@@ -81,17 +97,58 @@ prepare_account() {
       *) [ -e "$ident/$b" ] || ln -s "$f" "$ident/$b" ;;
     esac
   done
-  "$PY_BIN" - "$MAIN_STORAGE" "$dir/lyra-storage.json" "$folder" "$key" "$uid" <<'PY'
+  "$PY_BIN" - "$VAR_DIR" "$key" "$uid" > "$dir/.owner" <<'PY'
 import json, os, sys
-src, dst, folder, key, uid = sys.argv[1:6]
+root, key, xuid = sys.argv[1:4]
+fn_uid = smb_user = profile = container = ''
+try:
+    for name in sorted(os.listdir(os.path.join(root, 'users'))):
+        if not name.isdigit():
+            continue
+        path = os.path.join(root, 'users', name, 'profile.json')
+        try:
+            data = json.load(open(path, encoding='utf-8'))
+        except Exception:
+            continue
+        xi = data.get('xiaomi') if isinstance(data.get('xiaomi'), dict) else {}
+        if str(xi.get('accountKey') or '') != key and str(xi.get('userId') or '') != xuid:
+            continue
+        fn_uid = name
+        smb = data.get('smb') if isinstance(data.get('smb'), dict) else {}
+        smb_user = str(smb.get('user') or '')
+        profile = path
+        for vol in ('vol2', 'vol1', 'vol3', 'vol4'):
+            if os.path.isdir('/%s/%s' % (vol, name)):
+                container = '/%s/%s/hyper' % (vol, name)
+                break
+        break
+except Exception:
+    pass
+print('|'.join((fn_uid, smb_user, profile, container)))
+PY
+  IFS='|' read -r fn_uid smb_user profile container < "$dir/.owner"
+  rm -f "$dir/.owner"
+  "$PY_BIN" - "$MAIN_STORAGE" "$dir/lyra-storage.json" "$folder" "$key" "$uid" \
+    "$fn_uid" "$smb_user" "$profile" "$container" <<'PY'
+import json, os, sys
+src, dst, folder, key, uid, fn_uid, smb_user, profile, container = sys.argv[1:10]
 d = json.load(open(src, encoding='utf-8'))
 d['accountFolder'] = folder
 d['accountKey'] = key
-d['localRoot'] = '/vol2/1000/hyper'
 d['directory'] = 'backups'
 # 密码只留在 users/<uid>/profile.json；子账号配置只放指针，不复制密码。
 d.pop('password', None)
-d['smbProfile'] = os.path.join(os.path.dirname(os.path.dirname(dst)), 'users', uid, 'profile.json')
+if fn_uid and container and profile:
+    # 副账号绑定的是哪个 fnOS 用户，就落到那个用户的容器、用那个用户的 SMB 凭据；
+    # 不能沿用主账号的 /vol2/1000/hyper 与 users/1000/profile.json。
+    d['localRoot'] = container
+    d['smbProfile'] = profile
+    if smb_user:
+        d['user'] = smb_user
+else:
+    # 未绑定任何 fnOS 用户时保持旧行为（沿用主账号配置），避免把账号弄坏。
+    d.setdefault('localRoot', '/vol2/1000/hyper')
+    d['smbProfile'] = os.path.join(os.path.dirname(os.path.dirname(dst)), 'users', uid, 'profile.json')
 tmp = dst + '.tmp'
 with open(tmp, 'w', encoding='utf-8') as fh:
     json.dump(d, fh, ensure_ascii=False, indent=1)
@@ -110,9 +167,16 @@ start_one() {
   local ident="$dir/identity"
   prepare_account "$key" "$uid" "$folder"
   if ! alive "$dir/kcp.pid"; then
+    local inst_id
+    inst_id="$("$PY_BIN" - "$ident/device-hash.bin" "$uid" <<'PY'
+import hashlib, sys
+digest = open(sys.argv[1], 'rb').read()
+print(hashlib.sha256(digest + sys.argv[2].encode()).digest()[:4].hex().upper())
+PY
+)"
     nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/mdns_advertiser.py" \
       --host "$KCP_HOST" --identity "$ident" --kcp-port "$port" --duration 0 \
-      --assist-port 0 \
+      --assist-port 0 --instance-id "$inst_id" \
       --settings-file "${VAR_DIR}/lyra-settings.json" \
       >> "$dir/mdns.log" 2>&1 &
     echo $! > "$dir/mdns.pid"

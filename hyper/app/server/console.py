@@ -740,7 +740,11 @@ def account_kcp_port(account, index):
     if 1024 < port < 65536:
         return port
     base = int(os.environ.get("LYRA_KCP_PORT") or 49520)
-    return base + index
+    used = _reserved_kcp_ports()
+    cand = base + index
+    while cand in used:
+        cand += 1
+    return cand
 
 
 def account_identity_dir(key):
@@ -1892,6 +1896,28 @@ def sync_secondary_smb_state():
     return changed
 
 
+def _reserved_kcp_ports():
+    """主账号与同网段代理占用的 UDP 端口：副账号 KCP 端口必须避开。"""
+    base = int(os.environ.get("LYRA_KCP_PORT") or 49520)
+    used = {base}
+    try:
+        settings = load_lyra_settings().get("settings") or {}
+    except Exception:
+        settings = {}
+    if settings.get("proxyTargetHost"):
+        try:
+            used.add(int(settings.get("proxyListenKcpPort") or 49521))
+        except (TypeError, ValueError):
+            used.add(49521)
+        try:
+            data_port = int(settings.get("proxyDataPort") or 49522)
+            data_range = int(settings.get("proxyDataPortRange") or 16)
+            used.update(range(data_port, data_port + max(0, data_range)))
+        except (TypeError, ValueError):
+            pass
+    return used
+
+
 def ensure_account_ports():
     """给已启用同时在线的账号补齐 kcpPort（避开主端口与彼此冲突），返回是否有改动。
 
@@ -1900,7 +1926,7 @@ def ensure_account_ports():
     """
     items = load_backup_accounts()
     base = int(os.environ.get("LYRA_KCP_PORT") or 49520)
-    used = {base}
+    used = _reserved_kcp_ports()
     changed = False
     for acc in items:
         try:

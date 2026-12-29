@@ -102,19 +102,32 @@ pub(crate) struct PortBinding {
 
 impl PortBinding {
     pub fn from_user_info(user: &[u8]) -> anyhow::Result<Self> {
-        anyhow::ensure!(user.len() <= 4096, "Oversized bulk user info");
-        anyhow::ensure!(
-            matches!(number(user, 1), Some(1 | 5)),
-            "Unsupported bulk peer platform"
-        );
-        let config = bytes(user, 10)?;
-        Ok(Self {
-            client_id: u32::try_from(
-                number(config, 1).ok_or_else(|| anyhow::anyhow!("Missing bulk client ID"))?,
-            )?,
-            transfer_key: bytes(config, 4)?.try_into()?,
-            user_key: bytes(config, 5)?.try_into()?,
-        })
+        let parsed = (|| -> anyhow::Result<Self> {
+            anyhow::ensure!(user.len() <= 4096, "Oversized bulk user info");
+            anyhow::ensure!(
+                matches!(number(user, 1), Some(1 | 5)),
+                "Unsupported bulk peer platform"
+            );
+            let config = bytes(user, 10)?;
+            Ok(Self {
+                client_id: u32::try_from(
+                    number(config, 1).ok_or_else(|| anyhow::anyhow!("Missing bulk client ID"))?,
+                )?,
+                transfer_key: bytes(config, 4)?.try_into()?,
+                user_key: bytes(config, 5)?.try_into()?,
+            })
+        })();
+        if let Err(error) = &parsed {
+            // 解析失败时留下对端 user_info 的原始字节（有上限），用于排查新系统版本的
+            // 协议差异；不含本机凭证。
+            let limit = user.len().min(512);
+            eprintln!(
+                "[Continuity] bulk user_info parse failed: {error:#} (len={}, hex={:02x?})",
+                user.len(),
+                &user[..limit]
+            );
+        }
+        parsed
     }
 
     pub fn verify(&self, request: &PortRequest) -> anyhow::Result<()> {

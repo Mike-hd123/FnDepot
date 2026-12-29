@@ -1,5 +1,5 @@
 appname                    = mike-hyper
-version                    = 1.4.1
+version                    = 1.4.2
 display_name               = 澎湃互联
 desc                       = 澎湃互联 —— 单入口中文控制台（经 fnOS 统一网关 /app/mike-hyper 访问，复用系统登录鉴权）：HyperConnect 设备发现与文件互传 + 小米妙播本机接收端 + 应用内小米账号扫码登录。妙播推流默认只绑本机局域网地址（可用 MH_SPEAKER_BIND 覆盖），桥接控制端口固定回环 127.0.0.1，不监听 0.0.0.0 与公网 IPv6。
 platform                   = x86
@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.1：支持多用户（系统级）；界面精简与交互优化；权限管理（仅管理员可修改，普通用户只读）；新增监控管理（小米摄像头拉流录像与存储、目录授权、多镜头、循环天数与清晰度设置）
+changelog                  = 1.4.2：副账号绑定正确的 fnOS 用户容器与 SMB 凭据（不再沿用主账号 /vol2/1000/hyper，避免删文件报 Storage symlink escape）；副账号 mDNS 实例名独立（同设备多小米账号广播不撞车）；KCP 端口自动避让同网段代理与主账号端口；bulk user_info 解析失败时保留诊断日志

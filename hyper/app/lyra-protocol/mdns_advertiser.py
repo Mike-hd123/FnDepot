@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 from pathlib import Path
+import re
 import selectors
 import socket
 import struct
@@ -167,6 +168,7 @@ def main():
     parser.add_argument("--duration",type=int,default=1700)
     parser.add_argument("--unicast-only",action="store_true")
     parser.add_argument("--link-medium",type=int,help="Override the detected discovery interface type")
+    parser.add_argument("--instance-id",help="Override the mDNS instance/host label (same device on a second account)")
     parser.add_argument("--identity",type=Path,default=Path("/opt/guicang-native-bridge/identity"))
     args=parser.parse_args()
     if not usable_unicast_ipv4(args.host) or (args.peer and not usable_unicast_ipv4(args.peer)):
@@ -200,6 +202,14 @@ def main():
     account_digest=hashlib.sha256(account.encode()).digest()
     del account
     instance=instance_name(digest);hostname=host_name(digest)
+    if args.instance_id:
+        # 同一台设备的第二个小米账号共用 device-hash 时，实例名会与主账号撞车，
+        # 对端 mDNS 缓存按实例名去重，副账号的广播就会被顶掉。允许显式指定一个
+        # 独立实例名（主机名同步变化），AppData 里的设备/账号标识仍按 identity 生成。
+        override=str(args.instance_id).strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{4,16}", override):
+            raise SystemExit("Invalid --instance-id (4-16 uppercase alphanumeric)")
+        instance=override;hostname=override+".local."
     known={SERVICE_TYPE.lower(),(instance+"."+SERVICE_TYPE).lower(),hostname.lower()}
     sender=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
     sender.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
