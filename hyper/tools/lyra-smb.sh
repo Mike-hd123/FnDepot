@@ -103,6 +103,11 @@ server min protocol = SMB2_02
 server max protocol = SMB3
 smb2 max write = 1048576
 smb ports = ${port}
+# 只监听本机回环 + IPv4 内网：1445 是给局域网里的手机用的，绝不能对公网 IPv6 开放
+# （审核红线：服务不得监听公网 IPv6）。用 CIDR 而不是写死本机地址，DHCP 换地址、
+# 走 EasyTier 虚拟网（192.168.3.x）都仍然覆盖得到。
+bind interfaces only = yes
+interfaces = 127.0.0.1/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
 disable netbios = yes
 unix extensions = no
 follow symlinks = yes

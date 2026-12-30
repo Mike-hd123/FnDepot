@@ -48,9 +48,11 @@ SMB_USERS_DIR = os.environ.get("MH_SMB_USERS_DIR", "/etc/samba/users")
 SMB_CUSTOM_CONF = os.environ.get("MH_SMB_CUSTOM_CONF", "/etc/samba/smb.custom.conf")
 
 # 应用自己维护的 include 文件（属主 mike-hyper，应用可写，不需要 root）：
-#   /etc/samba/smb.custom.conf:  include = <VAR_DIR>/smb-xiaomi.conf   （安装回调写一次）
-#   <VAR_DIR>/smb-xiaomi.conf:   include = <VAR_DIR>/shares/%Y.conf    （应用自己写）
-#   <VAR_DIR>/shares/<uid>.conf: 该用户自己的 [XiaomiStorage] 段      （应用自己写）
+#   <VAR_DIR>/lyra-samba/smb.conf:  私有 smbd 的配置，include 下面这行（应用自己写）
+#   <VAR_DIR>/smb-xiaomi.conf:      include = <VAR_DIR>/shares/%U.conf（安装回调写一次）
+#   <VAR_DIR>/shares/<用户名>.conf:  该用户自己的 [XiaomiStorage] 段   （应用自己写）
+# 2026-12-30 起走私有 smbd：系统 /etc/samba 与本应用无关，既不由本应用写入，
+# 也不要求管理员改系统配置（1.4.1 审核即以此驳回）。
 SHARES_DIR = os.environ.get("MH_SMB_SHARES_DIR", os.path.join(VAR_DIR, "shares"))
 INCLUDE_FILE = os.path.join(VAR_DIR, "smb-xiaomi.conf")
 

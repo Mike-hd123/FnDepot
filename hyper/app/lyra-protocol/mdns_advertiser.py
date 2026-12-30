@@ -42,12 +42,17 @@ def assist_envelope(kind, account_digest, device_digest, host, kcp_port, **extra
     return json.dumps(payload, separators=(',', ':')).encode('utf-8')
 
 
-def parse_assist(data, account_digest, device_digest, allowed_hosts, own_host, source=None):
+def parse_assist(data, account_digest, device_digest, allowed_hosts, own_host, source=None,
+                 strict_hosts=True):
     """Return a validated assist envelope, or None.
 
     Only same-account, file-sharing envelopes whose advertised host is an
     explicitly configured target are accepted.  The raw account/device values
     are never logged.
+
+    strict_hosts=False 只校验「同账号 + 同类型 + 设备不是自己 + host 是合法单播」，
+    不要求 host/source 命中配置列表。调用方用它做「自动学习」：配置里只写一个
+    地址时，对端从它的第二个地址（例如虚拟网 192.168.3.1）回包也能被接受。
     """
     try:
         obj = json.loads(data.decode('utf-8'))
@@ -73,13 +78,14 @@ def parse_assist(data, account_digest, device_digest, allowed_hosts, own_host, s
     # 目标可能是虚拟网地址（例如 192.168.3.1），而公告里的 host 是
     # NAS 的局域网地址（192.168.2.2）。两者任一命中显式目标列表即可；
     # source 是实际发包地址，用来识别走虚拟网的目标。
-    # 同网段代理场景下，对端可以借用本机 LAN 地址发布，此时必须由
-    # 显式配置的 peer 源地址证明，不能接受任意同地址公告。
-    if host == own_host:
-        if not source or source == own_host or source not in allowed_hosts:
+    if strict_hosts:
+        # 同网段代理场景下，对端可以借用本机 LAN 地址发布，此时必须由
+        # 显式配置的 peer 源地址证明，不能接受任意同地址公告。
+        if host == own_host:
+            if not source or source == own_host or source not in allowed_hosts:
+                return None
+        elif host not in allowed_hosts and source not in allowed_hosts:
             return None
-    elif host not in allowed_hosts and source not in allowed_hosts:
-        return None
     return obj
 
 
@@ -314,6 +320,9 @@ def main():
     configured_targets=();next_settings=started
     assist_enabled=False;assist_targets=();assist_signature=(False,())
     assist_peers={}
+    # 自动学习的对端地址：配置里只写一个地址时，对端从它的另一个地址
+    # （局域网 2.2 / 虚拟网 3.1）回包也能被接受，不用把两个都填进去。
+    learned_hosts=set()
     relay_cache={}
     reach_cache={}
     def direct_reachable(host):
@@ -350,21 +359,30 @@ def main():
             return 0,0
         probes=announces=0
         encoded=None
+        # ① 已验证的对端：公告发到它实际回包的地址（可能是自动学到的那个，
+        #    比如配置写 2.2、对端从 3.1 回包）。
+        for key,peer in list(assist_peers.items()):
+            if now-peer.get("last_ack",0)>=60:
+                continue
+            target=peer.get("source") or key
+            if not target or target==args.host:
+                continue
+            if encoded is None:
+                encoded=assist_envelope("announce",account_digest,digest,advertise_host,
+                    advertise_kcp_port,mdns=base64.b64encode(data).decode("ascii"),
+                    instance=instance,hostname=hostname)
+            try:
+                assist_sock.sendto(encoded,(target,args.assist_port))
+                announces+=1
+            except OSError as error:
+                log("assist_send_failed",target=target,type="announce",error=str(error))
+        # ② 还没验证的配置目标：继续探测，直到它的 ack 回来。
+        verified={p.get("source") for p in assist_peers.values()
+                  if now-p.get("last_ack",0)<60}
         for target in assist_targets:
-            if target==args.host:
+            if target==args.host or target in verified:
                 continue
             peer=assist_peers.get(target)
-            if peer and now-peer.get("last_ack",0)<60:
-                if encoded is None:
-                    encoded=assist_envelope("announce",account_digest,digest,advertise_host,
-                        advertise_kcp_port,mdns=base64.b64encode(data).decode("ascii"),
-                        instance=instance,hostname=hostname)
-                try:
-                    assist_sock.sendto(encoded,(target,args.assist_port))
-                    announces+=1
-                except OSError as error:
-                    log("assist_send_failed",target=target,type="announce",error=str(error))
-                continue
             last_probe=peer.get("last_probe",0) if peer else 0
             if now-last_probe<5:
                 continue
@@ -384,16 +402,25 @@ def main():
     def handle_assist(data,address):
         if not assist_enabled or assist_sock is None:
             return
-        obj=parse_assist(data,account_digest,digest,assist_targets,args.host,
+        allowed=set(assist_targets)|learned_hosts
+        obj=parse_assist(data,account_digest,digest,allowed,args.host,
                          source=address[0])
         if obj is None:
-            log("assist_rejected",source=address[0],bytes=len(data))
-            return
+            # 同账号的合法信封但来源地址没配 → 学下来（配一个地址就够）。
+            # 账号摘要已经证明是同一个小米账号；这里只是补上它的第二个地址。
+            relaxed=parse_assist(data,account_digest,digest,(),args.host,
+                                 source=address[0],strict_hosts=False)
+            if relaxed is None:
+                log("assist_rejected",source=address[0],bytes=len(data))
+                return
+            learned_hosts.add(address[0])
+            obj=relaxed
+            log("assist_peer_learned",source=address[0],host=relaxed.get("host"))
         host=obj["host"];source=address[0]
         if not direct_reachable(host) and not direct_reachable(source):
             log("assist_peer_unreachable",host=host,source=source)
             return
-        peer_key=source if source in assist_targets else host
+        peer_key=source if (source in assist_targets or source in learned_hosts) else host
         kind=obj.get("type")
         if kind=="probe":
             try:

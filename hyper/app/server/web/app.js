@@ -177,7 +177,6 @@ function showPage(name) {
   if (name === 'fileshare') {
     loadFileShare();
     loadDeleteMode().catch(() => {});
-    loadMySmb().catch(() => {});   // SMB 凭据面板已并入「文件服务设置」
     // 先定下当前账号，云端注册那行才带得上「当前账号 尾号 xxxx」
     loadAccountList().then(() => loadCloudReg()).catch(() => {});
   }
@@ -1554,9 +1553,11 @@ async function applyPickedDir(path) {
   }
   $('#receiveDir').value = path;
   authAppliedPath = path;
-  setAuthStatus('已选择 ' + path + '，正在保存…');
+  setAuthStatus('正在保存…');
   const ok = await saveReceiveDir(path);
-  setAuthStatus(ok ? '目录已授权并保存：' + path
+  // 2026-12-30：不再回显「目录已授权并保存：<路径>」——路径已经在输入框里，
+  // 重复念一遍只是噪音；成功就收起提示条，失败才说话。
+  setAuthStatus(ok ? ''
     : ('目录已选择但保存失败：' + (recvSaveErr || '未知错误')
        + '。可手填另一个绝对路径，或点「保存」重试。'), !ok);
   return ok;
@@ -2161,7 +2162,6 @@ $('#fsAddDir') && $('#fsAddDir').addEventListener('click', async () => {
     toast('已加入文件管理列表：' + path);
     await loadFileShare();
     await loadBackupInfo();
-    loadMySmb().catch(() => {});
   } catch (e) {
     const msg = String((e && e.message) || e);
     reportClientError('授权目录', msg, 'admin=' + !!(me && me.admin) + ' uid=' + ((me && me.uid) || ''));
@@ -2741,7 +2741,6 @@ bkpLoadMaint();
 bkpLoadSettings();
 loadDeleteMode();
 $('#fsSettingsSave') && $('#fsSettingsSave').addEventListener('click', saveFsSettings);
-$('#mySmbRootPick') && $('#mySmbRootPick').addEventListener('click', saveMySmbRoot);
 bkpLoadReception();
 $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e) => {
   const next = !!e.target.checked;
@@ -2938,8 +2937,6 @@ function applyPermissions() {
     const el = document.getElementById(id);
     if (el) el.classList.toggle('hidden', !owner);
   });
-  const fixedNote = document.getElementById('recvDirFixedNote');
-  if (fixedNote) fixedNote.classList.remove('hidden');   // 现在是「每人一份」的说明，给所有人看
   // 云端登记：绑了自己小米账号的人就能用（后端按账号隔离），没账号的隐藏
   ['regPublish', 'regMore', 'regRetire'].forEach((id) => {
     const el = document.getElementById(id);
@@ -3005,53 +3002,10 @@ async function loadWhoami() {
   return me;
 }
 
-/* ── 备份目录（2026-12-30：SMB 账号/密码/共享根由应用内部管理并随连接下发给手机，
-   界面不展示这些值；用户只做一个动作——授权目录，授权完立即生效）────────── */
-
-async function loadMySmb() {
-  const box = document.getElementById('mySmbStatus');
-  const hint = document.getElementById('mySmbHint');
-  const pickBtn = document.getElementById('mySmbRootPick');
-  if (!box) return;
-  const r = await api('/api/my-smb?verify=1');   // 带 verify：真连一次 SMB，确认凭据没失效
-  if (!r.ok) {
-    box.innerHTML = '<div><span>状态</span><b class="warn">' + esc(r.error || '读取失败') + '</b></div>';
-    if (hint) hint.textContent = '—';
-    if (pickBtn) pickBtn.disabled = false;       // 没配过也要能点，授权完就有了
-    return;
-  }
-  if (hint) hint.textContent = !r.smbReady ? '未授权' : (r.verified ? '已验证 · 可以连' : '连不上');
-  const rows = [];
-  if (r.reason) rows.push('<div><span>原因</span><b class="warn">' + esc(r.reason) + '</b></div>');
-  box.innerHTML = rows.join('');
-  if (pickBtn) pickBtn.disabled = false;
-}
-
-async function saveMySmbRoot() {
-  const btn = document.getElementById('mySmbRootPick');
-  let root = '';
-  try {
-    root = await pickAndAuthorizeSharedDir('选择备份目录并授权给澎湃互联');
-  } catch (e) {
-    toast('选择失败：' + String((e && e.message) || e), true);
-    return;
-  }
-  if (!root) { toast('已取消'); return; }
-  if (btn) btn.disabled = true;
-  try {
-    const r = await api('/api/my-smb', {method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({root})});
-    if (r && r.ok) {
-      toast(r.verified ? '已授权并生效' : '已授权（连通性：' + (r.reason || '未通过') + '）', !r.verified);
-    } else {
-      toast('授权失败：' + ((r && r.error) || '未知错误'), true);
-    }
-  } finally {
-    if (btn) btn.disabled = false;
-    await loadMySmb();
-  }
-}
+/* 2026-12-30 删除： formerly 这里的 loadMySmb / saveMySmbRoot 在「删除方式」下面
+   又做了一套「备份目录 + 授权备份目录」。备份目录本来就在「备份」页设置
+   （bkRootDir + pickBkRootDir「飞牛目录选择并授权」），两处并存只会显示重复、
+   设置入口打架。现在这块只保留删除方式，路径统一去「备份」页设。 */
 
 /* ── 用户映射（管理员）────────────────────────────────────────── */
 let umEditing = '';
@@ -3220,7 +3174,7 @@ const AUTO_REFRESH = [
   { every: 10000, pages: ['fileshare'], fn: () => loadFileShare() },
   { every: 10000, pages: ['backup'],    fn: () => loadBackupInfo() },
   { every: 10000, pages: ['settings'],  fn: () => loadAccount() },
-  { every: 20000, pages: ['users'],     fn: () => { loadMySmb(); if (isOwner()) loadUsersMap(); } },
+  { every: 20000, pages: ['users'],     fn: () => { if (isOwner()) loadUsersMap(); } },
 ];
 const AUTO_NEXT = AUTO_REFRESH.map(() => 0);
 
@@ -3288,7 +3242,7 @@ window.__mh = { get me() { return me; }, applyPermissions, loadUsersMap,
   await handleAuthCallback();
   await loadWhoami();          // 先认人，再决定哪些按钮出现
   await loadStatus();
-  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadMySmb(), loadDiscoveryTargets(), loadProxySettings()]);
+  await Promise.all([loadDevices(), loadAudio(), loadReceived(), loadConfig(), pollTransfer(), loadAccount(), loadMiplayOutputs(), loadMiplayAccounts(), loadFileShare(), loadUsersMap(), loadAccountsBind(), loadDiscoveryTargets(), loadProxySettings()]);
   applyPermissions();   // 上面几个 load 会重设按钮的 class，这里再压一次
   loadMcp();            // 认完人再拉 AI 接口状态（面板 admin-only）
   // 页面在后台时不轮询，回到前台立刻补一次（省电、省日志）

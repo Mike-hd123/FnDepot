@@ -80,7 +80,7 @@
     </header>
 
     <section id="transfer" class="page active">
-      <div class="block-head"><span class="badge">01</span><h2>设备互传</h2><span class="hint">互传服务 · 文件收发</span></div>
+      <div class="block-head"><span class="badge">01</span><h2>设备互传</h2></div>
       <!-- 原「开始使用」引导卡已移除（用户要求：能装 NAS 的人不需要上手步骤） -->
       <div class="panel">
         <div class="panel-head"><h3>发现的设备</h3><button id="refreshBtn" class="ghost">重新发现</button></div>
@@ -121,15 +121,13 @@
           <button id="pickReceiveDir" class="ghost">飞牛目录选择并授权</button>
           <button id="saveTransferSettings" class="primary">保存</button>
         </div>
-        <p class="note" id="recvDirFixedNote">每个 fnOS 用户各存一份，只能选自己的目录。</p>
         <!-- 保存会创建目录、校验可写、不重启服务即生效；「飞牛目录选择并授权」调起宿主目录选择器（实现细节） -->
-        <p class="note">保存后立即生效；<b>旧目录里已有的文件不会自动搬过来</b>。</p>
       </div>
     </section>
 
     <!-- 监控管理（2026-12-28 重做：目录授权 + 小米账号三级加载 + 天数/清晰度） -->
     <section id="camera" class="page">
-      <div class="block-head"><span class="badge">06</span><h2>监控管理</h2><span class="hint">摄像头录像与存储</span></div>
+      <div class="block-head"><span class="badge">06</span><h2>监控管理</h2></div>
 
       <div class="panel" id="camStoragePanel">
         <div class="panel-head"><h3>存储与录像</h3><span class="hint hidden" id="camReadOnlyTip">仅管理员可修改监控配置，当前为只读</span></div>
@@ -175,7 +173,7 @@
     </section>
 
     <section id="mixplay" class="page">
-      <div class="block-head"><span class="badge">02</span><h2>设备妙播</h2><span class="hint">手机投音到本机</span></div>
+      <div class="block-head"><span class="badge">02</span><h2>设备妙播</h2></div>
       <div class="grid">
         <div class="panel">
           <div class="panel-head"><h3>接收服务</h3></div>
@@ -215,7 +213,7 @@
               </section>
 
     <section id="users" class="page">
-      <div class="block-head"><span class="badge">07</span><h2>用户管理</h2><span class="hint">飞牛账号 ↔ 小米账号绑定</span></div>
+      <div class="block-head"><span class="badge">07</span><h2>用户管理</h2></div>
       <div class="panel" id="accountsPanel">
         <p class="note">一个飞牛账号绑定一个小米账号；换绑先在这里解绑。</p>
         <div id="accountsList" class="kv"><div class="skel-list"><i class="skel"></i><i class="skel"></i></div></div>
@@ -223,7 +221,7 @@
     </section>
 
     <section id="remote" class="page">
-      <div class="block-head"><span class="badge">05</span><h2>设备控制</h2><span class="hint">手机投屏与触控 · 局域网直连</span></div>
+      <div class="block-head"><span class="badge">05</span><h2>设备控制</h2></div>
       <div class="panel" id="remoteFramePanel">
         <div class="panel-head"><h3>手机画面</h3><span class="hint" id="remoteState">状态加载中…</span>
           <div class="actions flush"><button id="remoteReload" class="ghost">重新加载画面</button></div>
@@ -236,7 +234,7 @@
       </div>
     </section>
     <section id="fileshare" class="page">
-      <div class="block-head"><span class="badge">03</span><h2>文件管理</h2><span class="hint">软链接列表 · 广播状态</span></div>
+      <div class="block-head"><span class="badge">03</span><h2>文件管理</h2></div>
       <div class="panel">
         <div class="panel-head"><h3>文件服务状态</h3><span class="hint" id="fsSvcHint">读取中…</span></div>
         <div class="stat-grid">
@@ -258,11 +256,9 @@
         </div>
 
         <div class="panel-sec">
-          <!-- 2026-12-30：SMB 账号、密码、共享根全部由应用内部管理并随连接下发给手机，
-               界面不展示这些值；用户只做一件事——授权备份目录。 -->
-          <div class="panel-sec-head"><b>删除方式与备份目录</b>
-            <span class="sec-actions"><span class="hint" id="mySmbHint">读取中…</span></span>
-          </div>
+          <!-- 2026-12-30：SMB 账号/密码/共享根由应用内部管理并随连接下发给手机，界面不展示；
+               备份目录在「备份」页设置（那里已有路径输入 + 授权按钮），这里不再重复。 -->
+          <div class="panel-sec-head"><b>删除方式</b></div>
           <div class="fs-inline">
             <label>方式
               <select id="deleteMode">
@@ -272,10 +268,6 @@
             </label>
             <button id="fsSettingsSave" class="primary" type="button">保存</button>
           </div>
-          <div class="fs-inline" style="margin-top:.5rem">
-            <button id="mySmbRootPick" class="ghost" type="button">授权备份目录</button>
-          </div>
-          <div id="mySmbStatus" class="kv"></div>
         </div>
       </div>
       <div class="panel">
@@ -322,7 +314,7 @@
       </div>
     </section>
     <section id="backup" class="page">
-      <div class="block-head"><span class="badge">04</span><h2>备份信息</h2><span class="hint">手机备份监控 · 批次查看与维护</span></div>
+      <div class="block-head"><span class="badge">04</span><h2>备份信息</h2></div>
       <div class="banner warn hidden" id="bkpMigrateBanner" role="status"></div>
       <div class="panel" id="bkpCapPanel">
         <div class="panel-head"><h3>存储空间</h3><span class="hint" id="bkpRecvHint">读取中…</span></div>
@@ -367,7 +359,7 @@
       <details class="bkp-adv" id="bkpAdvPanel">
         <summary>高级与维护</summary>
       <div class="panel">
-        <div class="panel-head"><h3>备份设置</h3><span class="hint">存放路径/保留份数/跨设备恢复仅对你生效 · 定时维护是全局设置</span></div>
+        <div class="panel-head"><h3>备份设置</h3></div>
         <label>定时维护时间
           <input type="time" id="bkpSchedTime" value="03:00" aria-label="定时维护时间">
         </label>
@@ -433,8 +425,7 @@
       </div>
     </div>
     <section id="settings" class="page">
-      <div class="block-head"><span class="badge">08</span><h2>设置</h2><span class="hint">多数设置保存后立即生效</span></div>
-      <p class="note" id="settingsScope">仅管理员可改全局设置；其余按用户各存一份。</p>
+      <div class="block-head"><span class="badge">08</span><h2>设置</h2></div>
       <div class="panel" id="accountPanel">
         <div class="panel-head"><h3>小米账号</h3><span class="hint" id="accountHint">状态加载中…</span></div>
         <div id="accountStatus" class="kv">状态加载中…</div>

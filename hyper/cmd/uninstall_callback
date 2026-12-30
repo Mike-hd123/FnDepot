@@ -113,25 +113,11 @@ case "$DATA" in
         else
             echo "share 数据目录不存在，无需清除"
         fi
-        # 卸载要把系统里的 include 行一起摘掉，否则 smbd 会一直去找一个不存在的文件
-        smb_cleanup() {
-            local conf="/etc/samba/smb.custom.conf"
-            [ -f "$conf" ] || return 0
-            grep -q "smb-xiaomi.conf" "$conf" 2>/dev/null || return 0
-            # 普通用户没权限写 /etc/samba 时不要静默失败：残留一行 include 指向
-            # 已删文件，smbd 只会忽略，但要让用户知道可以手动清掉。
-            if cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null \
-               && grep -v "smb-xiaomi.conf" "$conf" > "${conf}.new" 2>/dev/null \
-               && cat "${conf}.new" > "$conf" 2>/dev/null; then
-                rm -f "${conf}.new" 2>/dev/null || true
-                smbcontrol smbd reload-config 2>/dev/null || true
-                echo "已移除 smb.custom.conf 里的澎湃互联 include 行（SMB 共享随应用一并下线）"
-            else
-                rm -f "${conf}.new" 2>/dev/null || true
-                echo "提示：无权限修改 $conf；残留的澎湃互联 include 行可稍后手动删除（不影响系统 Samba）"
-            fi
-        }
-        smb_cleanup
+        # 2026-12-30 起 SMB 由应用自带的私有 smbd 提供（配置与 passdb 都在应用数据
+        # 目录），系统 /etc/samba 与本应用无关。以前这里会去摘 smb.custom.conf 的
+        # include 行 —— 那是「系统 smbd 模式」的遗留，普通应用用户根本没权限写，
+        # 而且 1.4.1 审核正是以「回调依赖系统配置文件写入」驳回的，故整段删除。
+        # 私有 smbd 随下面的 TRIM_PKGVAR 一起清除，不需要额外清理动作。
         # 配置/日志/PID 属 @appdata，随应用一并清除（不可恢复）
         if [ -n "${TRIM_PKGVAR:-}" ] && [ -d "${TRIM_PKGVAR}" ]; then
             rm -rf "${TRIM_PKGVAR}"
