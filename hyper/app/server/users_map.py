@@ -695,15 +695,27 @@ def smb_shares(uid):
             })
         return out
 
-    # 顺序与 samba 的 include 一致：custom.conf 先、<uid>.share.conf 后；
-    # 同名 section 取第一个（custom 胜），后面的丢弃。
+    # 2026-12-30 修：私有 smbd 模式下共享段在应用自己的 SHARES_DIR/<用户名>.conf，
+    # 系统 /etc/samba 里没有（审核也要求应用不写系统配置）。以前只读系统两条路径
+    # → hyper_share() 恒为 None → 界面报「系统里还没有 XiaomiStorage 共享」，
+    # 把管理员引去向 fnOS 建系统共享，实际私有 smbd 早就提供这个共享了。
+    #
+    # 顺序：应用私有共享段优先（它就是当前生效的那份），再兼容系统 smbd 模式
+    # （custom.conf 先、<uid>.share.conf 后，同名 section 取第一个）。
+    row = get(uid) or {}
+    username = str(row.get("username") or "").strip()
+    sources = []
+    if username:
+        sources.append(_read(os.path.join(SHARES_DIR, "%s.conf" % username)))
+    sources.append(_read(SMB_CUSTOM_CONF))
+    sources.append(_read(os.path.join(SMB_USERS_DIR, "%s.share.conf" % str(uid or ""))))
     rows, seen = [], set()
-    for row in (_rows_from(_read(SMB_CUSTOM_CONF))
-                + _rows_from(_read(os.path.join(SMB_USERS_DIR, "%s.share.conf" % str(uid or ""))))):
-        if row["name"] in seen:
-            continue
-        seen.add(row["name"])
-        rows.append(row)
+    for parsed in (_rows_from(text) for text in sources):
+        for row in parsed:
+            if row["name"] in seen:
+                continue
+            seen.add(row["name"])
+            rows.append(row)
     return rows
 
 

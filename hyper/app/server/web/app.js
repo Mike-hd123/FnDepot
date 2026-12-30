@@ -2741,8 +2741,6 @@ bkpLoadMaint();
 bkpLoadSettings();
 loadDeleteMode();
 $('#fsSettingsSave') && $('#fsSettingsSave').addEventListener('click', saveFsSettings);
-$('#mySmbCopy') && $('#mySmbCopy').addEventListener('click', copyMySmbPassword);
-$('#mySmbRegen') && $('#mySmbRegen').addEventListener('click', regenerateMySmb);
 $('#mySmbRootSave') && $('#mySmbRootSave').addEventListener('click', saveMySmbRoot);
 bkpLoadReception();
 $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e) => {
@@ -3007,18 +3005,15 @@ async function loadWhoami() {
   return me;
 }
 
-/* ── 我的 SMB 凭据（2026-12-30：密码由应用随机生成，界面不再填写）─────
-   Samba 密码和 fnOS 登录密码是两套，应用自己生成并维护；
-   用户只需要把这里显示的账号/密码照着输到手机端。 */
-let mySmbCred = {user: '', password: ''};
+/* ── 我的 SMB 账号（2026-12-30：凭据由应用生成并随连接下发，界面不显示密码）─────
+   Samba 凭据由应用自己生成并维护，DFS 连接时直接下发给手机；
+   用户不需要知道密码，界面只展示账号与共享根。 */
 
 async function loadMySmb() {
   const box = document.getElementById('mySmbStatus');
   const hint = document.getElementById('mySmbHint');
   if (!box) return;
   const r = await api('/api/my-smb?verify=1');   // 带 verify：真连一次 SMB，确认密码没失效
-  const copyBtn = document.getElementById('mySmbCopy');
-  const regenBtn = document.getElementById('mySmbRegen');
   if (!r.ok) {
     box.innerHTML = '<div><span>状态</span><b class="warn">' + esc(r.error || '读取失败') + '</b></div>';
     if (hint) hint.textContent = '—';
@@ -3032,20 +3027,14 @@ async function loadMySmb() {
   const smbUser = r.smbUser || '（未设置）';
   const userEl = document.getElementById('mySmbUser');
   if (userEl) userEl.textContent = smbUser;
-  mySmbCred = {user: r.smbUser || '', password: r.smbPassword || ''};
   if (hint) hint.textContent = !r.smbReady ? '未配置' : (r.verified ? '已验证 · 可以连' : '连不上');
   const rows = [];
   if (r.smbReady) {
     rows.push('<div><span>账号</span><b>' + esc(r.smbUser) + '</b></div>');
-    // 密码用等宽字体显示，方便逐字符核对（手机号抄到手机上时不容易看错）
-    rows.push('<div><span>密码</span><b style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em">'
-      + esc(r.smbPassword) + '</b></div>');
     if (r.smbRoot) rows.push('<div><span>共享根</span><b>' + esc(r.smbRoot) + '</b></div>');
   }
   if (r.reason) rows.push('<div><span>原因</span><b class="warn">' + esc(r.reason) + '</b></div>');
   box.innerHTML = rows.join('');
-  if (copyBtn) copyBtn.disabled = !r.smbReady;
-  if (regenBtn) regenBtn.disabled = !r.smbReady;
   const rootBtn = document.getElementById('mySmbRootSave');
   if (rootBtn) rootBtn.disabled = !r.smbReady;
   // 共享根输入框：显示当前生效值；用户可改成自己的实际路径
@@ -3067,30 +3056,6 @@ async function saveMySmbRoot() {
     toast('保存失败：' + ((r && r.error) || '未知错误'), true);
   }
   await loadMySmb();
-}
-
-async function regenerateMySmb() {
-  if (!confirm('重新生成密码？\n\n手机端要立刻用新密码重连，正在用的设备会断开。')) return;
-  const r = await api('/api/my-smb', {method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({regenerate: true})});
-  if (r && r.ok) {
-    toast(r.verified ? '新密码已生成并验证通过' : '新密码已生成（验证：' + (r.reason || '未通过') + '）', !r.verified);
-  } else {
-    toast('生成失败：' + ((r && r.error) || '未知错误'), true);
-  }
-  await loadMySmb();
-}
-
-async function copyMySmbPassword() {
-  if (!mySmbCred.password) { toast('还没有密码', true); return; }
-  try {
-    await navigator.clipboard.writeText(mySmbCred.password);
-    toast('密码已复制');
-  } catch (e) {
-    // 剪贴板 API 在非安全上下文（http）下可能不可用，退回到选中文本
-    toast('复制失败，请手动选中密码', true);
-  }
 }
 
 /* ── 用户映射（管理员）────────────────────────────────────────── */
@@ -3167,91 +3132,11 @@ async function loadAccountsBind() {
 // 2026-12-27：用户映射已并入「小米账号绑定」一张表，保留旧名字做别名
 async function loadUsersMap() { return loadAccountsBind(); }
 
-/* 给管理员的系统指令：应用不写 Samba 配置，只把要执行的命令拼出来让他复制。
-   这样 run-as 保持 package，上架资格不受影响。
-
-   2026-12-26 精简：去掉了 `smbpasswd -a <user>`。fnOS 建用户时已经在 tdbsam 里
-   建好 Samba 账号（pdbedit -L 能看到），密码由用户自己在「我的 SMB 密码」里填，
-   不需要管理员设。这段的唯一作用就是往 <uid>.share.conf 里补 [XiaomiStorage]。 */
-function umSnippet(u) {
-  const user = u.username || ('uid' + u.uid);
-  const path = u.dataRoot || '';
-  if (!path) return '# 先在上面的「数据根目录」里填好并保存，再来生成指令';
-  const force = umAppUser || 'mike-hyper';
-  return [
-    '# 为 ' + user + '（uid ' + u.uid + '）配置澎湃互联共享',
-    '# ⚠ 手工段会被 share_service 重建抹掉（实测 1→0），正解是在 fnOS 共享设置里开。',
-    '# 否则同名 section 会冲突（samba 取第一个）。',
-    "sudo tee -a /etc/samba/users/" + u.uid + ".share.conf >/dev/null <<'EOF'",
-    '',
-    '[XiaomiStorage]',
-    '\tpath = ' + path,
-    '\tbrowseable = yes',
-    '\tavailable = yes',
-    '\twriteable = yes',
-    '\thide special files = yes',
-    '\thide unreadable = yes',
-    '\toplocks = yes',
-    '\tvalid users = ' + user,
-    '\tforce user = ' + force,
-    '\tcreate mask = 0660',
-    '\tdirectory mask = 0770',
-    '\tvfs objects = full_audit trim recycle',
-    '\trecycle:repository = .recycle/%U',
-    '\trecycle:keeptree = yes',
-    '\trecycle:versions = yes',
-    '\trecycle:touch = no',
-    '\trecycle:maxsize = 0',
-    '\trecycle:exclude = *.tmp,*.temp',
-    '\tveto files = /.pengpai-backup-managed/.guicang-managed/.guicang-restore/.guicang-trash/.recycle/',
-    'EOF',
-    '',
-    '# 密码不在这里设：fnOS 建用户时已经在 tdbsam 里建好了 Samba 账号，',
-    '# 由用户自己在「我的 SMB 密码」里填（和登录密码可以不同）。',
-    '# 这段必须手工跑：实测系统 share-management 不会为应用数据目录自动生成',
-    '# <uid>.share.conf（share.db 是空的），所以没有别的自动途径。',
-    '# 好消息：追加的段不会被系统冲掉（实测 mtime/md5 均不变）。',
-    '',
-    '# 让 smbd 立刻重读配置，不用重启服务',
-    'sudo smbcontrol smbd reload-config',
-    '',
-    '# 验证：应能列出 XiaomiStorage',
-    'smbclient -L 127.0.0.1 -U ' + user,
-  ].join('\n');
-}
-
-/* 2026-12-26 停用：共享配置全部交给系统（fnOS 共享文件夹 → share-management 写
-   <uid>.share.conf），界面不再生成系统指令。下面两个函数保留，方便需要时回滚。 */
-function showUsersMapSnippet(u) {
-  const box = document.getElementById('umSnippet');
-  const pre = document.getElementById('umSnippetText');
-  if (!box || !pre) return;
-  pre.textContent = umSnippet(u);
-  box.classList.remove('hidden');
-  box.scrollIntoView({ block: 'nearest' });
-}
-
-document.getElementById('umSnippetClose') && document.getElementById('umSnippetClose').addEventListener('click', () => {
-  const box = document.getElementById('umSnippet');
-  if (box) box.classList.add('hidden');
-});
-document.getElementById('umSnippetCopy') && document.getElementById('umSnippetCopy').addEventListener('click', async () => {
-  const pre = document.getElementById('umSnippetText');
-  if (!pre) return;
-  const text = pre.textContent || '';
-  try {
-    await navigator.clipboard.writeText(text);
-    toast('指令已复制，粘到 NAS 终端执行');
-  } catch (_) {
-    // 剪贴板被拒（非 HTTPS / 权限不足）时退回选中文本
-    const r = document.createRange();
-    r.selectNodeContents(pre);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(r);
-    toast('已选中文本，按 Ctrl+C 复制');
-  }
-});
+/* 2026-12-30 删除：这里以前给管理员拼「往 /etc/samba/users/<uid>.share.conf
+   追加 [XiaomiStorage]」的 shell 命令。现在 SMB 由应用自维护的私有 smbd 提供，
+   共享段由 users_map.sync_share 按用户生成在 <VAR_DIR>/shares/<用户名>.conf，
+   与系统 Samba 无关；而且那些手工段会被 share_service 重建抹掉，照着做只会失败。
+   HTML 里早已没有 umSnippet 元素，这段是死代码，一并清掉免得误导。 */
 
 function editUsersMap(u) {
   umEditing = u.uid;
@@ -3380,7 +3265,7 @@ document.addEventListener('visibilitychange', () => {
   autoRefreshTick();
 });
 
-// 排障钩子：模块作用域的 me / applyPermissions / umSnippet 在控制台里直接取不到
+// 排障钩子：模块作用域的 me / applyPermissions 在控制台里直接取不到
 // simulate：排障用，假装自己是某个身份看界面（改的只是内存里的 me，不发请求）。
 // dumpNav：把侧边栏每一项的「隐藏标记 / 计算样式 / 实际是否渲染」都列出来——
 // 只看 innerText 分不清「元素不在 DOM」「hidden」「CSS display:none」这三种情况。
@@ -3396,7 +3281,7 @@ function dumpNav() {
            collapsed: document.querySelector('.app').classList.contains('sidebar-collapsed'),
            mobile: isMobile(), navState: JSON.parse(JSON.stringify(navState)) };
 }
-window.__mh = { get me() { return me; }, applyPermissions, umSnippet, loadUsersMap,
+window.__mh = { get me() { return me; }, applyPermissions, loadUsersMap,
                  loadAccountsBind, accBindConfirmText, isOwner, uiConfirm, emptyState,
                  dumpNav, pickDir: pickAndAuthorizeSharedDir,
                  simulate(o) { me = Object.assign({}, me, o || {}, { loaded: true });

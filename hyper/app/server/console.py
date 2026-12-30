@@ -2595,7 +2595,11 @@ def _probe_smb(uid):
         # 没设数据根时本来就不会有共享段，别把「你还没设备份目录」说成「系统没开共享」
         if not (users_map.get(uid) or {}).get("dataRoot") and not users_map.folders(uid):
             return False, "你还没设备份目录（设完会自动开 %s 共享）" % users_map.HYPER_SHARE
-        return False, "系统里还没有 %s 共享（在 fnOS「共享」里新建同名共享指向备份目录即可）" % users_map.HYPER_SHARE
+        # 2026-12-30：共享段由应用自己生成在 <VAR_DIR>/shares/<用户名>.conf，
+        # 与系统 /etc/samba 无关（审核要求应用不写系统配置）。这里不再提示
+        # 「去 fnOS 建系统共享」，那会把管理员引向错误方向。
+        return False, ("私有 smbd 还没生成 %s 共享段（检查该用户的 SMB 账号与共享根）"
+                       % users_map.HYPER_SHARE)
     last = ""
     for port in _smb_probe_ports():
         cmd = ["smbclient", "//127.0.0.1/" + share["name"], "-p", str(port), "-m", "SMB3",
@@ -2611,7 +2615,7 @@ def _probe_smb(uid):
         for status, why in (
                 (b"NT_STATUS_LOGON_FAILURE", "密码不对（你可能在系统里改过登录密码，这里要重新填一次）"),
                 (b"NT_STATUS_ACCESS_DENIED", "被拒绝访问（该账号不在共享的 valid users 里）"),
-                (b"NT_STATUS_BAD_NETWORK_NAME", "共享不存在（fnOS 共享设置里还没开 %s）" % users_map.HYPER_SHARE),
+                (b"NT_STATUS_BAD_NETWORK_NAME", "私有 smbd 里没有 %s 共享（共享段没生成或没被加载）" % users_map.HYPER_SHARE),
                 (b"NT_STATUS_CONNECTION_REFUSED", "SMB 服务没在监听"),
                 (b"NT_STATUS_HOST_UNREACHABLE", "连不上 SMB 服务")):
             if status in blob:
@@ -5736,9 +5740,8 @@ class Handler(BaseHTTPRequestHandler):
             out = {"ok": True, "uid": uid, "name": self.gw.get("name", ""),
                    "smbReady": bool(cfg.get("user")),
                    "smbUser": cfg.get("user", ""),
-                   # 密码由应用随机生成（界面不再填写），本人可以看自己的、照着输到手机。
-                   # 只返回当前登录者自己的，跨用户视图里一律不带密码。
-                   "smbPassword": cfg.get("password", "") if cfg.get("user") else "",
+                   # 2026-12-30：SMB 凭据由应用生成后随 DFS 连接直接下发给手机，
+                   # 用户不需要知道，界面也不显示 —— 这里不再回传密码。
                    "smbRoot": users_map.share_path(uid),
                    "share": users_map.hyper_share(uid)}
             if (qs.get("verify") or [""])[0] in ("1", "true"):
@@ -6356,8 +6359,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False,
                                    "error": "需要在应用入口里访问（识别不到 fnOS 账号）"}, 403)
             d = self._body_json() or {}
-            # 2026-12-30 起 SMB 密码由应用随机生成，界面不再填写。
-            # 这个接口只剩三件事：首次确保配置、重新生成密码、改共享根目录。
+            # 2026-12-30 起 SMB 凭据由应用生成并随连接下发，用户不需要知道。
+            # 这个接口只做两件事：首次确保配置、改共享根目录。
             root = d.get("root")
             if root is not None:
                 root = str(root or "").strip()
@@ -6365,10 +6368,6 @@ class Handler(BaseHTTPRequestHandler):
             if not cfg.get("user"):
                 # 首次配置：账号名 = 系统用户名，密码由应用生成
                 ok, err = users_map.set_smb(uid, user=name, root=root)
-            elif d.get("regenerate"):
-                ok, err, _newpw = users_map.reset_smb_password(uid)
-                if ok and root is not None:
-                    ok, err = users_map.set_smb(uid, root=root)
             else:
                 ok, err = users_map.set_storage(uid, user=name, root=root)
             if not ok:
@@ -6388,8 +6387,7 @@ class Handler(BaseHTTPRequestHandler):
                 warn = (warn + "；" if warn else "") + sreason
             ok_v, reason = _probe_smb(uid)      # 存完立刻真连一次，别等手机报错
             return self._json({"ok": True, "smbReady": True, "warning": warn,
-                               "verified": ok_v, "reason": reason,
-                               "smbPassword": (users_map.smb(uid) or {}).get("password", "")})
+                               "verified": ok_v, "reason": reason})
         if p == "/api/accounts-bind":
             # 管理员把某个小米账号绑到 / 解绑自某个 fnOS 用户。
             # 解绑必须带 confirm —— 前端弹窗里让管理员确认「备份数据已妥善处理」。
