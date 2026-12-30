@@ -828,12 +828,15 @@ def _force_user():
 def share_path(uid):
     """该用户的 SMB 共享根目录（手机连上来看到的那个根）。
 
-    优先级（2026-12-30 用户拍板：默认应用 share 下，用户可改成自己的实际路径）：
+    优先级（2026-12-30 用户拍板：新用户默认应用 share 下，用户手动改才变）：
       ① profile 里显式设的 smb.root（界面上改的那个）
       ② 备份设置里的 path（老用户升级沿用，不搬迁数据）
-      ③ 该用户第一个授权目录
-      ④ 应用 share 下的默认目录 backup/<uid>（新用户落这里）
+      ③ 应用 share 下的默认目录 backup/<uid>（新用户落这里）
     全都拿不到才返回空串（= 不生成共享）。
+
+    注意：**授权目录（folders）不参与**。它管的是「文件管理能看到哪些目录」，
+    不是 SMB 共享根。以前把 folders[0] 当共享根，会让新用户默认落到
+    /vol2/<uid>/xxx 而不是应用 share 下，与拍板口径不符（2026-12-30 修正）。
     """
     row = get(uid) or {}
     smb = row.get("smb") if isinstance(row.get("smb"), dict) else {}
@@ -847,9 +850,6 @@ def share_path(uid):
             return str(root).rstrip("/")
     except Exception:
         pass
-    root = str(data_root(uid) or "").rstrip("/")
-    if root:
-        return root
     # 新用户没有单独设置时，默认共享根也落到应用 share 下，不能返回空让 SMB 消失。
     try:
         import backup_info
