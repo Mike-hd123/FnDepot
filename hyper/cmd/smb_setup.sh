@@ -1,21 +1,28 @@
 #!/bin/bash
-# smb_setup.sh — SMB 共享 XiaomiStorage 的安装/升级共用段（2026-12-28 抽出）。
+# smb_setup.sh — SMB 共享 XiaomiStorage 的安装/升级共用段
+# （2026-12-28 抽出；2026-12-30 按 1.4.1 审核驳回整改：**不再写系统 Samba 配置**）。
 #
-# 手机端只认共享名 XiaomiStorage，且要按 fnOS 用户隔离路径，所以：
-#   段本身 → ${TRIM_PKGVAR}/smb-xiaomi.conf（属主应用，应用自己也能改）
-#   只往 /etc/samba/smb.custom.conf 写一行 include（安装/升级时一次，幂等）
-# 不能把段写进 /etc/samba/users/<uid>.share.conf —— share_service 每次重启都整份重写它。
-# path 用 %Y（fnOS 给 samba 的扩展 = 连接账号 uid），所以每个用户自动落到 /vol<N>/<uid>/...
-# 本函数以 root 执行（安装/升级/配置回调），负责写文件 + reload；运行时应用是 package，只读。
+# 审核驳回原文：应用以普通应用用户权限运行，无法把 include 与 smb ports 写入系统
+# Samba 配置……请改用平台支持的系统共享/授权机制或明确由管理员通过系统设置配置，
+# 避免普通权限回调依赖系统配置文件写入。
+#
+# 现在的分工：
+#   应用自己那份 → ${TRIM_PKGVAR}/smb-xiaomi.conf（属主应用，运行时也能改）
+#   共享段         → 应用按用户生成在 ${TRIM_PKGVAR}/shares/UID.conf
+#   系统那份       → **只检测、不写**。缺了就给一条管理员可复制的命令，写进日志。
+#
+# 为什么不能写 /etc/samba/users/<uid>.share.conf —— share_service 每次重启都整份重写它。
+# 为什么现在也不写 smb.custom.conf —— 应用是 run-as=package 的普通用户，写进去就是
+# 「宣称成功但实际失败」，正是本次被驳回的原因；拿不到权限时把差距明确暴露出来。
 #
 # 调用方须先定义：TRIM_PKGVAR、LOG、SHARE_ROOT（数据根兜底）。
-# 以前只有 install_callback 有这段，升级后 include 链丢了 SMB 共享就没了（P1#7）。
 smb_setup() {
     local conf="/etc/samba/smb.custom.conf"
     local ours="${TRIM_PKGVAR}/smb-xiaomi.conf"
     local inc="include = ${ours}"
-    local root="" tpl="" out="" seg cur=""
+    local root="" tpl="" seg cur="" out=""
     [ -d "${TRIM_PKGVAR}" ] || return 0
+
     # 数据根：优先 lyra-storage.json 的 localRoot（应用实际在用），退回 data-share
     if [ -f "${TRIM_PKGVAR}/lyra-storage.json" ]; then
         root="$(sed -n 's/.*"localRoot"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -40,51 +47,25 @@ smb_setup() {
     [ -n "${tpl:-}" ] || tpl="${SHARE_ROOT:-/var/apps/mike-hyper/shares/mike-hyper}/backup/%Y"
     echo "smb: dataRoot=${root:-?} template=${tpl}" >> "$LOG"
 
-    # ① custom.conf 里只留一行 include（已有就不动，避免重复堆叠）
-    if [ -f "$conf" ] && ! grep -qxF "$inc" "$conf" 2>/dev/null; then
-        cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
-        _werr="$(printf '\n# 澎湃互联：SMB 共享由应用维护，这里只放一行 include（见 smb-xiaomi.conf）\n%s\n' "$inc" >> "$conf" 2>&1)" \
-            || true
-        # run-as=package 的包回调不一定是 root（2026-12-28 NUC7 实测写不进 /etc/samba）。
-        # 回调环境恰好配了免密 sudo 就再试一次；没有就落到下面的复核 WARN。
-        if ! grep -qxF "$inc" "$conf" 2>/dev/null; then
-            printf '\n# 澎湃互联：SMB 共享由应用维护，这里只放一行 include（见 smb-xiaomi.conf）\n%s\n' "$inc" \
-                | sudo -n tee -a "$conf" >/dev/null 2>&1 \
-                || echo "WARN: 写 $conf 失败（SMB 隔离不生效）：${_werr:-未知错误}" >> "$LOG"
-        fi
-    fi
-    # 写完复核：2026-12-27 实测过「静默失败」——手机端表现为共享不存在，
-    # 但日志里只有一句 WARN，排查很费劲。这里把最终状态明确记下来。
-    if grep -qxF "$inc" "$conf" 2>/dev/null; then
+    # ① 系统 include 链：只检测、不写。缺了就给一条管理员可复制的命令。
+    if [ -f "$conf" ] && grep -qxF "$inc" "$conf" 2>/dev/null; then
         echo "smb: custom.conf include 已在位" >> "$LOG"
     else
-        echo "WARN: custom.conf 仍缺 include 行（手机端会看不到 XiaomiStorage 共享）" >> "$LOG"
-        echo "WARN: 修复（管理员 SSH 执行一次）：printf '\\n%s\\n' '$inc' | sudo tee -a $conf" >> "$LOG"
+        echo "WARN: 系统 Samba 未包含应用配置（$conf 缺 include 行；应用无权限写该文件）" >> "$LOG"
+        echo "WARN: 需管理员执行一次：" >> "$LOG"
+        echo "WARN:   printf '\\n# 澎湃互联\\n%s\\n' '$inc' | sudo tee -a $conf" >> "$LOG"
+        echo "WARN:   smbcontrol smbd reload-config" >> "$LOG"
     fi
 
-    # ①b 1445 是小米智能存储固定端口：系统 smbd 必须也监听它（`smb ports = 445 1445`）。
-    #     低权回调写不了 /etc/samba 时，由应用侧本机转发 1445→445 兜底（tools/lyra-smb.sh）。
-    if [ -f "$conf" ] && ! grep -qE '^[[:space:]]*smb[[:space:]]+ports[[:space:]]*=' "$conf" 2>/dev/null; then
-        _ptmp="$(mktemp)"
-        awk 'BEGIN{done=0} {print} /^\[global\][[:space:]]*$/ && !done {print "\tsmb ports = 445 1445"; done=1}' \
-            "$conf" > "$_ptmp" 2>/dev/null
-        if [ -s "$_ptmp" ] && grep -q 'smb ports' "$_ptmp" 2>/dev/null; then
-            cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
-            if ! cat "$_ptmp" > "$conf" 2>/dev/null; then
-                sudo -n cp "$_ptmp" "$conf" 2>/dev/null || true
-            fi
-        fi
-        rm -f "$_ptmp" 2>/dev/null || true
-    fi
-    if grep -qE '^[[:space:]]*smb[[:space:]]+ports[[:space:]]*=' "$conf" 2>/dev/null; then
+    # ①b 1445 是小米智能存储固定端口：系统 smbd 得也监听它。
+    #     应用侧始终有 1445->445 的本机转发兜底（tools/lyra-smb.sh），所以这里只提示。
+    if [ -f "$conf" ] && grep -qE '^[[:space:]]*smb[[:space:]]+ports[[:space:]]*=' "$conf" 2>/dev/null; then
         echo "smb: smb ports 已在位（1445 由系统 smbd 监听）" >> "$LOG"
     else
-        echo "WARN: $conf 缺少 smb ports = 445 1445（1445 由应用本机转发兜底）" >> "$LOG"
+        echo "WARN: $conf 缺 smb ports = 445 1445；应用侧 1445->445 转发兜底仍然可用" >> "$LOG"
     fi
 
-    # ② 写 include 链（应用可维护的那份）：smb-xiaomi.conf 只放一行 include，
-    #    真正的共享段由应用按用户生成在 shares/UID.conf（共享名固定 XiaomiStorage，
-    #    小米生态按名字接入）。这样运行时改共享不需要 root、也不用重跑本脚本。
+    # ② 写应用自己的 include 链（应用目录，可随时改，不需要 root）
     mkdir -p "${TRIM_PKGVAR}/shares" 2>/dev/null || true
     chown mike-hyper:mike-hyper "${TRIM_PKGVAR}/shares" 2>/dev/null || true
     chmod 700 "${TRIM_PKGVAR}/shares" 2>/dev/null || true
@@ -98,18 +79,19 @@ smb_setup() {
         && chmod 600 "$ours"
     echo "smb: include -> ${TRIM_PKGVAR}/shares/%Y.conf" >> "$LOG"
 
-    # ③ 清历史遗留：系统 <uid>.share.conf 里若还有 [XiaomiStorage]，会盖住我们按用户
-    #    生成的段（系统 include 排在后面）。只删这一段，文件其余内容原样保留。
+    # ③ 系统 users/*.share.conf 里若还留着旧 [XiaomiStorage]，会盖住我们按用户生成的段
+    #    （系统 include 排在后面）。只检测 + 提示，不再代管理员改系统文件。
+    local stale=0 uf
     for uf in /etc/samba/users/*.share.conf; do
         [ -f "$uf" ] || continue
-        grep -q '^\[XiaomiStorage\]' "$uf" 2>/dev/null || continue
-        cp -a "$uf" "${uf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
-        awk 'BEGIN{skip=0} /^\[/{skip=($0 ~ /^\[XiaomiStorage\]/)} !skip{print}' "$uf" > "${uf}.new" \
-            && cat "${uf}.new" > "$uf" && rm -f "${uf}.new"
-        echo "smb: 已清掉 ${uf} 里的旧 [XiaomiStorage] 段" >> "$LOG"
+        if grep -q '^\[XiaomiStorage\]' "$uf" 2>/dev/null; then
+            stale=$((stale+1))
+            echo "WARN: ${uf} 里还有旧 [XiaomiStorage] 段，会盖住应用配置；建议管理员删除该段" >> "$LOG"
+        fi
     done
+    [ "$stale" -gt 0 ] && echo "WARN: 共 ${stale} 个系统 share.conf 含旧段" >> "$LOG"
 
-    # ④ 让 smbd 重读（应用自己没权限做这件事，所以放在 root 回调里）
-    smbcontrol smbd reload-config 2>/dev/null || echo "WARN: smbcontrol reload 失败" >> "$LOG"
+    # ④ 让 smbd 重读（有权限才做得到；失败不影响应用自己那套 include 链）
+    smbcontrol smbd reload-config 2>/dev/null || true
     echo "smb: XiaomiStorage 段由应用按用户生成（${TRIM_PKGVAR}/shares/UID.conf）" >> "$LOG"
 }

@@ -11,10 +11,10 @@ distributor_url            = https://github.com/Mike-hd123/FnDepot
 os_min_version             = 1.2.0401
 install_dep_apps           = python312
 ctl_stop                   = true
-checkport                  = false
+checkport                  = true
 service_port               = 18081
 desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.2：默认数据路径统一到应用 share 下按用途分目录（backup/camera/share 等），不再写死 /vol2/1000/hyper；旧配置与已有 localRoot 保留；修复备份删除误拦 device 下正常文件；保存接收目录不再把 account_scope=off 改回 same；妙播关闭时不再误报已重启；副账号绑定正确的 fnOS 用户容器与 SMB 凭据；副账号 mDNS 实例名独立；KCP 端口自动避让同网段代理与主账号端口；bulk user_info 解析失败时保留诊断日志
+changelog                  = 1.4.2：数据路径统一到应用 share（backup/camera/share/log），旧配置与已有 localRoot 保留；副账号绑定各自 fnOS 用户容器与 SMB 凭据、mDNS 实例名独立、KCP 端口自动避让；修复备份页设备名匹配与删除误拦；安装不再写系统 Samba 配置（改为检测并明确提示管理员配置）；端口被其他应用占用时明确报错，不再误报启动成功

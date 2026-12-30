@@ -118,11 +118,18 @@ case "$DATA" in
             local conf="/etc/samba/smb.custom.conf"
             [ -f "$conf" ] || return 0
             grep -q "smb-xiaomi.conf" "$conf" 2>/dev/null || return 0
-            cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
-            grep -v "smb-xiaomi.conf" "$conf" > "${conf}.new" \
-                && cat "${conf}.new" > "$conf" && rm -f "${conf}.new"
-            smbcontrol smbd reload-config 2>/dev/null || true
-            echo "已移除 smb.custom.conf 里的澎湃互联 include 行（SMB 共享随应用一并下线）"
+            # 普通用户没权限写 /etc/samba 时不要静默失败：残留一行 include 指向
+            # 已删文件，smbd 只会忽略，但要让用户知道可以手动清掉。
+            if cp -a "$conf" "${conf}.bak_$(date +%Y%m%d_%H%M%S)" 2>/dev/null \
+               && grep -v "smb-xiaomi.conf" "$conf" > "${conf}.new" 2>/dev/null \
+               && cat "${conf}.new" > "$conf" 2>/dev/null; then
+                rm -f "${conf}.new" 2>/dev/null || true
+                smbcontrol smbd reload-config 2>/dev/null || true
+                echo "已移除 smb.custom.conf 里的澎湃互联 include 行（SMB 共享随应用一并下线）"
+            else
+                rm -f "${conf}.new" 2>/dev/null || true
+                echo "提示：无权限修改 $conf；残留的澎湃互联 include 行可稍后手动删除（不影响系统 Samba）"
+            fi
         }
         smb_cleanup
         # 配置/日志/PID 属 @appdata，随应用一并清除（不可恢复）

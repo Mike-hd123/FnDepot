@@ -123,8 +123,9 @@ def smb_guard(fix=True):
     except OSError:
         out["warnings"].append("读不到 %s（应用启动时会重建）"
                                % os.path.basename(users_map.INCLUDE_FILE))
-    # 系统 custom.conf 里那一行 include 是安装回调（root）写的：缺失时手机端
-    # 会直接看到「共享不存在」，所以要在界面上明确报出来，别让它静默失败。
+    # 系统 custom.conf 里那一行 include 需要管理员配置（2026-12-30 起安装回调不再
+    # 代写系统 Samba：应用是低权用户，写进去就是「宣称成功但实际失败」，1.4.1 被驳回）。
+    # 缺失时手机端会直接看到「共享不存在」，所以要在界面上明确报出来 + 给可复制的命令。
     try:
         with open(users_map.SMB_CUSTOM_CONF, encoding="utf-8", errors="replace") as fh:
             sys_text = fh.read()

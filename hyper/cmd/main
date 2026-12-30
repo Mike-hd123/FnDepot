@@ -172,6 +172,15 @@ wait_port() {
   return 1
 }
 
+# 端口是否被「非本应用」占用（2026-12-30 按 1.4.1 审核驳回补）。
+# 不能靠 ss 拿监听 PID：应用是普通用户，ss 只显示端口不显示进程，
+# 所以用「端口在听 + 本应用进程不活」判定 —— 这两种信息都不需要 root。
+port_held_by_other() {
+  port_listening "$PORT" || return 1                       # 端口空闲，没问题
+  pid_alive "$PID_WEB" "server/console.py" && return 1     # 本应用自己占着，正常
+  return 0
+}
+
 init_layout() {
   mkdir -p "$VAR_DIR" "$LOGS_DIR" "$DATA_DIR" "$MIX_DIR/config" "$MIX_DIR/logs" "$MIX_DIR/run" "$HC_DATA" || die "无法创建运行时目录"
   validate_receive_dir
@@ -469,6 +478,11 @@ case "${1:-}" in
     init_layout
     migrate_layout
     ensure_storage_port
+    # 端口占用守护：被别的应用占了就明确失败并给出处理建议，
+    # 不要「后台进程建了 → 报启动成功 → 网关打过来 502」（1.4.1 审核驳回第 2 条）。
+    if port_held_by_other; then
+      die "启动失败：端口 ${PORT} 已被其他应用占用。请在「设置 → 服务端口」换成空闲端口，或先停止占用该端口的应用后重试。"
+    fi
     start_web
     start_hc
     if mixplay_service_enabled; then
@@ -478,6 +492,11 @@ case "${1:-}" in
     fi
     start_lyra
     if wait_port; then
+      # 二次确认：端口通了但本应用进程已退出 = 端口其实是别人的
+      if ! pid_alive "$PID_WEB" "server/console.py"; then
+        stop_all
+        die "启动失败：Web 控制台进程已退出，端口 ${PORT} 可能被其他进程占用（看 ${LOG_FILE}）"
+      fi
       log "started on port ${PORT}, receive_dir=${RECEIVE_DIR}"
       exit 0
     fi
