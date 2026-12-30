@@ -1,5 +1,5 @@
 appname                    = mike-hyper
-version                    = 1.4.2
+version                    = 1.4.3
 display_name               = 澎湃互联
 desc                       = 澎湃互联 —— 单入口中文控制台（经 fnOS 统一网关 /app/mike-hyper 访问，复用系统登录鉴权）：HyperConnect 设备发现与文件互传 + 小米妙播本机接收端 + 应用内小米账号扫码登录。妙播推流默认只绑本机局域网地址（可用 MH_SPEAKER_BIND 覆盖），桥接控制端口固定回环 127.0.0.1，不监听 0.0.0.0 与公网 IPv6。
 platform                   = x86
@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.2：SMB 共享改由应用自维护的私有 smbd 提供，不再写入系统 Samba 配置（普通应用权限下原本必然失败）；每个 fnOS 用户按账号隔离到各自共享根；启动时检测服务端口是否被占用并明确报错，不再误报成功；新增定向发现与协助广播（对端只需填一个地址）；新增监控管理、备份批次与回收站；界面精简。
+changelog                  = 1.4.3：SMB 改为应用自维护的私有 smbd（不写系统 Samba 配置），多用户按账号隔离各自共享根、共享根可在界面改成自己的路径，凭据由应用生成并随连接下发给手机、界面不再显示密码；副账号扫码后完整供给会话/身份/证书/存储与独立 KCP+mDNS，身份不再回退主账号也不再软链主身份；供给任一步失败即整体中止（不记 multiEnabled、不占端口、不起服务、不发云），状态在控制台可见；修正私有 smbd 共享段读不到而误报「系统里还没有 XiaomiStorage 共享」、以及 SMB 共享根把授权目录当默认路径的问题

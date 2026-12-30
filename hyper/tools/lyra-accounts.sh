@@ -99,20 +99,37 @@ prepare_account() {
   local dir="$VAR_DIR/accounts/$short"
   local ident="$dir/identity"
   mkdir -p "$ident"
-  for f in "$MAIN_IDENTITY"/*; do
-    local b; b="$(basename "$f")"
-    case "$b" in
-      account-uid.json) printf '{"account_uid": "%s"}\n' "$uid" > "$ident/$b" ;;
-      discovery-version.json) [ -f "$ident/$b" ] || cp "$f" "$ident/$b" ;;
+  # 2026-12-30 P0：以前把主 identity 的缺失文件软链过来（device-hash / cert2 /
+  # cert3 / signing-key…），副账号会变成主账号身份：cert3 的 CN uid_hash 仍是
+  # 主账号 → 握手 own_certificate_account_mismatch，mDNS 实例名也可能撞主账号。
+  # 现在只复制非身份文件；身份文件必须由供给流程自己生成 / 申请。
+  local b
+  for b in discovery-version.json discovery-version.lock; do
+    f="$MAIN_IDENTITY/$b"
+    [ -e "$f" ] || continue
+    if [ "$b" = "discovery-version.lock" ]; then
       # 锁文件必须每个身份各自一份普通文件：dfs_runtime 用 O_NOFOLLOW 打开，
       # 共享成符号链接会直接 ELOOP，存储配置每秒被拒。
-      discovery-version.lock)
-        if [ -L "$ident/$b" ]; then rm -f "$ident/$b"; fi
-        [ -e "$ident/$b" ] || : > "$ident/$b"
-        chmod 600 "$ident/$b"
-        ;;
-      *) [ -e "$ident/$b" ] || ln -s "$f" "$ident/$b" ;;
-    esac
+      if [ -L "$ident/$b" ]; then rm -f "$ident/$b"; fi
+      [ -e "$ident/$b" ] || : > "$ident/$b"
+      chmod 600 "$ident/$b"
+    else
+      if [ -L "$ident/$b" ]; then rm -f "$ident/$b"; fi
+      [ -f "$ident/$b" ] || cp "$f" "$ident/$b"
+    fi
+  done
+  # 清掉旧版本留下的、指向主 identity 的身份文件软链，交给供给流程重新生成。
+  for b in account-uid.json device-hash.bin signing-key.pem \
+           mijia-cert2.pem mijia-cert3.pem uni-did.txt admission-state.json; do
+    if [ -L "$ident/$b" ]; then rm -f "$ident/$b"; fi
+  done
+  # 身份不完整就不启动（不再用主身份顶替）。
+  for b in account-uid.json device-hash.bin signing-key.pem \
+           mijia-cert2.pem mijia-cert3.pem; do
+    if [ -L "$ident/$b" ] || [ ! -f "$ident/$b" ]; then
+      echo "identity incomplete for ${short}: missing $b" >&2
+      return 1
+    fi
   done
   "$PY_BIN" - "$VAR_DIR" "$key" "$uid" "$SHARE_ROOT" > "$dir/.owner" <<'PY'
 import json, os, sys
@@ -189,17 +206,41 @@ start_one() {
   local key="$1" uid="$2" folder="$3" port="$4"
   local dir="$VAR_DIR/accounts/${key:0:8}"
   local ident="$dir/identity"
-  prepare_account "$key" "$uid" "$folder"
+  prepare_account "$key" "$uid" "$folder" || return 1
+  # 副账号 mDNS 不能继承主账号的 advertiseKcpPort（否则广播的是主端口）。
+  # 只继承 advertiseHost / assistReachPort / displayName，KCP 端口固定为本账号端口。
+  # displayName 必须继承：storage_brand.storage_name() 读的就是这份文件里的 displayName，
+  # 缺了会回落到内置常量 STORAGE_NAME（"飞牛NAS"），副账号在手机上就显示成默认名而不是
+  # 本机名。端口类设置（advertiseKcpPort / dataPort / proxy* ）不能继承——每账号必须独立。
+  # 设备短 ID / mDNS 实例名：副账号与主账号共用 device-hash 时，两者算出来完全一样，
+  # 手机 mDNS 缓存按实例名去重、AppData 按 4 字节短 ID 去重，会把副账号当成主账号忽略。
+  # 这里用账号 key 前 8 位（本身就是 hex）当独立标识，保证实例名 / 短 ID / 云端记录三者一致。
+  local acct_instance
+  acct_instance="$(printf '%s' "${key:0:8}" | tr 'a-f' 'A-F')"
+  local acct_settings="$dir/lyra-settings.json"
+  "$PY_BIN" - "$SETTINGS_FILE" "$acct_settings" "$port" <<'PY'
+import json, sys
+src, dst, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    s = json.load(open(src, encoding='utf-8')).get('settings') or {}
+except Exception:
+    s = {}
+keep = {k: s[k] for k in ('advertiseHost', 'assistReachPort', 'displayName')
+        if s.get(k) not in (None, '')}
+keep['advertiseKcpPort'] = port
+json.dump({'settings': keep}, open(dst, 'w', encoding='utf-8'))
+PY
   if ! alive "$dir/kcp.pid"; then
     nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/mdns_advertiser.py" \
       --host "$KCP_HOST" --identity "$ident" --kcp-port "$port" --duration 0 \
       --link-medium "$LINK_MEDIUM" --assist-port 0 \
-      --settings-file "${VAR_DIR}/lyra-settings.json" \
+      --settings-file "$acct_settings" \
       >> "$dir/mdns.log" 2>&1 &
     echo $! > "$dir/mdns.pid"
     nohup "${PRIV[@]}" env PYTHONPATH="${PROTO}:${PYLIBS}" "$PY_BIN" "$PROTO/native_udp_server.py" \
       --identity "$ident" --host "$KCP_HOST" --port "$port" --duration 0 \
       --events "$dir/events.jsonl" --storage-config "$dir/lyra-storage.json" --account-storage \
+      --settings-file "$acct_settings" \
       >> "$dir/kcp.log" 2>&1 &
     echo $! > "$dir/kcp.pid"
     echo "started ${folder:0:12}.. port=$port"

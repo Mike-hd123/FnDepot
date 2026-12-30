@@ -481,12 +481,22 @@ if __name__=="__main__":
     parser.add_argument("--storage-config",type=Path)
     parser.add_argument("--account-storage",action="store_true")
     parser.add_argument("--settings-file",type=Path)
+    parser.add_argument("--device-short-id",
+                        help="Override the AppData 4-byte device label (8 uppercase hex chars). "
+                             "Required when a second Xiaomi account shares the main device-hash, "
+                             "otherwise both instances look identical to the phone's mDNS cache.")
     args=parser.parse_args()
     # Device/account fields come only from this NAS's authorized own identity.
     binding=json.loads((args.identity/"account-uid.json").read_text())
     device_hash=(args.identity/"device-hash.bin").read_bytes()
+    device_short_id=device_hash[:4].hex().upper()
+    if args.device_short_id:
+        text=str(args.device_short_id).strip().upper()
+        if len(text)!=8 or any(c not in "0123456789ABCDEF" for c in text):
+            raise SystemExit("Invalid --device-short-id (8 uppercase hex chars)")
+        device_short_id=text
     from storage_brand import STORAGE_NAME, STORAGE_VERSION, storage_name
-    own={"device_id":device_hash[:4].hex().upper().encode("ascii"),"has_account":True,
+    own={"device_id":device_short_id.encode("ascii"),"has_account":True,
         "account_id":hashlib.sha256(binding["account_uid"].encode()).digest()[:2].hex().upper().encode("ascii"),
         "device_type":20,"name":STORAGE_NAME,"os_version":STORAGE_VERSION}
     from cryptography import x509

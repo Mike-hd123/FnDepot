@@ -44,7 +44,7 @@
   });
 })();
 </script>
-<link rel="stylesheet" href="style.css?v=20261229ui3">
+<link rel="stylesheet" href="style.css?v=20261230ui2">
 <link rel="stylesheet" href="monitor.css?v=20261229ui3">
 </head>
 <body>
@@ -228,6 +228,7 @@
         </div>
         <div id="remotePlaceholder" class="empty">设备控制未开启：到「设置 → 广播与发现 → 广播开关」打开「设备控制」，服务会自动启动，这里显示手机画面。<a class="link-btn" href="#settings">前往设置</a></div>
         <div id="remoteAcctHint" class="banner warn hidden"></div>
+        <div id="remoteSecureHint" class="banner warn hidden"></div>
         <iframe id="remoteFrame" title="设备控制" src="about:blank" hidden></iframe>
         <!-- 只监听 127.0.0.1:18082，由控制台反代，不额外对外开端口（技术细节） -->
         <p class="note">画面走局域网直连；到「设置」关掉设备控制开关即可释放手机侧会话。</p>
@@ -272,6 +273,8 @@
       </div>
       <div class="panel">
         <div class="panel-head"><h3>云端注册</h3><span class="hint" id="regStatus">—</span></div>
+        <!-- 副账号供给结果（成功/失败原因）。多账号卡片仍停用，这里只读展示。 -->
+        <div id="secondaryStatus" class="bkp-accounts"></div>
         <!-- 2026-12-26 停用多账号切换：一个 fnOS 账号只对应一个小米账号，不需要在应用里切。
              回滚：删掉下面这段注释符号，同时把 app.js 里 loadAcctCurrent 的调用去掉。 -->
         <!--
@@ -317,7 +320,7 @@
       <div class="block-head"><span class="badge">04</span><h2>备份信息</h2></div>
       <div class="banner warn hidden" id="bkpMigrateBanner" role="status"></div>
       <div class="panel" id="bkpCapPanel">
-        <div class="panel-head"><h3>存储空间</h3><span class="hint" id="bkpRecvHint">读取中…</span></div>
+        <div class="panel-head"><h3>存储空间</h3></div>
         <div class="bkp-cap-heading"><span id="bkpDiskFree">可用 —</span></div>
         <div class="bkp-cap-figure"><b id="bkpTotalSize">—</b><span id="bkpDevCount">…</span></div>
         <div class="bkp-bar" id="bkpBar" role="img" aria-label="存储占用比例">
@@ -583,7 +586,7 @@
     <div class="actions"><button id="aboutClose" class="primary" type="button">我知道了</button></div>
   </div>
 </div>
-<script type="module" src="app.js?v=20261229ui4"></script>
+<script type="module" src="app.js?v=20261230ui3"></script>
 <script type="module" src="monitor.js?v=20261229ui4"></script>
 </body>
 </html>

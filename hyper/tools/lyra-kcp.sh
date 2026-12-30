@@ -111,51 +111,78 @@ alive() { alive_pid "$PIDFILE" "native_udp_server.py"; }
 adv_alive() { alive_pid "$PID_ADV" "mdns_advertiser.py"; }
 proxy_alive() { alive_pid "$PID_PROXY" "lyra_proxy.py"; }
 
-# 同网段代理配置（仅主 NAS 配置 proxyTargetHost 后启用）。
+# 同网段代理配置（主 NAS 配置 proxyPeers 或旧的 proxyTargetHost 后启用）。
+# proxyPeers: [{"host":..,"kcpListen":..,"kcpTarget":..,"smbListen":..,
+#               "smbTarget":..,"dataPort":..,"dataRange":..}, ...]
+# 旧字段 proxyTargetHost/proxyListenKcpPort/... 仍兼容，等价于单 peer。
 proxy_configured() {
   [ -f "$SETTINGS_FILE" ] && python3 - "$SETTINGS_FILE" <<'PYEOF' 2>/dev/null
 import json,sys
 try:
     d=json.load(open(sys.argv[1],encoding='utf-8')).get('settings') or {}
-    sys.exit(0 if d.get('proxyTargetHost') else 1)
+    peers=[p for p in (d.get('proxyPeers') or [])
+           if isinstance(p,dict) and str(p.get('host') or '').strip()]
+    sys.exit(0 if (peers or d.get('proxyTargetHost')) else 1)
 except Exception:
     sys.exit(1)
 PYEOF
 }
-proxy_settings() {
+# 每台 peer 输出一行：host kcpListen kcpTarget smbListen smbTarget dataPort dataRange
+proxy_peers() {
   python3 - "$SETTINGS_FILE" <<'PYEOF' 2>/dev/null
 import json,sys
 d=json.load(open(sys.argv[1],encoding='utf-8')).get('settings') or {}
-def val(key, default):
-    v=d.get(key, default)
-    return v if v is not None else default
-print(val('proxyTargetHost',''))
-print(val('proxyListenKcpPort',49521))
-print(val('proxyTargetKcpPort',49520))
-print(val('proxyListenSmbPort',1446))
-print(val('proxyTargetSmbPort',1445))
-print(val('proxyDataPort',49522))
-print(val('proxyDataPortRange',16))
+def num(v,default):
+    try:
+        x=int(v)
+    except (TypeError,ValueError):
+        return default
+    return x if x>0 else default
+rows=[]
+peers=d.get('proxyPeers')
+if isinstance(peers,list) and peers:
+    for p in peers:
+        if not isinstance(p,dict):
+            continue
+        host=str(p.get('host') or '').strip()
+        if not host:
+            continue
+        rows.append((host,num(p.get('kcpListen'),49521),num(p.get('kcpTarget'),49520),
+                     num(p.get('smbListen'),1446),num(p.get('smbTarget'),1445),
+                     num(p.get('dataPort'),49522),num(p.get('dataRange'),1)))
+else:
+    host=str(d.get('proxyTargetHost') or '').strip()
+    if host:
+        rows.append((host,num(d.get('proxyListenKcpPort'),49521),
+                     num(d.get('proxyTargetKcpPort'),49520),
+                     num(d.get('proxyListenSmbPort'),1446),
+                     num(d.get('proxyTargetSmbPort'),1445),
+                     num(d.get('proxyDataPort'),49522),
+                     num(d.get('proxyDataPortRange'),1)))
+seen=set()
+for row in rows:
+    if row[0] in seen:
+        continue
+    seen.add(row[0])
+    print('%s %d %d %d %d %d %d' % row)
 PYEOF
 }
 start_proxy() {
   proxy_configured || return 0
   proxy_alive && return 0
-  local target listen_kcp target_kcp listen_smb target_smb data_port data_range
-  {
-    IFS= read -r target
-    IFS= read -r listen_kcp
-    IFS= read -r target_kcp
-    IFS= read -r listen_smb
-    IFS= read -r target_smb
-    IFS= read -r data_port
-    IFS= read -r data_range
-  } < <(proxy_settings)
-  [ -n "$target" ] || return 0
+  local -a udp_args tcp_args
+  udp_args=(); tcp_args=()
+  local host listen_kcp target_kcp listen_smb target_smb data_port data_range
+  while read -r host listen_kcp target_kcp listen_smb target_smb data_port data_range; do
+    [ -n "$host" ] || continue
+    udp_args+=("--udp" "${listen_kcp}@${host}:${target_kcp}")
+    udp_args+=("--udp-range" "${data_port}@${host}:${data_range}")
+    tcp_args+=("--tcp" "${listen_smb}@${host}:${target_smb}")
+  done < <(proxy_peers)
+  [ "${#udp_args[@]}" -gt 0 ] || return 0
   nohup "${PRIV[@]}" "$PY_BIN" "$PROTO/lyra_proxy.py" \
-    --listen-host "$KCP_HOST" --target-host "$target" --bind-host "$KCP_HOST" \
-    --udp "${listen_kcp}:${target_kcp}" --udp-range "${data_port}:${data_range}" \
-    --tcp "${listen_smb}:${target_smb}" >> "$LOG_PROXY" 2>&1 &
+    --listen-host "$KCP_HOST" --bind-host "$KCP_HOST" \
+    "${udp_args[@]}" "${tcp_args[@]}" >> "$LOG_PROXY" 2>&1 &
   echo $! > "$PID_PROXY"
 }
 stop_proxy() {

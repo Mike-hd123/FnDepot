@@ -294,6 +294,12 @@ class Supervisor:
         return True
 
     def ensure_go2rtc(self, specs, accounts):
+        if not specs:
+            # 一个镜头都没有时不该拉起 go2rtc：白占 1984/8554/18554 三个本地端口。
+            # 2026-12-31：全局开关已关、镜头数为 0，它照样常驻。
+            self.go2rtc_hash = ""
+            self.stop_go2rtc()
+            return
         text = build_yaml(specs, accounts)
         digest = str(abs(hash(text)))
         try:

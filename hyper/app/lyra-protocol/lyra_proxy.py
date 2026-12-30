@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""Same-subnet relay for a peer NAS's Lyra KCP, DFS data and SMB ports.
+"""Same-subnet relay for peer NAS's Lyra KCP, DFS data and SMB ports.
 
 The Xiaomi client only connects to devices it considers on its local link.
 This relay lets MePro advertise a peer NAS under MePro's LAN address while
 forwarding the peer's real KCP, DFS data and SMB traffic to the peer NAS.
 Each UDP client gets its own upstream socket, so multiple clients and fixed
 KCP conv values do not collide.
+
+Multi-peer (2026-12-30): a single process can now relay several peers at once
+by writing the upstream host into each port pair:
+
+    --udp 49521@192.168.2.2:49520 --udp 49541@192.168.6.2:49520
+    --tcp 1446@192.168.2.2:1445   --tcp 1447@192.168.6.2:1445
+
+The bare LISTEN:TARGET form keeps working and falls back to --target-host, so
+existing one-peer setups need no change.
 """
 import argparse
 import selectors
@@ -125,59 +134,84 @@ def tcp_forwarder(listen_host, listen_port, target_host, target_port):
                          args=(client, (target_host, target_port)), daemon=True).start()
 
 
+def split_host(text):
+    """'49521@192.168.2.2' -> (49521, '192.168.2.2'); '49521' -> (49521, None)."""
+    if "@" in text:
+        head, host = text.split("@", 1)
+        host = host.strip()
+    else:
+        head, host = text, None
+    return int(head), (host or None)
+
+
 def parse_port_pair(text):
     try:
-        listen, target = text.split(":", 1)
-        listen, target = int(listen), int(target)
+        listen_text, target = text.rsplit(":", 1)
+        listen, host = split_host(listen_text)
+        target = int(target)
     except (ValueError, AttributeError):
-        raise argparse.ArgumentTypeError("expected LISTEN:TARGET")
+        raise argparse.ArgumentTypeError("expected LISTEN[@HOST]:TARGET")
     if not (1 <= listen <= 65535 and 1 <= target <= 65535):
         raise argparse.ArgumentTypeError("port out of range")
-    return listen, target
+    return listen, host, target
 
 
 def parse_port_range(text):
     try:
-        start, count = text.split(":", 1)
-        start, count = int(start), int(count)
+        start_text, count = text.rsplit(":", 1)
+        start, host = split_host(start_text)
+        count = int(count)
     except (ValueError, AttributeError):
-        raise argparse.ArgumentTypeError("expected START:COUNT")
+        raise argparse.ArgumentTypeError("expected START[@HOST]:COUNT")
     if not (1 <= start <= 65535 and 1 <= count <= 256 and start + count - 1 <= 65535):
         raise argparse.ArgumentTypeError("range out of bounds")
-    return start, count
+    return start, count, host
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--listen-host", required=True)
-    parser.add_argument("--target-host", required=True)
+    parser.add_argument("--target-host",
+                        help="default upstream host; may be omitted when every "
+                             "port pair carries its own @HOST")
     parser.add_argument("--bind-host", help="source address for upstream sockets")
     parser.add_argument("--udp", action="append", type=parse_port_pair, default=[],
-                        metavar="LISTEN:TARGET")
+                        metavar="LISTEN[@HOST]:TARGET")
     parser.add_argument("--udp-range", action="append", type=parse_port_range, default=[],
-                        metavar="START:COUNT",
+                        metavar="START[@HOST]:COUNT",
                         help="forward the same port range on listen and target hosts")
     parser.add_argument("--tcp", action="append", type=parse_port_pair, default=[],
-                        metavar="LISTEN:TARGET")
+                        metavar="LISTEN[@HOST]:TARGET")
     args = parser.parse_args()
     if not args.udp and not args.udp_range and not args.tcp:
         parser.error("at least one --udp or --tcp pair is required")
+
+    # 每台 peer 的目标主机：pair 自带的 @HOST 优先，否则用 --target-host。
+    def upstream_host(pair_host):
+        host = pair_host or args.target_host
+        if not host:
+            parser.error("--target-host is required unless every --udp/--tcp/"
+                         "--udp-range carries its own @HOST")
+        return host
+
     threads = []
-    for start, count in args.udp_range:
+    for start, count, pair_host in args.udp_range:
+        host = upstream_host(pair_host)
         for port in range(start, start + count):
             threads.append(threading.Thread(
                 target=udp_forwarder,
-                args=(args.listen_host, port, args.target_host, port, args.bind_host),
+                args=(args.listen_host, port, host, port, args.bind_host),
                 daemon=True))
-    for listen, target in args.udp:
+    for listen, pair_host, target in args.udp:
         threads.append(threading.Thread(
             target=udp_forwarder,
-            args=(args.listen_host, listen, args.target_host, target, args.bind_host),
+            args=(args.listen_host, listen, upstream_host(pair_host), target,
+                  args.bind_host),
             daemon=True))
-    for listen, target in args.tcp:
+    for listen, pair_host, target in args.tcp:
         threads.append(threading.Thread(
             target=tcp_forwarder,
-            args=(args.listen_host, listen, args.target_host, target),
+            args=(args.listen_host, listen, upstream_host(pair_host), target),
             daemon=True))
     for thread in threads:
         thread.start()

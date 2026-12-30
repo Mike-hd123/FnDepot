@@ -1428,6 +1428,20 @@ $('#saveTransferSettings') && $('#saveTransferSettings').addEventListener('click
 
 // ---- 设备控制（HyperClix 远程控制）----
 let remoteAutoStarted = false;
+// 画面解码依赖 WebCodecs，而 Chrome 只在安全上下文（HTTPS 或 localhost）暴露它。
+// 局域网 IP + http:// 时 'VideoDecoder' in window 直接是 false，上游页面会显示
+// 「浏览器不支持 WebCodecs」，容易被当成浏览器问题。这里给出真实原因和可行入口。
+function remoteCodecIssue() {
+  if ('VideoDecoder' in window) return null;
+  if (!window.isSecureContext) {
+    return {
+      msg: '当前是 HTTP 访问。Chrome 只在 HTTPS 或 localhost 下提供画面解码能力（WebCodecs），'
+         + '所以用局域网 IP 的 http:// 打开时解码器不存在。改用 HTTPS 打开本应用即可：',
+      href: 'https://' + location.hostname + (API_BASE || '') + '/#remote',
+    };
+  }
+  return { msg: '此浏览器不支持画面解码（需要 Chrome 或 Edge 94+）。', href: '' };
+}
 function renderRemote(r) {
   const state = $('#remoteState');
   if (!state) return;
@@ -1443,6 +1457,29 @@ function renderRemote(r) {
     ph.innerHTML = isAdmin()
       ? '设备控制未开启：到「设置 → 广播与发现 → 广播开关」打开「设备控制」，服务会自动启动，这里显示手机画面。<a class="link-btn" href="#settings">前往设置</a>'
       : '设备控制未开启，请管理员到「设置 → 广播与发现 → 广播开关」打开「设备控制」。';
+  }
+  // 2026-12-30：画面解码走 WebCodecs，而 Chrome 只在**安全上下文**（HTTPS 或
+  // localhost）暴露 VideoDecoder。从局域网 IP 用 http:// 打开时它是 undefined，
+  // 上游页面只会显示「浏览器不支持 WebCodecs」——看着像浏览器问题，其实是访问方式。
+  // 这里提前识别：不给用户看那句误导提示，直接给出可点的 HTTPS 入口。
+  // 只有服务真在跑才提示解码问题；没开时占位文案已经够说明。
+  const issue = r.running ? remoteCodecIssue() : null;
+  const secHint = $('#remoteSecureHint');
+  if (secHint) {
+    if (issue) {
+      secHint.classList.remove('hidden');
+      secHint.innerHTML = esc(issue.msg)
+        + (issue.href ? ' <a class="link-btn" href="' + esc(issue.href) + '">用 HTTPS 打开</a>' : '');
+    } else {
+      secHint.classList.add('hidden');
+    }
+  }
+  if (issue) {
+    // 解不了码就别把上游页面塞进来，否则用户只会看到「浏览器不支持」。
+    if (ph) ph.hidden = true;
+    const f = $('#remoteFrame');
+    if (f) { f.hidden = true; f.src = 'about:blank'; }
+    return;
   }
   const acctHint = $('#remoteAcctHint');
   if (acctHint) {
@@ -1461,6 +1498,7 @@ function attachRemoteFrame() {
   frame.hidden = false;
   // API_BASE 兼顾端口入口（/）与统一网关（/app/mike-hyper/）。
   frame.src = API_BASE + '/control/?t=' + Date.now();
+  watchRemoteFrameRatio();
 }
 function detachRemoteFrame() {
   const frame = $('#remoteFrame');
@@ -1469,7 +1507,59 @@ function detachRemoteFrame() {
   const ph = $('#remotePlaceholder');
   ph.hidden = false;
   ph.textContent = '设备控制未运行，请到「设置」页开启开关';
+  stopRemoteRatioWatch();
 }
+
+/* 画面比例自适应（2026-12-30）
+   被控制设备是手机时是竖长条，是平板时是横屏。外层 iframe 的高度以前写死成
+   calc(100vh - 340px)，平板横屏就变成上下大片留白、画面缩在中间。
+   这里同源读上游 canvas 的真实像素尺寸（control 页与本应用同域），按比例反算
+   iframe 高度：横向设备变矮、竖向设备变高，画面始终填满宽度。 */
+let remoteRatioTimer = 0;
+let remoteRatioLast = '';
+function fitRemoteFrame() {
+  const frame = $('#remoteFrame');
+  if (!frame || frame.hidden) return;
+  let canvas = null;
+  try {
+    const doc = frame.contentDocument;
+    canvas = doc && doc.getElementById('screen');
+  } catch (_) { return; }        // 跨域（理论上不会）时安静退出
+  if (!canvas || !canvas.width || !canvas.height) return;
+  const ratio = canvas.width / canvas.height;          // 宽/高
+  const width = frame.clientWidth || (frame.parentElement && frame.parentElement.clientWidth) || 0;
+  if (!width || !ratio) return;
+  const maxH = Math.max(320, window.innerHeight - 300);
+  const minH = 260;
+  // 上游页面给 canvas 的可用高度是 100vh-90（header+footer+padding），
+  // 所以 iframe 高度要在「画布按比例需要的高度」之上再把那 90 还回去，
+  // 否则画布会被自己的 max-height 压小、上下又留白。
+  const CHROME = 96;
+  let h = Math.round((width - 24) / ratio) + CHROME;
+  if (h > maxH) h = maxH;                              // 超宽画面不让它把页面撑爆
+  if (h < minH) h = minH;
+  const key = canvas.width + 'x' + canvas.height + '@' + width + ':' + h;
+  if (key === remoteRatioLast) return;
+  remoteRatioLast = key;
+  frame.style.height = h + 'px';
+}
+function watchRemoteFrameRatio() {
+  stopRemoteRatioWatch();
+  const frame = $('#remoteFrame');
+  if (!frame) return;
+  // iframe 载入后上游要等连接成功才改 canvas 尺寸，所以轮询而不是只看一次。
+  remoteRatioTimer = setInterval(fitRemoteFrame, 700);
+  frame.addEventListener('load', fitRemoteFrame);
+  fitRemoteFrame();
+}
+function stopRemoteRatioWatch() {
+  if (remoteRatioTimer) { clearInterval(remoteRatioTimer); remoteRatioTimer = 0; }
+  remoteRatioLast = '';
+  const frame = $('#remoteFrame');
+  if (frame) frame.style.height = '';        // 交回 CSS 默认高度
+}
+// 窗口尺寸变了要重算（平板旋转、浏览器缩放都会改可用高度）
+window.addEventListener('resize', fitRemoteFrame);
 async function ensureRemote() {
   // 进入页面只读状态：启停由「设置」页的设备控制开关负责
   const st = await api('/api/remote/status');
@@ -1565,7 +1655,7 @@ async function applyPickedDir(path) {
 
 // 授权/选择器失败时把宿主返回的原文回传后端写日志 —— 这类失败后端收不到请求，
 // 不落一条日志的话事后完全无法判断卡在哪一层。
-const APP_VERSION = '20261229ui4';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
+const APP_VERSION = '20261230ui3';   // 与 index.html 的 ?v= 保持一致，排障时核对前端版本
 function reportClientError(tag, msg, extra) {
   try {
     api('/api/diag/client', {
@@ -1885,6 +1975,24 @@ async function loadAcctCurrent() {
 }
 
 // 文件管理页：账号列表（登录态 / 同时在线 / 删除）—— 已停用，保留代码供回滚
+// 副账号供给结果（成功 / 失败原因）只读展示：多账号卡片停用后，至少让
+// 管理员能看到副账号到底供给成功没有，不用 SSH 翻日志。
+function renderSecondaryStatus(items, tagOf) {
+  const box = document.getElementById('secondaryStatus');
+  if (!box) return;
+  const secs = (items || []).filter((x) => x.multiEnabled || x.provision);
+  if (!secs.length) { box.innerHTML = ''; return; }
+  box.innerHTML = '<div class="panel-sec-head"><b>副账号供给</b></div>' + secs.map((x) => {
+    const p = x.provision || null;
+    const sub = x.subservice || {};
+    const ok = p ? !!p.ok : (sub.kcp && sub.mdns);
+    const state = ok ? '<span class="bkp-online">● 供给完成</span>'
+      : '<span class="warn">● 供给失败</span>';
+    const detail = p && p.message ? '<div class="note">' + esc(p.message) + '</div>' : '';
+    return '<div class="bkp-account">尾号 ' + esc(tagOf(x)) + ' ' + state + detail + '</div>';
+  }).join('');
+}
+
 async function loadAccountList() {
   // 2026-12-26 多账号切换停用：index.html 里 #acctList 已注释掉。
   // 但 bkActiveFolder / bkDevices 是备份页和回收站筛账号的依据，必须照样备好，
@@ -1903,6 +2011,7 @@ async function loadAccountList() {
     bkpLoadTrash().catch(() => {});
   }
   const tagOf = (x) => x.uidLast4 || (String(x.folder || '').replace(/^小米账号-/, '').split('-')[0] || '----');
+  renderSecondaryStatus(items, tagOf);
   if (!items.length) {
     if (box) box.innerHTML = '<div class="empty">还没有登记过账号' +
       (r && r.loggedIn ? '（当前已登录，可点「登记当前账号」）' : '') + '</div>';
@@ -2237,8 +2346,6 @@ async function loadBackupInfo() {
   bkDevices = r.devices || [];
   // 账号卡里要列「这个账号下的设备」，设备列表晚到时补渲染一次
   if (document.getElementById('bkpAccountSelect')) loadBkpAccountFilter();
-  set('bkpRecvHint', r.receiver_enabled === null ? '接收服务状态未知'
-    : (r.receiver_enabled ? (r.receiver_paused ? '接收服务已暂停' : '接收服务运行中') : '接收服务已停用'));
   set('bkpTotalSize', r.total_size_human || '0 B');
   set('bkpDevCount', ((r.devices || []).filter((d) => d.has_backup).length) + ' 台设备有备份');
   // 保留份数改成可编辑：用户正在输入时别被定时刷新覆盖
