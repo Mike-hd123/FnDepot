@@ -1,5 +1,5 @@
 appname                    = mike-hyper
-version                    = 1.4.2
+version                    = 1.4.3
 display_name               = 澎湃互联
 desc                       = 澎湃互联 —— 单入口中文控制台（经 fnOS 统一网关 /app/mike-hyper 访问，复用系统登录鉴权）：HyperConnect 设备发现与文件互传 + 小米妙播本机接收端 + 应用内小米账号扫码登录。妙播推流默认只绑本机局域网地址（可用 MH_SPEAKER_BIND 覆盖），桥接控制端口固定回环 127.0.0.1，不监听 0.0.0.0 与公网 IPv6。
 platform                   = x86
@@ -17,4 +17,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = mike-hyper.panel
 micro_app                  = true
 disable_authorization_path = false
-changelog                  = 1.4.2：数据路径统一到应用 share（backup/camera/share/log），旧配置与已有 localRoot 保留；副账号绑定各自 fnOS 用户容器与 SMB 凭据、mDNS 实例名独立、KCP 端口自动避让；修复备份页设备名匹配与删除误拦；安装不再写系统 Samba 配置（改为检测并明确提示管理员配置）；端口被其他应用占用时明确报错，不再误报启动成功
+changelog                  = 1.4.3：SMB 改为应用自维护的私有 smbd（不再写系统 Samba 配置），多用户按账号隔离各自根目录、密码由应用随机生成、共享根可在界面改成自己的路径；副账号扫码后自动补齐会话/身份/证书/存储配置与独立 KCP+mDNS 广播；修正 SMB 共享根把授权目录当默认路径的问题
