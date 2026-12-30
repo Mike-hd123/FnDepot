@@ -194,6 +194,21 @@ PY
 # `smbd can not open secrets.tdb, error code 13`）。目录属主对的话删得掉。
 fix_ownership() {
   [ "$(id -u)" = "0" ] && return 0
+  # 历史遗留：旧 root 模式跑过 smbd，lock/ ncalrpc/ private/ 可能是 root 属主。
+  # 非属主无法 chmod（EPERM），Samba 会报 invalid permissions on directory 直接退出。
+  # 这些目录全是运行时状态（锁/管道/机器账号），移走让 smbd 以当前身份重建即可。
+  local d ts
+  ts="$(date +%Y%m%d_%H%M%S)"
+  for d in lock ncalrpc private state cache run; do
+    if [ -e "$SB_DIR/$d" ] && [ ! -O "$SB_DIR/$d" ]; then
+      mv "$SB_DIR/$d" "$SB_DIR/$d.orphan_$ts" 2>/dev/null || {
+        echo "无法移走 $SB_DIR/$d（属主不是当前用户）" >&2
+        return 1
+      }
+    fi
+  done
+  mkdir -p "$SB_DIR/private" "$SB_DIR/lock/msg.lock" "$SB_DIR/lock/msg.sock" \
+           "$SB_DIR/state" "$SB_DIR/cache" "$SB_DIR/run" "$SB_DIR/ncalrpc/np" 2>/dev/null || true
   # samba 4.22 对 msg.sock / ncalrpc/np 有严格权限要求（必须 0700），
   # 否则启动直接退出：invalid permissions on directory ... has 0755 should be 0700
   chmod 700 "$SB_DIR/private" "$SB_DIR/lock/msg.sock" "$SB_DIR/ncalrpc/np" 2>/dev/null || true
