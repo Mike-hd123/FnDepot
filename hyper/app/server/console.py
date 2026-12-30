@@ -1734,6 +1734,7 @@ def account_poll(sid, gw=None):
             # 副账号也要绑定到当前 fnOS 用户：否则该用户 _user_account_uid() 为空，
             # 看不到自己账号的设备、互传全 403（2026-12-28 修 P1#3）。
             bind_error = ""
+            prov_started = False
             try:
                 uid = str((gw or {}).get("uid") or "")
                 xuid = str(cred.get("userId") or "")
@@ -1745,6 +1746,15 @@ def account_poll(sid, gw=None):
                         bind_error = reason
                     else:
                         users_map.sync_share(uid)
+                        # 副账号的完整供给（会话落档 / identity / 证书 / storage /
+                        # 独立 KCP+mDNS）放后台跑：证书申请要访问小米服务器，
+                        # 同步做会把扫码轮询卡住（这里本身是 35s long poll）。
+                        # 2026-12-30 修：以前这里直接 return，副账号手机永远发现不了。
+                        threading.Thread(
+                            target=_provision_secondary_bg,
+                            args=(uid, str((gw or {}).get("name") or ""), key, dict(cred)),
+                            daemon=True).start()
+                        prov_started = True
             except Exception as exc:
                 bind_error = "绑定失败：%s" % exc
             with ACCOUNT_LOCK:
@@ -1766,6 +1776,7 @@ def account_poll(sid, gw=None):
                 "error": res.get("_error", ""),
                 "secondary": True,
                 "bound": True,
+                "provision": prov_started,
                 "note": "已作为副账号加入互传；妙播/音箱/备份仍归主账号",
             }
         # —— 以下副作用只对主账号执行 ——
@@ -1921,6 +1932,344 @@ BACKUP_ACCOUNTS = os.path.join(VAR_DIR, "backup-accounts.json")
 def _backup_account_key(uid):
     """与 lyra-protocol/managed_storage.storage_account_key 同一算法。"""
     return hashlib.sha256(b"guicang/storage-account/v1\0" + uid.encode("ascii")).hexdigest()
+
+
+def _secondary_identity_root(key):
+    """副账号 identity 的父目录：accounts/<key8>（每账号一份，与主 identity 平级）。"""
+    return os.path.join(VAR_DIR, "accounts", str(key or "")[:8])
+
+
+def _snapshot_secondary_session(xuid, key, cred):
+    """把副账号的小米会话落档到 backup-accounts/<key>/session.json。
+
+    tools/lyra-accounts.sh 的 list_accounts 要求这个文件在，否则副账号不会被起
+    任何子服务（没有 KCP 监听、没有 mDNS 广播 → 手机根本发现不了这台 NAS）。
+    HC 按 userId 分目录存会话：主账号在根上，副账号在 accounts/<userId>/。
+    """
+    dst_dir = os.path.join(ACCOUNT_SESSIONS_DIR, key)
+    dst = os.path.join(dst_dir, "session.json")
+    if os.path.isfile(dst):
+        return True, ""
+    try:
+        os.makedirs(dst_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        return False, "创建会话目录失败：%s" % exc
+    src = os.path.join(HC_ACCOUNT_DIR, "accounts", str(xuid), "session.json")
+    data = None
+    if os.path.isfile(src):
+        try:
+            data = json.loads(open(src, encoding="utf-8").read())
+        except (OSError, ValueError):
+            data = None
+    if not isinstance(data, dict):
+        # HC 那边还没落盘时，用扫码结果构造一份最小会话（字段名与主会话一致，
+        # miconnect_publish 需要 userId/cUserId/serviceToken/ssecurity/passToken，
+        # 缺的字段由后续 publish 自己补）。
+        data = {
+            "userId": str(xuid),
+            "cUserId": str(cred.get("cUserId") or ""),
+            "passToken": str(cred.get("passToken") or ""),
+            "nickName": str(cred.get("nickName") or ""),
+        }
+    if not str(data.get("userId") or "").isdigit():
+        return False, "会话缺少合法 userId"
+    tmp = dst + ".tmp.%d" % os.getpid()
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    except OSError as exc:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False, "写会话失败：%s" % exc
+    return True, ""
+
+
+def _record_secondary_account(xuid, key, name, cred):
+    """把副账号登记进 backup-accounts 并置 multiEnabled（list_accounts 的必要条件）。"""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    items = load_backup_accounts()
+    cur = next((x for x in items if x.get("accountKey") == key), None)
+    if cur is None:
+        cur = {"accountKey": key, "uid": str(xuid), "uidLast4": str(xuid)[-4:],
+               "folder": _account_folder_name(xuid, key), "firstAt": now, "count": 0}
+        items.append(cur)
+    cur["lastAt"] = now
+    cur["count"] = int(cur.get("count") or 0) + 1
+    cur["multiEnabled"] = True
+    if name:
+        cur["displayName"] = str(name)
+    save_backup_accounts(items)
+    try:
+        ensure_account_ports()
+    except Exception:
+        pass
+    return cur
+
+
+def _ensure_secondary_identity(key, xuid):
+    """副账号 identity：已存在且账号对得上就跳过（保留现有配置），否则生成全新的。
+
+    每个副账号一份独立 device-hash + signing-key + uni-did。不能按
+    tools/lyra-accounts.sh prepare_account 的软链方案：那样 cert3 还是主账号的，
+    CN 里的 uid_hash 按主账号算，握手会 own_certificate_account_mismatch /
+    peer_not_same_account。
+    """
+    root = _secondary_identity_root(key)
+    binding = os.path.join(root, "identity", "account-uid.json")
+    if os.path.isfile(binding):
+        try:
+            if str(json.load(open(binding, encoding="utf-8")).get("account_uid") or "") == str(xuid):
+                return True, ""
+        except (OSError, ValueError):
+            pass
+    sys.path.insert(0, os.path.join(APP_DIR, "lyra-protocol"))
+    try:
+        from pathlib import Path
+        from lab_identity import csr_for_account
+        csr_for_account(Path(os.path.join(root, "identity")), str(xuid))
+    except Exception as exc:
+        return False, "生成 identity 失败：%s" % str(exc)[:160]
+    return True, ""
+
+
+def _credentials_from_session(key, cred):
+    """从 backup-accounts/<key>/session.json 构造 enroll 需要的 4 元组。
+
+    留档会话里已经有 ssecurity / serviceToken / cUserId（snapshot_account_session
+    存的是完整登录态），所以申请证书不需要重新扫码，也不需要拿 passToken 去换。
+    """
+    path = os.path.join(ACCOUNT_SESSIONS_DIR, str(key or ""), "session.json")
+    try:
+        data = json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    ssecurity = str(data.get("ssecurity") or "")
+    service_token = str(data.get("serviceToken") or "")
+    c_user_id = str(data.get("cUserId") or "")
+    user_id = str(data.get("userId") or "")
+    if not (ssecurity and service_token and c_user_id and user_id.isdigit()):
+        return None
+    try:
+        import requests
+    except ImportError:
+        return None
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 Chrome/131 Safari/537.36"})
+    session.cookies.set("serviceToken", service_token, domain=".xiaomi.com",
+                        path="/", secure=True)
+    session.cookies.set("cUserId", c_user_id, domain=".xiaomi.com", path="/")
+    authorized = {"userId": user_id, "cUserId": c_user_id, "ssecurity": ssecurity}
+    pass_token = str((cred or {}).get("passToken") or "")
+    if pass_token:
+        authorized["passToken"] = pass_token
+    return session, authorized, c_user_id, service_token
+
+
+def _credentials_from_pass_token(cred):
+    """用 passToken 复用小米会话（免扫码），返回 enroll 需要的 4 元组。
+
+    参考 qr_directory_probe.authorize 的扫码流程，只是跳过扫码：
+    passToken 设进 cookie 后访问 serviceLogin，小米会直接放行并跳转。
+    拿不到就返回 None（让调用方提示重新扫码），不影响已有配置。
+    """
+    try:
+        import requests
+    except ImportError:
+        return None
+    pass_token = str((cred or {}).get("passToken") or "")
+    if not pass_token:
+        return None
+    try:
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 Chrome/131 Safari/537.36"})
+        device_id = _account_device_id()
+        for domain in (".xiaomi.com", ".mi.com"):
+            session.cookies.set("passToken", pass_token, domain=domain,
+                                path="/", secure=True)
+            if device_id:
+                session.cookies.set("deviceId", device_id, domain=domain,
+                                    path="/", secure=True)
+
+        # ① serviceLogin：拿 _sign / qs / callback
+        r = session.get(ACCOUNT_BASE_URL + "/pass/serviceLogin",
+                        params={"sid": "miconnect", "_json": "true"}, timeout=20)
+        login = json.loads(_account_strip(r.text))
+        if not (login.get("_sign") and login.get("qs") and login.get("callback")):
+            return None
+
+        # ② longPolling/loginUrl：带 passToken 后小米可能直接给 ssecurity
+        params = {"sid": "miconnect", "_json": "true",
+                  **{k: login[k] for k in ("_sign", "callback", "qs") if k in login}}
+        r2 = session.get(ACCOUNT_BASE_URL + "/longPolling/loginUrl",
+                         params=params, timeout=25)
+        qr = json.loads(_account_strip(r2.text))
+
+        authorized = None
+        if qr.get("code") == 0 and qr.get("ssecurity"):
+            authorized = qr
+        else:
+            # ③ 免扫码：直接访问 loginUrl，让 passToken 生效并跳转
+            login_url = qr.get("loginUrl") or ""
+            if not login_url:
+                return None
+            r3 = session.get(login_url, timeout=25, allow_redirects=True)
+            try:
+                payload = json.loads(_account_strip(r3.text))
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and payload.get("ssecurity"):
+                authorized = payload
+
+        if not isinstance(authorized, dict) or not authorized.get("ssecurity"):
+            return None
+
+        # ④ 完成 service login，拿 serviceToken
+        location = authorized.get("location") or ""
+        if location:
+            session.get(location, timeout=20, allow_redirects=True)
+        token = next((c.value for c in session.cookies
+                      if c.name == "serviceToken"), None)
+        user = authorized.get("cUserId") or next(
+            (c.value for c in session.cookies if c.name == "cUserId"), None)
+        if not token or not user:
+            return None
+        return session, authorized, user, token
+    except Exception:
+        return None
+
+
+def _enroll_secondary_certificates(key, cred):
+    """给副账号申请 cert2/cert3（证书 CN 的 uid_hash 必须按副账号算）。
+
+    已有证书就跳过。申请需要完整 session（ssecurity + serviceToken），
+    account_poll 只拿到 passToken，所以用 passToken 复用会话；拿不到就返回失败，
+    让调用方提示「需要重新扫码」，不影响已有配置。
+    """
+    ident = os.path.join(_secondary_identity_root(key), "identity")
+    if (os.path.isfile(os.path.join(ident, "mijia-cert3.pem"))
+            and os.path.isfile(os.path.join(ident, "mijia-cert2.pem"))):
+        return True, ""
+    # 优先用留档会话（含 ssecurity/serviceToken，免扫码）；退化到 passToken 复用。
+    credentials = _credentials_from_session(key, cred) or _credentials_from_pass_token(cred)
+    if not credentials:
+        return False, "无法用 passToken 复用会话，需要重新扫码"
+    sys.path.insert(0, os.path.join(APP_DIR, "lyra-protocol"))
+    from installation_identity import enroll
+    enroll(_secondary_identity_root(key), credentials)
+    return True, ""
+
+
+def _ensure_secondary_storage(uid, xuid, key):
+    """副账号的 accounts/<key8>/lyra-storage.json（DFS 配置，accountKey 必须对得上）。"""
+    root_dir = _secondary_identity_root(key)
+    path = os.path.join(root_dir, "lyra-storage.json")
+    if os.path.isfile(path):
+        return True, ""
+    try:
+        os.makedirs(root_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        return False, "创建账号目录失败：%s" % exc
+    uid = str(uid or "")
+    try:
+        import user_settings
+        root = str(user_settings.backup_root(uid) or "").rstrip("/")
+    except Exception:
+        root = ""
+    if not root:
+        root = users_map.share_path(uid)
+    if not root:
+        root = backup_info.user_container(uid)
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError:
+        pass
+    smb_cfg = users_map.smb(uid) or {}
+    cfg = {
+        "user": str(smb_cfg.get("user") or ""),
+        "port": 1445,
+        "share": users_map.HYPER_SHARE,
+        "directory": "backups",
+        "localRoot": root,
+        "accountKey": key,
+        "enabled": True,
+        "smbProfile": os.path.join(VAR_DIR, "users", uid, "profile.json"),
+    }
+    try:
+        paths.atomic_write_text(path, json.dumps(cfg, ensure_ascii=False, indent=2), 0o600)
+    except OSError as exc:
+        return False, "写存储配置失败：%s" % exc
+    return True, ""
+
+
+def _start_account_services():
+    """起（或重启）账号级子服务：KCP 监听 + mDNS 广播。"""
+    script = os.path.join(APP_DIR, "tools", "lyra-accounts.sh")
+    if not os.path.isfile(script):
+        return False, "缺少 lyra-accounts.sh"
+    try:
+        r = subprocess.run(["bash", script, "start"], capture_output=True,
+                           text=True, timeout=90)
+        if r.returncode == 0:
+            return True, ""
+        detail = (r.stderr or r.stdout or "").strip()
+        return False, (detail.splitlines()[-1][:160] if detail else "启动失败")
+    except Exception as exc:
+        return False, "启动子服务失败：%s" % str(exc)[:160]
+
+
+def provision_secondary_account(uid, name, key, cred):
+    """副账号扫码后的完整供给（主账号首登那套的对应版本）。
+
+    2026-12-30 修：以前 secondary 分支只做 bind + sync_share 就 return，
+    导致副账号没有账号档案、没有 identity、没有 storage、没有独立 KCP+mDNS
+    → 手机发现不了、连不上（连上也没有可写共享）。
+
+    幂等：每一步都先检查现状，已有且对得上就跳过，不覆盖用户已有配置。
+    """
+    xuid = str((cred or {}).get("userId") or "")
+    if not xuid.isdigit() or not key:
+        return False, "缺少账号标识"
+    notes = []
+    for label, fn in (
+        ("会话落档", lambda: _snapshot_secondary_session(xuid, key, cred)),
+        ("生成 identity", lambda: _ensure_secondary_identity(key, xuid)),
+        ("申请证书", lambda: _enroll_secondary_certificates(key, cred)),
+        ("生成存储配置", lambda: _ensure_secondary_storage(uid, xuid, key)),
+    ):
+        try:
+            ok, why = fn()
+        except Exception as exc:
+            ok, why = False, str(exc)[:160]
+        if not ok:
+            notes.append("%s：%s" % (label, why))
+    _record_secondary_account(xuid, key, name, cred)
+    ok, why = _start_account_services()
+    if not ok:
+        notes.append("启动子服务：%s" % why)
+    return (not notes), "；".join(notes)
+
+
+def _provision_secondary_bg(uid, name, key, cred):
+    """后台跑副账号供给，结果只写日志（不阻断扫码返回）。"""
+    try:
+        ok, note = provision_secondary_account(uid, name, key, cred)
+        msg = "副账号供给 %s: %s" % (str(key)[:8], "完成" if ok else note)
+    except Exception as exc:
+        msg = "副账号供给 %s 失败: %s" % (str(key)[:8], str(exc)[:200])
+    try:
+        print("[account] " + msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 
 def _account_folder_name(uid, key):
