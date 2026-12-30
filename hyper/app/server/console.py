@@ -2589,7 +2589,7 @@ def _probe_smb(uid):
     cfg = users_map.smb(uid) or {}
     user, pw = cfg.get("user"), cfg.get("password")
     if not user or not pw:
-        return False, "还没填过 SMB 密码"
+        return False, "还没授权备份目录（点上面的按钮选一次即可）"
     share = users_map.hyper_share(uid)
     if not share:
         # 没设数据根时本来就不会有共享段，别把「你还没设备份目录」说成「系统没开共享」
@@ -2613,7 +2613,7 @@ def _probe_smb(uid):
         blob = (proc.stderr or b"") + b"\n" + (proc.stdout or b"")
         reason = ""
         for status, why in (
-                (b"NT_STATUS_LOGON_FAILURE", "密码不对（你可能在系统里改过登录密码，这里要重新填一次）"),
+                (b"NT_STATUS_LOGON_FAILURE", "凭据失效（系统登录密码改过会连带影响），点上面的按钮重新授权一次"),
                 (b"NT_STATUS_ACCESS_DENIED", "被拒绝访问（该账号不在共享的 valid users 里）"),
                 (b"NT_STATUS_BAD_NETWORK_NAME", "私有 smbd 里没有 %s 共享（共享段没生成或没被加载）" % users_map.HYPER_SHARE),
                 (b"NT_STATUS_CONNECTION_REFUSED", "SMB 服务没在监听"),
@@ -5737,13 +5737,11 @@ class Handler(BaseHTTPRequestHandler):
                                    "error": "需要在应用入口里访问（识别不到 fnOS 账号）"}, 403)
             cfg = users_map.smb(uid) or {}
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            # 2026-12-30：SMB 账号、密码、共享根都由应用内部生成并随 DFS 连接
+            # 直接下发给手机，用户不需要知道，界面也不展示 —— 这里只回状态，
+            # 不回传账号名/路径/密码（前端也确实不再读这些字段）。
             out = {"ok": True, "uid": uid, "name": self.gw.get("name", ""),
-                   "smbReady": bool(cfg.get("user")),
-                   "smbUser": cfg.get("user", ""),
-                   # 2026-12-30：SMB 凭据由应用生成后随 DFS 连接直接下发给手机，
-                   # 用户不需要知道，界面也不显示 —— 这里不再回传密码。
-                   "smbRoot": users_map.share_path(uid),
-                   "share": users_map.hyper_share(uid)}
+                   "smbReady": bool(cfg.get("user"))}
             if (qs.get("verify") or [""])[0] in ("1", "true"):
                 ok_v, reason = _probe_smb(uid)
                 out["verified"] = ok_v
@@ -6361,9 +6359,26 @@ class Handler(BaseHTTPRequestHandler):
             d = self._body_json() or {}
             # 2026-12-30 起 SMB 凭据由应用生成并随连接下发，用户不需要知道。
             # 这个接口只做两件事：首次确保配置、改共享根目录。
+            # 共享根不接受手填：必须是宿主选过并授权给本应用的目录，
+            # 否则会出现「路径配了但应用没权限读写」的假成功。
             root = d.get("root")
             if root is not None:
                 root = str(root or "").strip()
+                if root:
+                    if not root.startswith("/"):
+                        return self._json({"ok": False, "error": "共享根必须是绝对路径"}, 400)
+                    root = os.path.normpath(root)
+                    if not os.path.isdir(root):
+                        return self._json({"ok": False,
+                                           "error": "目录不存在：%s（请在界面用「选择并授权目录」重新选）" % root},
+                                          400)
+                    try:
+                        os.listdir(root)
+                    except OSError as exc:
+                        return self._json({
+                            "ok": False,
+                            "error": "目录选好了但应用读不进去（%s）：需要宿主授权给澎湃互联后再试" % exc,
+                        }, 403)
             cfg = users_map.smb(uid) or {}
             if not cfg.get("user"):
                 # 首次配置：账号名 = 系统用户名，密码由应用生成

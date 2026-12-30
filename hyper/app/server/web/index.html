@@ -258,10 +258,10 @@
         </div>
 
         <div class="panel-sec">
-          <!-- 2026-12-30：SMB 凭据由应用自动生成、随 DFS 连接下发给手机，用户不需要知道。
-               界面只显示账号与共享根，不再显示/复制/重新生成密码。 -->
-          <div class="panel-sec-head"><b>删除方式与 SMB 账号</b>
-            <span class="sec-actions"><span class="fs-val" id="mySmbUser">—</span><span class="hint" id="mySmbHint">读取中…</span></span>
+          <!-- 2026-12-30：SMB 账号、密码、共享根全部由应用内部管理并随连接下发给手机，
+               界面不展示这些值；用户只做一件事——授权备份目录。 -->
+          <div class="panel-sec-head"><b>删除方式与备份目录</b>
+            <span class="sec-actions"><span class="hint" id="mySmbHint">读取中…</span></span>
           </div>
           <div class="fs-inline">
             <label>方式
@@ -273,13 +273,9 @@
             <button id="fsSettingsSave" class="primary" type="button">保存</button>
           </div>
           <div class="fs-inline" style="margin-top:.5rem">
-            <label style="flex:1;min-width:220px">共享根
-              <input id="mySmbRoot" type="text" placeholder="留空 = 应用 share 下的默认目录" autocomplete="off">
-            </label>
-            <button id="mySmbRootSave" class="ghost" type="button" disabled>保存路径</button>
+            <button id="mySmbRootPick" class="ghost" type="button">授权备份目录</button>
           </div>
           <div id="mySmbStatus" class="kv"></div>
-          <p class="note">SMB 凭据由应用自动生成并随连接下发给手机，无需手动填写；密码不会显示在界面上。改完立即生效，不用重启。</p>
         </div>
       </div>
       <div class="panel">

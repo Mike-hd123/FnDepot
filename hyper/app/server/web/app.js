@@ -14,7 +14,7 @@ const USER_POST_ALLOWED = ['/api/backup/verify', '/api/ping',
                            // 2026-12-27：绑了自己小米账号的普通用户也能互传（后端按可见设备校验）
                            '/api/send', '/api/refresh',
                            '/api/account/qr', '/api/account/logout',   // 登录自己的小米账号
-                           '/api/my-smb',        // 填自己的 Samba 密码（每个用户一份）
+                           '/api/my-smb',        // 授权备份目录（账号/密码/路径由应用内部管理）
                            '/api/fileshare/claim',   // 授权完回填数据根
                            '/api/diag/client',       // 授权失败时回传宿主原文
                            // 以下设置按 fnOS 用户单独存，普通用户可改自己的那份
@@ -2741,7 +2741,7 @@ bkpLoadMaint();
 bkpLoadSettings();
 loadDeleteMode();
 $('#fsSettingsSave') && $('#fsSettingsSave').addEventListener('click', saveFsSettings);
-$('#mySmbRootSave') && $('#mySmbRootSave').addEventListener('click', saveMySmbRoot);
+$('#mySmbRootPick') && $('#mySmbRootPick').addEventListener('click', saveMySmbRoot);
 bkpLoadReception();
 $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e) => {
   const next = !!e.target.checked;
@@ -3005,57 +3005,52 @@ async function loadWhoami() {
   return me;
 }
 
-/* ── 我的 SMB 账号（2026-12-30：凭据由应用生成并随连接下发，界面不显示密码）─────
-   Samba 凭据由应用自己生成并维护，DFS 连接时直接下发给手机；
-   用户不需要知道密码，界面只展示账号与共享根。 */
+/* ── 备份目录（2026-12-30：SMB 账号/密码/共享根由应用内部管理并随连接下发给手机，
+   界面不展示这些值；用户只做一个动作——授权目录，授权完立即生效）────────── */
 
 async function loadMySmb() {
   const box = document.getElementById('mySmbStatus');
   const hint = document.getElementById('mySmbHint');
+  const pickBtn = document.getElementById('mySmbRootPick');
   if (!box) return;
-  const r = await api('/api/my-smb?verify=1');   // 带 verify：真连一次 SMB，确认密码没失效
+  const r = await api('/api/my-smb?verify=1');   // 带 verify：真连一次 SMB，确认凭据没失效
   if (!r.ok) {
     box.innerHTML = '<div><span>状态</span><b class="warn">' + esc(r.error || '读取失败') + '</b></div>';
     if (hint) hint.textContent = '—';
-    const u0 = document.getElementById('mySmbUser');
-    if (u0) u0.textContent = '—';
-    if (copyBtn) copyBtn.disabled = true;
-    if (regenBtn) regenBtn.disabled = true;
+    if (pickBtn) pickBtn.disabled = false;       // 没配过也要能点，授权完就有了
     return;
   }
-  // 2026-12-27：只显示 SMB 账号（手机连本机用它），不再显示 fnOS 账号与共享名
-  const smbUser = r.smbUser || '（未设置）';
-  const userEl = document.getElementById('mySmbUser');
-  if (userEl) userEl.textContent = smbUser;
-  if (hint) hint.textContent = !r.smbReady ? '未配置' : (r.verified ? '已验证 · 可以连' : '连不上');
+  if (hint) hint.textContent = !r.smbReady ? '未授权' : (r.verified ? '已验证 · 可以连' : '连不上');
   const rows = [];
-  if (r.smbReady) {
-    rows.push('<div><span>账号</span><b>' + esc(r.smbUser) + '</b></div>');
-    if (r.smbRoot) rows.push('<div><span>共享根</span><b>' + esc(r.smbRoot) + '</b></div>');
-  }
   if (r.reason) rows.push('<div><span>原因</span><b class="warn">' + esc(r.reason) + '</b></div>');
   box.innerHTML = rows.join('');
-  const rootBtn = document.getElementById('mySmbRootSave');
-  if (rootBtn) rootBtn.disabled = !r.smbReady;
-  // 共享根输入框：显示当前生效值；用户可改成自己的实际路径
-  const rootInput = document.getElementById('mySmbRoot');
-  if (rootInput && r.smbReady) rootInput.value = r.smbRoot || '';
+  if (pickBtn) pickBtn.disabled = false;
 }
 
 async function saveMySmbRoot() {
-  const inp = document.getElementById('mySmbRoot');
-  if (!inp) return;
-  const root = inp.value.trim();
-  if (root && !root.startsWith('/')) { toast('共享根必须是绝对路径', true); return; }
-  const r = await api('/api/my-smb', {method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({root})});
-  if (r && r.ok) {
-    toast('共享根已保存' + (r.warning ? '（' + r.warning + '）' : ''));
-  } else {
-    toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+  const btn = document.getElementById('mySmbRootPick');
+  let root = '';
+  try {
+    root = await pickAndAuthorizeSharedDir('选择备份目录并授权给澎湃互联');
+  } catch (e) {
+    toast('选择失败：' + String((e && e.message) || e), true);
+    return;
   }
-  await loadMySmb();
+  if (!root) { toast('已取消'); return; }
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/my-smb', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({root})});
+    if (r && r.ok) {
+      toast(r.verified ? '已授权并生效' : '已授权（连通性：' + (r.reason || '未通过') + '）', !r.verified);
+    } else {
+      toast('授权失败：' + ((r && r.error) || '未知错误'), true);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+    await loadMySmb();
+  }
 }
 
 /* ── 用户映射（管理员）────────────────────────────────────────── */
