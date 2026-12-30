@@ -29,7 +29,9 @@ smb_setup() {
                 "${TRIM_PKGVAR}/lyra-storage.json" 2>/dev/null | head -1)"
     fi
     [ -n "$root" ] || root="${SHARE_ROOT:-}"
-    # 模板：路径里「目录名 == 该目录属主 uid」的那一段换成 %Y
+    # 模板：路径里「目录名 == 该目录属主 uid」的那一段换成 %Y。
+    # 仅用于日志展示（系统 smbd 模式的路径写法）；私有 smbd 模式下实际共享路径
+    # 由 users_map.share_path 逐用户算出，写进 shares/<用户名>.conf。
     if [ -n "$root" ]; then
         local IFS='/'
         for seg in $root; do
@@ -71,13 +73,15 @@ smb_setup() {
     chmod 700 "${TRIM_PKGVAR}/shares" 2>/dev/null || true
     {
         echo "# 由 cmd/install_callback / upgrade_callback / config_callback 生成；属主 mike-hyper，应用可改。"
-        echo "# 每个 fnOS 用户一个共享段，放在 shares/UID.conf；%Y = 连接账号的 uid。"
-        echo "# samba 在每次连接时展开 %Y 并重读，所以应用改完立即生效、不需要 reload。"
-        printf 'include = %s/shares/%%Y.conf\n' "${TRIM_PKGVAR}"
+        # 2026-12-30 起统一用 %U（连接账号用户名）。私有 smbd 下 %Y 运行时不展开
+        # （实测：启动时变成 0.conf，连接报 BAD_NETWORK_NAME），%U 才按会话展开。
+        echo "# 每个 fnOS 用户一个共享段，放在 shares/<用户名>.conf；%U = 连接账号用户名。"
+        echo "# samba 在每次连接时展开 %U 并重读，所以应用改完立即生效、不需要 reload。"
+        printf 'include = %s/shares/%%U.conf\n' "${TRIM_PKGVAR}"
     } > "${ours}.tmp" && mv "${ours}.tmp" "$ours" \
         && chown mike-hyper:mike-hyper "$ours" 2>/dev/null \
         && chmod 600 "$ours"
-    echo "smb: include -> ${TRIM_PKGVAR}/shares/%Y.conf" >> "$LOG"
+    echo "smb: include -> ${TRIM_PKGVAR}/shares/%U.conf" >> "$LOG"
 
     # ③ 系统 users/*.share.conf 里若还留着旧 [XiaomiStorage]，会盖住我们按用户生成的段
     #    （系统 include 排在后面）。只检测 + 提示，不再代管理员改系统文件。

@@ -83,7 +83,9 @@ def smb_guard(fix=True):
     自己渲染的 smb.conf 直接补；系统共享配置属主是 root，只报告不修改（返回 warnings）。
     """
     out = {"ours": SMB_CONF_OURS, "system": SMB_CONF_SYSTEM, "fixed": [], "warnings": []}
-    own_smbd = os.environ.get("LYRA_SMB_OWN", "0") == "1"
+    # 2026-12-30 起默认私有 smbd 模式（审核驳回：应用无权写 /etc/samba）。
+    # 想切回"系统 smbd"模式才需要显式设 LYRA_SMB_OWN=0。
+    own_smbd = os.environ.get("LYRA_SMB_OWN", "1") == "1"
     missing = _smb_conf_missing(SMB_CONF_OURS)
     if missing is None:
         # 系统 smbd 模式（默认）本来就不渲染私有 smb.conf，只有私有 smbd 才需要它
@@ -101,52 +103,34 @@ def smb_guard(fix=True):
             out["warnings"].append("补 smb.conf 失败：%s" % e)
     elif missing:
         out["warnings"] = list(missing)
-    # 全局与共享文件任一含该键即可（fnOS 把它们写在 /etc/samba/smb.conf 的 [global]）
-    sys_missing = None
-    for path in SMB_CONF_SYSTEM:
-        missing_here = _smb_conf_missing(path)
-        if missing_here is None:
-            continue
-        sys_missing = missing_here if sys_missing is None else [k for k in sys_missing if k in missing_here]
-    if sys_missing is None:
-        out["warnings"].append("读不到系统共享配置 %s" % ", ".join(SMB_CONF_SYSTEM))
-    elif sys_missing:
-        out["warnings"].append("系统共享缺少 %s（需 root 修，属主不是本应用）" % "/".join(sys_missing))
-    # 方案 D：每用户共享段。include 行 + 「有数据根就必须有段」两项都要在位，
-    # 否则手机端会看到「共享不存在」而不是「还没配置」。
-    try:
-        with open(users_map.INCLUDE_FILE, encoding="utf-8", errors="replace") as fh:
-            inc_text = fh.read()
-        if users_map.include_line() not in inc_text:
-            out["warnings"].append("%s 里没有 per-user include 行（应用启动时会补）"
-                                   % os.path.basename(users_map.INCLUDE_FILE))
-    except OSError:
-        out["warnings"].append("读不到 %s（应用启动时会重建）"
-                               % os.path.basename(users_map.INCLUDE_FILE))
-    # 系统 custom.conf 里那一行 include 需要管理员配置（2026-12-30 起安装回调不再
-    # 代写系统 Samba：应用是低权用户，写进去就是「宣称成功但实际失败」，1.4.1 被驳回）。
-    # 缺失时手机端会直接看到「共享不存在」，所以要在界面上明确报出来 + 给可复制的命令。
-    try:
-        with open(users_map.SMB_CUSTOM_CONF, encoding="utf-8", errors="replace") as fh:
-            sys_text = fh.read()
-        want_inc = "include = %s" % users_map.INCLUDE_FILE
-        if want_inc not in sys_text:
-            out["warnings"].append("系统 /etc/samba/smb.custom.conf 缺少 %s 行"
-                                   "（手机端看不到 XiaomiStorage 共享；应用是低权用户写不进 /etc/samba，"
-                                   "让管理员补这一行并 sudo smbcontrol smbd reload-config）" % want_inc)
-    except OSError:
-        out["warnings"].append("读不到 %s（需要 root 执行安装回调）" % users_map.SMB_CUSTOM_CONF)
+    # 私有 smbd 模式下共享段由应用自己生成并 include，系统 /etc/samba 与本应用无关，
+    # 不再检查（旧「系统 smbd 模式」才需要管理员往 smb.custom.conf 写 include 行）。
+    if not own_smbd:
+        sys_missing = None
+        for path in SMB_CONF_SYSTEM:
+            missing_here = _smb_conf_missing(path)
+            if missing_here is None:
+                continue
+            sys_missing = missing_here if sys_missing is None else [k for k in sys_missing if k in missing_here]
+        if sys_missing is None:
+            out["warnings"].append("读不到系统共享配置 %s" % ", ".join(SMB_CONF_SYSTEM))
+        elif sys_missing:
+            out["warnings"].append("系统共享缺少 %s（需 root 修，属主不是本应用）" % "/".join(sys_missing))
     try:
         have = set()
         for name in os.listdir(users_map.SHARES_DIR):
             if name.endswith(".conf"):
                 have.add(name[:-5])
         out["shares"] = sorted(have)
-        missing = [str(r.get("uid") or "") for r in users_map.view()
-                   if users_map.share_path(str(r.get("uid") or ""))
-                   and str(r.get("uid") or "") not in have]
+        # 共享段按**用户名**命名（%U 展开的是用户名），缺段检查也要按用户名比对。
+        missing = []
+        for r in users_map.view():
+            uid = str(r.get("uid") or "")
+            name = str(r.get("username") or "")
+            if name and name not in have and users_map.share_path(uid):
+                missing.append(name)
         if missing:
-            out["warnings"].append("这些用户有数据根但没有共享段：%s（重启应用或重新保存一次用户配置）"
+            out["warnings"].append("这些用户有共享根但没有共享段：%s（重启应用或重新保存一次用户配置）"
                                    % ",".join(missing))
     except OSError:
         out["shares"] = []
@@ -2228,6 +2212,20 @@ def _smb_probe_ports():
     这里只探测它，不回退到 445。
     """
     return [_storage_port() or 1445]
+
+
+def _rewrite_smb_passdb():
+    """重写私有 smbd 的 passdb（密码改了就跟着改）。
+
+    Samba 的 smbpasswd backend 每次认证都重新读文件，所以改完立即生效，
+    不需要重启 smbd（重启会打断正在传输的手机）。
+    """
+    try:
+        path = os.path.join(VAR_DIR, "lyra-samba", "smbpasswd")
+        ok, _n, _errs = users_map.write_smbpasswd(path)
+        return ok
+    except Exception:
+        return False
 
 
 def _probe_smb(uid):
@@ -5389,6 +5387,10 @@ class Handler(BaseHTTPRequestHandler):
             out = {"ok": True, "uid": uid, "name": self.gw.get("name", ""),
                    "smbReady": bool(cfg.get("user")),
                    "smbUser": cfg.get("user", ""),
+                   # 密码由应用随机生成（界面不再填写），本人可以看自己的、照着输到手机。
+                   # 只返回当前登录者自己的，跨用户视图里一律不带密码。
+                   "smbPassword": cfg.get("password", "") if cfg.get("user") else "",
+                   "smbRoot": users_map.share_path(uid),
                    "share": users_map.hyper_share(uid)}
             if (qs.get("verify") or [""])[0] in ("1", "true"):
                 ok_v, reason = _probe_smb(uid)
@@ -6004,16 +6006,28 @@ class Handler(BaseHTTPRequestHandler):
             if not uid or not name:
                 return self._json({"ok": False,
                                    "error": "需要在应用入口里访问（识别不到 fnOS 账号）"}, 403)
-            d = self._body_json()
-            pw = str(d.get("password") or "")
-            if not pw:
-                return self._json({"ok": False, "error": "密码不能为空"}, 400)
-            # Samba 账号就用该 fnOS 用户名；密码由用户自己提供，应用只记录与下发
-            ok, err = users_map.set_storage(uid, user=name, password=pw)
+            d = self._body_json() or {}
+            # 2026-12-30 起 SMB 密码由应用随机生成，界面不再填写。
+            # 这个接口只剩三件事：首次确保配置、重新生成密码、改共享根目录。
+            root = d.get("root")
+            if root is not None:
+                root = str(root or "").strip()
+            cfg = users_map.smb(uid) or {}
+            if not cfg.get("user"):
+                # 首次配置：账号名 = 系统用户名，密码由应用生成
+                ok, err = users_map.set_smb(uid, user=name, root=root)
+            elif d.get("regenerate"):
+                ok, err, _newpw = users_map.reset_smb_password(uid)
+                if ok and root is not None:
+                    ok, err = users_map.set_smb(uid, root=root)
+            else:
+                ok, err = users_map.set_storage(uid, user=name, root=root)
             if not ok:
                 return self._json({"ok": False, "error": err}, 400)
-            # 共享段跟着走：SMB 段里的 valid users 就是这个名字
+            # 共享段跟着走：valid users 就是这个名字
             sok, sreason = users_map.sync_share(uid)
+            # 私有 smbd 的 passdb 由应用自己写（smbpasswd 命令只有 root 能用）
+            _rewrite_smb_passdb()
             warn = ""
             try:
                 # 密码存在 profile 里，运行时配置只是指针；强制刷新一次让运行时
@@ -6025,7 +6039,8 @@ class Handler(BaseHTTPRequestHandler):
                 warn = (warn + "；" if warn else "") + sreason
             ok_v, reason = _probe_smb(uid)      # 存完立刻真连一次，别等手机报错
             return self._json({"ok": True, "smbReady": True, "warning": warn,
-                               "verified": ok_v, "reason": reason})
+                               "verified": ok_v, "reason": reason,
+                               "smbPassword": (users_map.smb(uid) or {}).get("password", "")})
         if p == "/api/accounts-bind":
             # 管理员把某个小米账号绑到 / 解绑自某个 fnOS 用户。
             # 解绑必须带 confirm —— 前端弹窗里让管理员确认「备份数据已妥善处理」。
@@ -6076,7 +6091,11 @@ class Handler(BaseHTTPRequestHandler):
                 uid,
                 data_root=(d.get("dataRoot") or None),
                 user=d.get("smbUser"),
-                password=(d.get("smbPassword") or None),   # 留空=不改，不清空
+                # 2026-12-30 起密码由应用随机生成：界面不再提交 smbPassword。
+                # 这里传 None = 保留已有密码（原本没有则自动生成）。
+                password=None,
+                # SMB 共享根：空串=回到默认推算，不传=不改
+                root=(d.get("smbRoot") if d.get("smbRoot") is not None else None),
                 share=d.get("share") or users_map.HYPER_SHARE,
             )
             if not ok:
@@ -6090,6 +6109,8 @@ class Handler(BaseHTTPRequestHandler):
                                        "users": users_map.view()}, 400)
             # 数据根变了 → 该用户的 [XiaomiStorage] 段跟着重写（没配就删掉）
             users_map.sync_share(uid)
+            # 密码/账号变了 → 私有 smbd 的 passdb 跟着重写（smbd 每次认证重读，不用重启）
+            _rewrite_smb_passdb()
             # 配完立刻让存储配置跟上（失败只回报，不回滚映射：映射是运维配置，不该被自动撤销）
             try:
                 sync_storage_to_identity()

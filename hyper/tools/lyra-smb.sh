@@ -1,58 +1,66 @@
 #!/usr/bin/env bash
-# lyra-smb.sh — 自研 Lyra SMB 文件服务子服务（独立子服务）
+# lyra-smb.sh — 私有 SMB 文件服务（2026-12-30 起**默认私有模式**）
 #
-# 以 root 起独立 smbd（绑定 127.0.0.1，端口取 storage 配置），共享授权目录。
-# 账号密码取自 mike-hyper 私有 storage 配置（与手机端 Lyra 握手一致性），不回显、不进日志。
-# force user 指向授权目录属主，绕开 home 缺失问题；不碰系统 /etc/samba、不动澎湃 smbd。
+# 为什么自己起 smbd（审核驳回原文）：
+#   「应用以普通应用用户权限运行，无法把 include 与 smb ports 写入系统 Samba 配置……
+#     请改用平台支持的系统共享/授权机制或明确由管理员通过系统设置配置。」
+# 私有实例自带 smb.conf / smbpasswd，全部落在应用数据目录，**完全不碰 /etc/samba**，
+# 也不需要 root（实测 smbd 4.22.10 以 mike-hyper 普通用户可正常启动并监听 >1024 端口）。
+#
+# 多用户隔离（实测结论，别改回去）：
+#   global 段写 `include = <appvar>/shares/%U.conf`。
+#   %U = 连接账号的**用户名**，私有 smbd 在每次连接时展开并重读（改完立即生效）；
+#   %Y 在私有实例里**运行时不展开**（启动时变成 0.conf，连接直接 BAD_NETWORK_NAME），
+#   那是系统 smbd 的行为，这里用不了。
+#   每个用户一个 conf，path 写死该用户的共享根（由 users_map.share_path 算）。
+#
+# 密码：应用随机生成（users_map.generate_smb_password），界面不填；
+#   passdb 文件由应用自己写（smbpasswd -a 只有 root 能用，普通用户跑不了）。
+#
+# 硬约束（实测）：
+#   - 共享路径必须在 /vol* 下。fnOS 给 samba 打了私有补丁 trim_acl_common，
+#     会拒绝 /tmp 等非 /vol 路径（日志：`path not under /vol`）。
+#   - 普通用户 smbd 不能 setuid 到真实用户，所以 `force user` 只能是应用自己；
+#     写入的文件属主统一是应用用户（用户已接受）。
 #
 # 用法: lyra-smb.sh start|stop|status
 set -uo pipefail
 
-APP_DIR="${TRIM_APPDEST:-/usr/local/apps/@appcenter/mike-hyper}"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+APP_DIR="${TRIM_APPDEST:-$(cd "$SELF_DIR/.." 2>/dev/null && pwd)}"
 VAR_DIR="${TRIM_PKGVAR:-/var/apps/mike-hyper/var}"
+# users_map 用 VAR_DIR 环境变量定位 users/ 与 shares/，必须 export 给 python 子进程
+export VAR_DIR
 STORAGE="${VAR_DIR}/lyra-storage.json"
 SB_DIR="${VAR_DIR}/lyra-samba"
 PIDFILE="${VAR_DIR}/lyra-smb.pid"
-FWD_PIDFILE="${VAR_DIR}/smb-port-fwd.pid"
-SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-FWD_SCRIPT="${SELF_DIR}/smb-port-fwd.py"
 LOG_DIR="${LYRA_LOG_DIR:-${VAR_DIR}}"
 LOG="${LOG_DIR}/lyra-smb.log"
 SMB_CONF="${SB_DIR}/smb.conf"
+# 共享段目录必须与 users_map.SHARES_DIR 一致（= VAR_DIR/shares），否则 include
+# 指向的路径与 Python 写文件的位置对不上，连接时直接 BAD_NETWORK_NAME。
+SHARES_DIR="${VAR_DIR}/shares"
+PASSDB="${SB_DIR}/smbpasswd"
+
+mkdir -p "$SB_DIR/private" "$SB_DIR/lock/msg.lock" "$SB_DIR/lock/msg.sock" \
+         "$SB_DIR/state" "$SB_DIR/cache" "$SB_DIR/run" "$SB_DIR/ncalrpc/np" \
+         "$SHARES_DIR" 2>/dev/null || true
+
+# 运行身份（smbd 以谁的身份跑，passdb/目录就必须是谁的）
+RUN_USER="$(id -un 2>/dev/null || echo mike-hyper)"
 
 read_field() {
-  # 从 storage json 读字段，不回显密码
-  python3 -c "import json,sys; print(json.load(open('$STORAGE'))['$1'])"
+  python3 -c "import json,sys; print(json.load(open('$STORAGE'))['$1'])" 2>/dev/null
 }
 
-read_password() {
-  # SMB 密码优先取 users/<uid>/profile.json 的 smb.password（2026-12-27 起
-  # lyra-storage.json 不再存密码，只存 smbProfile 路径）；老配置内联 password 仍兼容。
-  python3 - <<'PY' "$STORAGE"
-import json, sys
-try:
-    d = json.load(open(sys.argv[1], encoding='utf-8'))
-except Exception:
-    d = {}
-pw = d.get('password') or ''
-if not pw and d.get('smbProfile'):
-    try:
-        prof = json.load(open(d['smbProfile'], encoding='utf-8'))
-        pw = ((prof or {}).get('smb') or {}).get('password') or ''
-    except Exception:
-        pw = ''
-print(pw)
-PY
+# 当前监听端口（storage 配置为准；小米智能存储只认 1445）
+smb_port() {
+  local p
+  p="${LYRA_SMB_PORT:-$(read_field port)}"
+  case "$p" in ''|*[!0-9]*) p=1445 ;; esac
+  echo "$p"
 }
 
-mkdir -p "$SB_DIR"/{private,lock/msg.lock,lock/msg.sock,state,cache,run,ncalrpc/np}
-# samba 4.22 对消息/管道目录有严格属主(需等于 smbd euid=root)和权限要求；
-# 每次 start 幂等修正，避免 stale 目录导致 "invalid ownership/permissions" 退出。
-if [ "$(id -u)" = "0" ]; then
-  chown -R root:root "$SB_DIR/lock" "$SB_DIR/ncalrpc"
-  chmod 700 "$SB_DIR/lock/msg.sock" "$SB_DIR/ncalrpc/np"
-  chmod 755 "$SB_DIR/lock/msg.lock"
-fi
 alive() {
   [ -f "$PIDFILE" ] || return 1
   local pid; pid="$(cat "$PIDFILE" 2>/dev/null | tr -d '[:space:]')"
@@ -61,18 +69,28 @@ alive() {
   tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -qF 'smbd' || return 1
 }
 
-render_conf() {
-  local port user share directory localroot
-  port="${LYRA_SMB_PORT:-$(read_field port)}"; user="$(read_field user)"
-  share="$(read_field share)"; directory="$(read_field directory)"
-  localroot="$(read_field localRoot)"
-  # 绑定策略：默认监听全部接口（手机直连判别实验——澎湃备份是"环回 smbd + Go 中继"，
-  # 自研栈暂无中继组件，先验证手机能否直连 SMB；LYRA_SMB_LOOPBACK=1 恢复纯环回）。
-  local bind_conf=""
-  if [ "${LYRA_SMB_LOOPBACK:-0}" = "1" ]; then
-    bind_conf="interfaces = 127.0.0.1
-bind interfaces only = yes"
+port_listening() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  if command -v ss >/dev/null 2>&1; then
+    ss -tln 2>/dev/null | awk 'NR>1{print $4}' | grep -qE "[:.]$1$"
+  else
+    timeout 1 bash -c "echo > /dev/tcp/127.0.0.1/$1" >/dev/null 2>&1
   fi
+}
+
+# 本实例是不是 1445 的真正监听者（用于「端口被别人占了」的判定）。
+# 普通用户跑 ss 拿不到监听进程，所以用「端口在听 + 本实例不活」推断。
+port_held_by_other() {
+  local port; port="$(smb_port)"
+  port_listening "$port" || return 1
+  alive && return 1
+  return 0
+}
+
+# 生成全局 smb.conf（只有 [global] + 一行 include，没有写死的共享段）
+render_conf() {
+  local port
+  port="$(smb_port)"
   cat > "$SMB_CONF" <<EOF
 [global]
 server role = standalone server
@@ -85,7 +103,6 @@ server min protocol = SMB2_02
 server max protocol = SMB3
 smb2 max write = 1048576
 smb ports = ${port}
-${bind_conf}
 disable netbios = yes
 unix extensions = no
 follow symlinks = yes
@@ -94,7 +111,7 @@ dns proxy = no
 load printers = no
 printing = bsd
 printcap name = /dev/null
-passdb backend = smbpasswd:${SB_DIR}/smbpasswd
+passdb backend = smbpasswd:${PASSDB}
 private dir = ${SB_DIR}/private
 lock directory = ${SB_DIR}/lock
 state directory = ${SB_DIR}/state
@@ -104,128 +121,119 @@ ncalrpc dir = ${SB_DIR}/ncalrpc
 log file = ${SB_DIR}/smbd.log
 max log size = 1024
 log level = 1
-[${share}]
-path = ${localroot}
-read only = no
-browseable = yes
-guest ok = no
-valid users = ${user}
-force user = ${user}
-create mask = 0660
-directory mask = 0770
-veto files = /.pengpai-backup-managed/.guicang-managed/.guicang-restore/.guicang-trash/.recycle/
-# 删除进回收站：走 Samba vfs recycle，回收站落在共享内隐藏目录（veto 对手机隐藏）
-vfs objects = recycle
-recycle:repository = .recycle/%U
-recycle:keeptree = yes
-recycle:versions = yes
-recycle:touch = no
-recycle:maxsize = 0
-recycle:exclude = *.tmp,*.temp
+# 多用户隔离：%U = 连接账号用户名，每次连接时展开并重读
+include = ${SHARES_DIR}/%U.conf
 EOF
   chmod 600 "$SMB_CONF"
 }
 
-sync_passdb() {
-  local user pw
-  user="$(read_field user)"; pw="$(read_password)"
-  # 预置 0600 空文件，避免 smbpasswd 的 permissions 告警
-  [ -f "${SB_DIR}/smbpasswd" ] || { : > "${SB_DIR}/smbpasswd"; chmod 600 "${SB_DIR}/smbpasswd"; }
-  chmod 600 "${SB_DIR}/smbpasswd"
-  if ! grep -q "^${user}:" "${SB_DIR}/smbpasswd" 2>/dev/null; then
-    printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -a -s -c "$SMB_CONF" "$user" >/dev/null 2>&1 || return 1
+# 按映射表生成每用户的共享段 + 重写 passdb。
+# 真正的工作交给 users_map（Python），shell 只负责调用与汇报。
+render_user_confs() {
+  local server_dir="${APP_DIR}/server"
+  # 打包后 app/server 会被放到 server/；源码树里则在 app/server/。两种都认。
+  if [ ! -f "${server_dir}/users_map.py" ] && [ -f "${APP_DIR}/app/server/users_map.py" ]; then
+    server_dir="${APP_DIR}/app/server"
   fi
+  [ -f "${server_dir}/users_map.py" ] || {
+    echo "缺少 ${server_dir}/users_map.py，无法生成共享段" >&2
+    return 1
+  }
+  PYTHONPATH="${server_dir}:${APP_DIR}/pylibs${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 - "$SHARES_DIR" "$PASSDB" <<'PY'
+import os
+import sys
+
+shares_dir, passdb = sys.argv[1], sys.argv[2]
+
+import users_map  # noqa: E402
+
+os.makedirs(shares_dir, exist_ok=True)
+rows = users_map.smb_targets()
+wanted = set()
+for t in rows:
+    name = users_map.share_file(t["uid"])
+    if not name:
+        continue
+    wanted.add(os.path.basename(name))
+    try:
+        os.makedirs(t["path"], exist_ok=True)
+    except OSError:
+        pass
+    body = users_map.SHARE_BODY.format(
+        share=users_map.HYPER_SHARE,
+        path=t["path"],
+        user=t["username"],
+        uid=t["uid"],
+        force_user=users_map._force_user(),
+    )
+    users_map.paths.atomic_write_text(name, body, 0o600)
+
+# 清掉没有对应配置的残留（用户被删 / 取消配置）
+try:
+    for fn in os.listdir(shares_dir):
+        if fn.endswith(".conf") and fn not in wanted:
+            try:
+                os.remove(os.path.join(shares_dir, fn))
+            except OSError:
+                pass
+except OSError:
+    pass
+
+ok, count, errors = users_map.write_smbpasswd(passdb)
+print("users=%d passdb=%s%s" % (
+    len(rows), count if ok else "FAIL",
+    (" errors=" + "; ".join(errors)) if errors else ""))
+if not ok:
+    sys.exit(1)
+PY
 }
 
-# 系统 smbd 模式（默认）：本应用不起 smbd，共享交给 fnOS 系统 samba（参照澎湃备份 / 云微）。
-# 需要私有 smbd 做直连实验时设 LYRA_SMB_OWN=1。
-verify_system() {
-  local port share user pw
-  port="${LYRA_SMB_PORT:-$(read_field port)}"
-  share="$(read_field share)"
-  user="$(read_field user)"; pw="$(read_password)"
-  # 小米智能存储固定用 storage 配置里的端口（1445），不认 445。
-  if ! ss -lnt 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"; then
-    echo "系统 smbd 未监听 ${port}" >&2; return 1
+# 启动前把 passdb / private 目录的属主与权限修正成运行身份。
+# 安装回调是 root，可能留下 root 属主的 secrets.tdb，普通用户打不开（实测
+# `smbd can not open secrets.tdb, error code 13`）。目录属主对的话删得掉。
+fix_ownership() {
+  [ "$(id -u)" = "0" ] && return 0
+  # samba 4.22 对 msg.sock / ncalrpc/np 有严格权限要求（必须 0700），
+  # 否则启动直接退出：invalid permissions on directory ... has 0755 should be 0700
+  chmod 700 "$SB_DIR/private" "$SB_DIR/lock/msg.sock" "$SB_DIR/ncalrpc/np" 2>/dev/null || true
+  chmod 755 "$SB_DIR" "$SB_DIR/lock" "$SB_DIR/state" "$SB_DIR/cache" \
+            "$SB_DIR/run" "$SB_DIR/ncalrpc" 2>/dev/null || true
+  chmod 755 "$SB_DIR/lock/msg.lock" 2>/dev/null || true
+  chmod 600 "$SMB_CONF" "$PASSDB" 2>/dev/null || true
+  # secrets.tdb 若是别的身份建的，先删掉让 smbd 自己重建
+  local st="${SB_DIR}/private/secrets.tdb"
+  if [ -e "$st" ] && ! [ -w "$st" ]; then
+    rm -f "$st" 2>/dev/null || true
   fi
-  if command -v smbclient >/dev/null 2>&1; then
-    # 密码走 stdin（smbclient 无 % 时从标准输入读），不进 argv，ps 里看不到
-    if ! printf '%s\n' "$pw" | smbclient "//127.0.0.1/${share}" -p "$port" -U "$user" -c 'ls' >/dev/null 2>&1; then
-      echo "系统 smbd 在 ${port}，但共享 ${share} 访问失败（检查 fnOS 共享与账号）" >&2; return 1
-    fi
-  fi
-  echo "OK 系统 smbd: ${port} share=${share}（本应用不起 smbd）"
-}
-
-alive_fwd() {
-  [ -f "$FWD_PIDFILE" ] || return 1
-  local pid; pid="$(cat "$FWD_PIDFILE" 2>/dev/null | tr -d '[:space:]')"
-  [ -n "$pid" ] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -qF 'smb-port-fwd' || return 1
-}
-
-# 系统 smbd 没监听 1445 时，用本机转发兜底（1445 -> 445）。
-# 应用是低权用户写不了 /etc/samba 的 `smb ports`，转发是唯一不依赖 root 的保证。
-start_forwarder() {
-  local port target
-  port="${LYRA_SMB_PORT:-$(read_field port)}"
-  target="${LYRA_SMB_TARGET_PORT:-445}"
-  if ! ss -lnt 2>/dev/null | grep -qE "[:.]${target}[[:space:]]"; then
-    echo "系统 smbd 未监听 ${target}，无法把 ${port} 转发过去" >&2; return 1
-  fi
-  if alive_fwd; then echo "SMB 端口转发已在运行 pid=$(cat "$FWD_PIDFILE")"; return 0; fi
-  [ -f "$FWD_SCRIPT" ] || { echo "缺少 ${FWD_SCRIPT}" >&2; return 1; }
-  nohup python3 "$FWD_SCRIPT" --listen "$port" --target "$target" >> "$LOG" 2>&1 &
-  echo $! > "$FWD_PIDFILE"
-  sleep 1
-  if alive_fwd; then
-    echo "OK SMB 端口转发 ${port} -> 127.0.0.1:${target} pid=$(cat "$FWD_PIDFILE")"
-  else
-    echo "SMB 端口转发启动失败（看 $LOG）"; tail -5 "$LOG"; rm -f "$FWD_PIDFILE"; return 1
-  fi
-}
-
-stop_forwarder() {
-  if ! alive_fwd; then rm -f "$FWD_PIDFILE"; return 0; fi
-  local pid; pid="$(cat "$FWD_PIDFILE")"
-  kill -TERM "$pid" 2>/dev/null || true
-  sleep 0.5
-  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
-  rm -f "$FWD_PIDFILE"
-  echo "SMB 端口转发已停止"
+  return 0
 }
 
 case "${1:-status}" in
   start)
-    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then
-      verify_system && exit 0
-      start_forwarder || exit 1
-      verify_system || exit 1
-      exit 0
-    fi
-    if alive; then echo "lyra-smb 已在运行 pid=$(cat "$PIDFILE")"; exit 0; fi
     [ -f "$STORAGE" ] || { echo "缺少 storage 配置 $STORAGE" >&2; exit 1; }
-    render_conf || { echo "生成 smb.conf 失败" >&2; exit 1; }
-    sync_passdb || { echo "同步 SMB 账号失败" >&2; exit 1; }
-    echo "启动 lyra-smb: 127.0.0.1:${LYRA_SMB_PORT:-$(read_field port)} share=$(read_field share)"
-    # root 直接跑（$! 即 smbd 本体）；非 root 才用 sudo 兜底。
-    if [ "$(id -u)" = "0" ]; then
-      nohup /usr/sbin/smbd --foreground --no-process-group --configfile "$SMB_CONF" \
-        >> "$LOG" 2>&1 &
-    else
-      nohup sudo -n /usr/sbin/smbd --foreground --no-process-group --configfile "$SMB_CONF" \
-        >> "$LOG" 2>&1 &
+    if alive; then echo "lyra-smb 已在运行 pid=$(cat "$PIDFILE")"; exit 0; fi
+    if port_held_by_other; then
+      echo "启动失败：端口 $(smb_port) 已被其他进程占用，请先停止占用它的服务" >&2
+      exit 1
     fi
+    render_conf || { echo "生成 smb.conf 失败" >&2; exit 1; }
+    render_user_confs || { echo "生成用户共享段失败，看 $LOG" >&2; exit 1; }
+    fix_ownership
+    echo "启动 lyra-smb: 0.0.0.0:$(smb_port)（私有实例，不碰 /etc/samba）"
+    nohup /usr/sbin/smbd --foreground --no-process-group --configfile "$SMB_CONF" \
+      >> "$LOG" 2>&1 &
     echo $! > "$PIDFILE"
     sleep 2
-    if alive; then echo "OK pid=$(cat "$PIDFILE")"; else echo "启动失败，看 $LOG"; tail -8 "$LOG"; rm -f "$PIDFILE"; exit 1; fi
+    if alive; then
+      echo "OK pid=$(cat "$PIDFILE")"
+    else
+      echo "启动失败，看 $LOG"; tail -8 "$LOG"
+      rm -f "$PIDFILE"
+      exit 1
+    fi
     ;;
   stop)
-    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then
-      stop_forwarder
-      echo "系统 smbd 模式：无私有实例需停止"; exit 0
-    fi
     if ! alive; then echo "lyra-smb 未在运行"; rm -f "$PIDFILE"; exit 0; fi
     pid="$(cat "$PIDFILE")"
     kill -TERM "$pid" 2>/dev/null || true
@@ -235,12 +243,15 @@ case "${1:-status}" in
     echo "lyra-smb 已停止"
     ;;
   status)
-    if [ "${LYRA_SMB_OWN:-0}" != "1" ]; then
-      verify_system
-      if alive_fwd; then echo "SMB 端口转发运行中 pid=$(cat "$FWD_PIDFILE")"; else echo "SMB 端口转发未运行"; fi
-      exit $?
+    if alive; then
+      echo "lyra-smb 运行中 pid=$(cat "$PIDFILE") port=$(smb_port) users=$(ls "$SHARES_DIR"/*.conf 2>/dev/null | wc -l)"
+    else
+      echo "lyra-smb 未运行"
+      exit 1
     fi
-    if alive; then echo "lyra-smb 运行中 pid=$(cat "$PIDFILE") port=${LYRA_SMB_PORT:-$(read_field port)}"; else echo "lyra-smb 未运行"; fi
     ;;
-  *) echo "用法: $0 start|stop|status" >&2; exit 2 ;;
+  *)
+    echo "用法: $0 start|stop|status" >&2
+    exit 2
+    ;;
 esac

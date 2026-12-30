@@ -258,7 +258,8 @@
         </div>
 
         <div class="panel-sec">
-          <div class="panel-sec-head"><b>删除方式与 SMB 密码</b>
+          <!-- 2026-12-30 起 SMB 密码由应用随机生成，界面不再填写；只显示 + 复制 + 重新生成。 -->
+          <div class="panel-sec-head"><b>删除方式与 SMB 凭据</b>
             <span class="sec-actions"><span class="fs-val" id="mySmbUser">—</span><span class="hint" id="mySmbHint">读取中…</span></span>
           </div>
           <div class="fs-inline">
@@ -268,11 +269,18 @@
                 <option value="direct">直接删除（不可找回）</option>
               </select>
             </label>
-            <label>密码 <input id="mySmbPass" type="password" placeholder="留空不改" autocomplete="new-password"></label>
             <button id="fsSettingsSave" class="primary" type="button">保存</button>
+            <button id="mySmbCopy" class="ghost" type="button" disabled>复制密码</button>
+            <button id="mySmbRegen" class="ghost" type="button" disabled>重新生成密码</button>
+          </div>
+          <div class="fs-inline" style="margin-top:.5rem">
+            <label style="flex:1;min-width:220px">共享根
+              <input id="mySmbRoot" type="text" placeholder="留空 = 应用 share 下的默认目录" autocomplete="off">
+            </label>
+            <button id="mySmbRootSave" class="ghost" type="button" disabled>保存路径</button>
           </div>
           <div id="mySmbStatus" class="kv"></div>
-          <p class="note">改过系统密码要重填。</p>
+          <p class="note">密码由应用生成，手机端连 SMB 时用这个账号密码。改完立即生效，不用重启。</p>
         </div>
       </div>
       <div class="panel">

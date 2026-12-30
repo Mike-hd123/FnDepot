@@ -1363,12 +1363,10 @@ async function loadDeleteMode() {
   } catch (e) { /* 读失败保持默认 */ }
 }
 
-// 删除方式与 SMB 密码共用这一个保存：密码留空就只保存删除方式
+// 删除方式保存（2026-12-30 起 SMB 密码由应用生成，不再从这里提交）
 async function saveFsSettings() {
   const sel = document.getElementById('deleteMode');
-  const inp = document.getElementById('mySmbPass');
   const btn = document.getElementById('fsSettingsSave');
-  const pw = (inp && inp.value) || '';
   const label = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
   const msgs = [];
@@ -1378,17 +1376,6 @@ async function saveFsSettings() {
     body: JSON.stringify({delete_mode: sel ? sel.value : 'system'})});
   if (r1 && r1.ok) msgs.push('删除方式已保存');
   else { bad = true; msgs.push('删除方式失败：' + ((r1 && r1.error) || '未知错误')); }
-  if (pw) {
-    const r2 = await api('/api/my-smb', {method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({password: pw})});
-    if (inp) inp.value = '';
-    if (r2 && r2.ok) {
-      if (r2.verified) msgs.push('密码已保存并验证通过');
-      else { bad = true; msgs.push('密码已保存，但连不上：' + (r2.reason || '未知原因')); }
-    } else { bad = true; msgs.push('密码失败：' + ((r2 && r2.error) || '未知错误')); }
-    await loadMySmb();
-  }
   if (btn) { btn.disabled = false; btn.textContent = label || '保存'; }
   toast(msgs.join('；'), bad);
 }
@@ -2754,6 +2741,9 @@ bkpLoadMaint();
 bkpLoadSettings();
 loadDeleteMode();
 $('#fsSettingsSave') && $('#fsSettingsSave').addEventListener('click', saveFsSettings);
+$('#mySmbCopy') && $('#mySmbCopy').addEventListener('click', copyMySmbPassword);
+$('#mySmbRegen') && $('#mySmbRegen').addEventListener('click', regenerateMySmb);
+$('#mySmbRootSave') && $('#mySmbRootSave').addEventListener('click', saveMySmbRoot);
 bkpLoadReception();
 $('#bkpCrossToggle') && $('#bkpCrossToggle').addEventListener('change', async (e) => {
   const next = !!e.target.checked;
@@ -3017,29 +3007,90 @@ async function loadWhoami() {
   return me;
 }
 
-/* ── 我的 SMB 密码（每个用户自己填，管理员不参与）─────────────────
-   Samba 密码和 fnOS 登录密码是两套，应用读不到（tdbsam 只有 root 能读），
-   所以由用户自己填一次，应用只记录并随 DFS 配置下发给手机。 */
+/* ── 我的 SMB 凭据（2026-12-30：密码由应用随机生成，界面不再填写）─────
+   Samba 密码和 fnOS 登录密码是两套，应用自己生成并维护；
+   用户只需要把这里显示的账号/密码照着输到手机端。 */
+let mySmbCred = {user: '', password: ''};
+
 async function loadMySmb() {
   const box = document.getElementById('mySmbStatus');
   const hint = document.getElementById('mySmbHint');
   if (!box) return;
   const r = await api('/api/my-smb?verify=1');   // 带 verify：真连一次 SMB，确认密码没失效
+  const copyBtn = document.getElementById('mySmbCopy');
+  const regenBtn = document.getElementById('mySmbRegen');
   if (!r.ok) {
     box.innerHTML = '<div><span>状态</span><b class="warn">' + esc(r.error || '读取失败') + '</b></div>';
     if (hint) hint.textContent = '—';
     const u0 = document.getElementById('mySmbUser');
     if (u0) u0.textContent = '—';
+    if (copyBtn) copyBtn.disabled = true;
+    if (regenBtn) regenBtn.disabled = true;
     return;
   }
   // 2026-12-27：只显示 SMB 账号（手机连本机用它），不再显示 fnOS 账号与共享名
   const smbUser = r.smbUser || '（未设置）';
   const userEl = document.getElementById('mySmbUser');
   if (userEl) userEl.textContent = smbUser;
-  // 状态直接并进账号名后面，不再单独占一行 kv
-  if (hint) hint.textContent = !r.smbReady ? '缺密码' : (r.verified ? '已验证 · 可以连' : '连不上');
-  box.innerHTML = r.reason
-    ? '<div><span>原因</span><b class="warn">' + esc(r.reason) + '</b></div>' : '';
+  mySmbCred = {user: r.smbUser || '', password: r.smbPassword || ''};
+  if (hint) hint.textContent = !r.smbReady ? '未配置' : (r.verified ? '已验证 · 可以连' : '连不上');
+  const rows = [];
+  if (r.smbReady) {
+    rows.push('<div><span>账号</span><b>' + esc(r.smbUser) + '</b></div>');
+    // 密码用等宽字体显示，方便逐字符核对（手机号抄到手机上时不容易看错）
+    rows.push('<div><span>密码</span><b style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em">'
+      + esc(r.smbPassword) + '</b></div>');
+    if (r.smbRoot) rows.push('<div><span>共享根</span><b>' + esc(r.smbRoot) + '</b></div>');
+  }
+  if (r.reason) rows.push('<div><span>原因</span><b class="warn">' + esc(r.reason) + '</b></div>');
+  box.innerHTML = rows.join('');
+  if (copyBtn) copyBtn.disabled = !r.smbReady;
+  if (regenBtn) regenBtn.disabled = !r.smbReady;
+  const rootBtn = document.getElementById('mySmbRootSave');
+  if (rootBtn) rootBtn.disabled = !r.smbReady;
+  // 共享根输入框：显示当前生效值；用户可改成自己的实际路径
+  const rootInput = document.getElementById('mySmbRoot');
+  if (rootInput && r.smbReady) rootInput.value = r.smbRoot || '';
+}
+
+async function saveMySmbRoot() {
+  const inp = document.getElementById('mySmbRoot');
+  if (!inp) return;
+  const root = inp.value.trim();
+  if (root && !root.startsWith('/')) { toast('共享根必须是绝对路径', true); return; }
+  const r = await api('/api/my-smb', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({root})});
+  if (r && r.ok) {
+    toast('共享根已保存' + (r.warning ? '（' + r.warning + '）' : ''));
+  } else {
+    toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+  }
+  await loadMySmb();
+}
+
+async function regenerateMySmb() {
+  if (!confirm('重新生成密码？\n\n手机端要立刻用新密码重连，正在用的设备会断开。')) return;
+  const r = await api('/api/my-smb', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({regenerate: true})});
+  if (r && r.ok) {
+    toast(r.verified ? '新密码已生成并验证通过' : '新密码已生成（验证：' + (r.reason || '未通过') + '）', !r.verified);
+  } else {
+    toast('生成失败：' + ((r && r.error) || '未知错误'), true);
+  }
+  await loadMySmb();
+}
+
+async function copyMySmbPassword() {
+  if (!mySmbCred.password) { toast('还没有密码', true); return; }
+  try {
+    await navigator.clipboard.writeText(mySmbCred.password);
+    toast('密码已复制');
+  } catch (e) {
+    // 剪贴板 API 在非安全上下文（http）下可能不可用，退回到选中文本
+    toast('复制失败，请手动选中密码', true);
+  }
 }
 
 /* ── 用户映射（管理员）────────────────────────────────────────── */

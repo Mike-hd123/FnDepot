@@ -27,9 +27,11 @@ import json
 import os
 import pwd
 import re
+import secrets
 import time
 
 import paths
+import ntlm
 
 VAR_DIR = os.environ.get("VAR_DIR", "/var/apps/mike-hyper/var")
 # 新布局：一个用户一个目录（users/<uid>/profile.json）。
@@ -56,6 +58,15 @@ INCLUDE_FILE = os.path.join(VAR_DIR, "smb-xiaomi.conf")
 # 注意：系统 `/etc/samba/users/<uid>.share.conf` 由 share_service 每次重建整份重写，
 # 所以我们的段**不能**放那里；放应用自己的 shares/<uid>.conf，再 include 进来。
 HYPER_SHARE = "XiaomiStorage"
+
+# SMB 凭据的密码由应用生成，不接受界面填写（2026-12-30 用户拍板）。
+# 去掉易混淆字符（0/O/1/l/I），手机上手输也不容易看错。
+_SMB_PW_ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def generate_smb_password(length=16):
+    """生成一个随机 SMB 密码。只含字母数字，去易混淆字符。"""
+    return "".join(secrets.choice(_SMB_PW_ALPHABET) for _ in range(length))
 
 
 def _now():
@@ -110,9 +121,12 @@ def _normalize(row):
             out["xiaomi"]["userId"] = str(xi.get("userId"))   # 设备归属判定用
     smb = row.get("smb")
     if isinstance(smb, dict) and smb.get("user"):
+        # root：该用户 SMB 共享的根目录（可空 = 走 share_path() 的默认推算）。
+        # 用户可以在界面上改成自己的实际路径；留空就用应用 share 下的默认目录。
         out["smb"] = {"user": str(smb.get("user") or ""),
                       "password": str(smb.get("password") or ""),
-                      "share": HYPER_SHARE}
+                      "share": HYPER_SHARE,
+                      "root": str(smb.get("root") or "").strip().rstrip("/")}
     return out
 
 
@@ -250,32 +264,72 @@ def bind(uid, username, account_key, tail="", user_id=""):
     return True, ""
 
 
-def set_smb(uid, user, password, share=HYPER_SHARE):
-    """管理员填该用户连 SMB 用的凭据。
+def set_smb(uid, user=None, password=None, share=HYPER_SHARE, root=None):
+    """给某个 fnOS 用户配 SMB 账号与共享根目录。密码由应用随机生成。
 
-    应用不生成、不校验、不回显密码 —— 只是搬运给 DFS 服务下发。
-    user 必须是该 fnOS 用户名（smbd 按连接账号 uid 加载 users/<uid>.share.conf）。
+    user    必须是该 fnOS 用户名（SMB 账号名 = 系统用户名，实测 Samba 强制要求
+            每个 SMB 账号都能在 unix passwd 里找到，虚拟账号会报
+            "smbpasswd database is corrupt!"）。None = 保留原值。
+    password 界面不再填写。None 或空串 = 保留已有密码；只有「原来就没有」时才生成
+            新的。需要重置密码请显式传 None 且先清掉原值，或直接调 reset_smb_password。
+    root    SMB 共享根目录。None = 不改；空串 = 回到默认推算（share_path）。
+    share   共享名，固定 XiaomiStorage。
     """
     uid = str(uid or "")
     if not uid:
         return False, "缺少 uid"
     users = load_map()
     row = users.get(uid) or {}
-    row["smb"] = {"user": str(user or ""), "password": str(password or ""),
-                  "share": HYPER_SHARE}
+    cur = row.get("smb") if isinstance(row.get("smb"), dict) else {}
+    cur_user = str(cur.get("user") or "")
+    cur_pw = str(cur.get("password") or "")
+    cur_root = str(cur.get("root") or "")
+
+    new_user = str(user if user is not None else cur_user).strip()
+    new_pw = str(password or "").strip() or cur_pw
+    if not new_pw:
+        # 首次配置：应用生成随机密码（用户拍板：界面不填密码，密码由我们管）
+        new_pw = generate_smb_password()
+    new_root = cur_root if root is None else str(root or "").strip().rstrip("/")
+    if new_root and not new_root.startswith("/"):
+        return False, "共享根目录必须是绝对路径"
+
+    row["smb"] = {"user": new_user, "password": new_pw,
+                  "share": HYPER_SHARE, "root": new_root}
     users[uid] = row
     _save_user(uid, row)
     return True, ""
 
 
-def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE):
+def reset_smb_password(uid):
+    """重新随机生成某用户的 SMB 密码（界面上「重新生成」按钮用）。"""
+    uid = str(uid or "")
+    if not uid:
+        return False, "缺少 uid", ""
+    users = load_map()
+    row = users.get(uid) or {}
+    cur = row.get("smb") if isinstance(row.get("smb"), dict) else {}
+    if not cur.get("user"):
+        return False, "该用户还没配 SMB 账号", ""
+    pw = generate_smb_password()
+    row["smb"] = {"user": str(cur.get("user") or ""), "password": pw,
+                  "share": HYPER_SHARE,
+                  "root": str(cur.get("root") or "")}
+    users[uid] = row
+    _save_user(uid, row)
+    return True, "", pw
+
+
+def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE,
+                root=None):
     """管理员给某个 fnOS 用户配「数据根 + SMB 凭据」。
 
     data_root：该用户数据落在哪（授权目录）；配了就不再走 <容器>/<账号目录> 那层。
     2026-12-26 起它只是「文件管理列表的第一项」：授权目录是列表，
     不再由一次授权升格成全局唯一的数据根（见 add_folder）。
-    user/password：该用户连 SMB 用的凭据，smbd 按连接账号 uid 加载 users/<uid>.share.conf。
-    密码落在 0600 的映射文件里（跟 lyra-storage.json 一样是明文，靠文件权限保护），接口不回显。
+    user/password：该用户连 SMB 用的账号与密码。密码由应用随机生成（2026-12-30 起
+    界面不再填写），这里传空 = 保留原值，原本也没有才生成。
+    root：SMB 共享根目录（可空 = 用 share_path 默认推算）。
     """
     uid = str(uid or "")
     if not uid:
@@ -293,14 +347,23 @@ def set_storage(uid, data_root=None, user=None, password=None, share=HYPER_SHARE
         cur.insert(0, root)             # 指定的目录排到第一项
         row["folders"] = cur
         row["dataRoot"] = cur[0]        # 降级为列表第一项，仅供旧逻辑读取
-    if user is not None or password is not None:
-        cur = row.get("smb") or {}
+    if user is not None or password is not None or root is not None:
+        cur = row.get("smb") if isinstance(row.get("smb"), dict) else {}
+        new_user = str(user if user is not None else cur.get("user") or "").strip()
+        new_pw = str(password or "").strip() or str(cur.get("password") or "")
+        if not new_pw:
+            new_pw = generate_smb_password()
+        new_root = (str(cur.get("root") or "") if root is None
+                    else str(root or "").strip().rstrip("/"))
+        if new_root and not new_root.startswith("/"):
+            return False, "共享根目录必须是绝对路径"
         row["smb"] = {
-            "user": str(user if user is not None else cur.get("user") or ""),
-            "password": str(password if password is not None else cur.get("password") or ""),
+            "user": new_user,
+            "password": new_pw,
             # 共享名固定为系统管理的那个，不从历史值继承（老值是手工段的名字，
             # 系统重建时会被抹掉，留着只会把错名写回 lyra-storage.json）。
             "share": HYPER_SHARE,
+            "root": new_root,
         }
     users[uid] = row
     _save_user(uid, row)
@@ -574,10 +637,12 @@ def smb_shares(uid):
     # custom.conf 里现在只放一行 `include = <appdata>/smb-xiaomi.conf`（安装/配置回调写的），
     # 真正的 [XiaomiStorage] 段在那个文件里。所以必须跟进 include 链，否则读不到共享。
     def _expand(target):
-        # 应用自己的 include 链里带 %Y（samba 连接时展开成 uid）—— 读文件时得自己替换，
-        # 否则会去开一个叫 %Y.conf 的字面文件，永远读不到共享段。
-        out = target.replace("%Y", str(uid or "")).replace("%U", str(uid or ""))
-        return out
+        # 私有 smbd 下 %U = 连接账号的**用户名**，%Y 在私有实例里运行时不展开
+        # （系统 smbd 里 %Y 才是 uid）。读文件时必须先替换，否则会去开一个叫
+        # 字面 `%U.conf` 的文件，永远读不到共享段。
+        row = get(uid) or {}
+        name = str(row.get("username") or "")
+        return target.replace("%U", name).replace("%Y", str(uid or ""))
 
     def _read(p, depth=0):
         try:
@@ -613,10 +678,14 @@ def smb_shares(uid):
             else:
                 wr = keys.get("writeable", keys.get("writable", "yes")).lower()
                 read_only = wr in ("no", "false", "0")
-            # path 里可能带 %Y（fnOS 给 samba 打的扩展 = 连接账号的 uid）。
-            # 前端要看到「这个用户实际落在哪」，所以替换成本次查询的 uid。
+            # path 里可能带 %U / %Y 变量，前端要看到「这个用户实际落在哪」，先替换掉。
             raw_path = keys.get("path", "")
-            shown_path = raw_path.replace("%Y", str(uid or "")).replace("%U", "") if raw_path else ""
+            shown_path = raw_path
+            if raw_path:
+                row = get(uid) or {}
+                shown_path = (raw_path
+                              .replace("%U", str(row.get("username") or ""))
+                              .replace("%Y", str(uid or "")))
             out.append({
                 "name": sec["name"],
                 "path": shown_path,
@@ -665,6 +734,8 @@ def view(uid=None):
             # share 为 None 表示管理员还没给这个用户配 SMB，此时不能下发凭据
             "share": share,
             "smbReady": bool((row.get("smb") or {}).get("user")),
+            # SMB 共享根（手机连上来看到的那个根）：用户可在界面改成自己的实际路径。
+            "smbRoot": share_path(key),
             # dataRoot 只作兼容别名：新布局不再落盘这个字段，取文件管理列表第一项。
             # 之前直接读 row["dataRoot"] 会恒为空，界面「数据根目录」输入框跟着空白（P1#10）。
             "dataRoot": folders[0] if folders else "",
@@ -736,9 +807,10 @@ SHARE_BODY = """\
 
 INCLUDE_BODY = """\
 # 由 cmd/install_callback / config_callback 生成；属主 mike-hyper，应用可改。
-# 每个 fnOS 用户一个共享段，放在 shares/<uid>.conf；%Y = 连接账号的 uid，
-# samba 在每次连接时展开并重读，所以应用改完立即生效、不需要 reload。
-include = {shares}/%Y.conf
+# 每个 fnOS 用户一个共享段，放在 shares/<用户名>.conf。
+# %U = 连接账号的用户名（实测：私有 smbd 下 %U 运行时按会话展开并重读，
+# 所以应用改完立即生效、不需要 reload；%Y 在私有实例里不展开，别改回去）。
+include = {shares}/%U.conf
 """
 
 
@@ -754,11 +826,20 @@ def _force_user():
 
 
 def share_path(uid):
-    """该用户的共享路径 = 他的备份根。
+    """该用户的 SMB 共享根目录（手机连上来看到的那个根）。
 
-    备份根以「备份设置里的 path」为准（2026-12-26 口径，按 fnOS 用户单独存），
-    未设置时回落该用户第一个授权目录；两者都没有才返回空串（= 不生成共享）。
+    优先级（2026-12-30 用户拍板：默认应用 share 下，用户可改成自己的实际路径）：
+      ① profile 里显式设的 smb.root（界面上改的那个）
+      ② 备份设置里的 path（老用户升级沿用，不搬迁数据）
+      ③ 该用户第一个授权目录
+      ④ 应用 share 下的默认目录 backup/<uid>（新用户落这里）
+    全都拿不到才返回空串（= 不生成共享）。
     """
+    row = get(uid) or {}
+    smb = row.get("smb") if isinstance(row.get("smb"), dict) else {}
+    explicit = str(smb.get("root") or "").strip().rstrip("/")
+    if explicit.startswith("/"):
+        return explicit
     try:
         import user_settings
         root = user_settings.backup_root(uid)
@@ -778,11 +859,24 @@ def share_path(uid):
 
 
 def share_file(uid):
-    return os.path.join(SHARES_DIR, "%s.conf" % str(uid or ""))
+    """该用户的共享段文件名。
+
+    2026-12-30 起**必须用用户名**：私有 smbd 下 `include = .../shares/%U.conf`
+    的 `%U` 是连接账号的**用户名**，实测 `%Y`（系统 smbd 里是 uid）在私有实例
+    里运行时不展开（启动时变成 0.conf，连接直接 BAD_NETWORK_NAME）。
+    拿不到用户名就返回空串（调用方据此判定「不生成共享」）。
+    """
+    row = get(uid) or {}
+    name = str(row.get("username") or "").strip()
+    if not name:
+        return ""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "", name)
+    return os.path.join(SHARES_DIR, safe + ".conf") if safe else ""
 
 
 def include_line():
-    return "include = %s/%%Y.conf" % SHARES_DIR
+    """全局 smb.conf 里那行 include —— %U = 连接账号用户名。"""
+    return "include = %s/%%U.conf" % SHARES_DIR
 
 
 def sync_share(uid):
@@ -801,6 +895,10 @@ def sync_share(uid):
     target = share_file(uid)
     if not user or not path:
         # 没配置（没有数据根 / 没有用户名）→ 不提供共享，顺手清掉旧文件
+        if not target:
+            # 连用户名都没有（极早期数据），旧文件无从定位；sync_all_shares 会按
+            # 「不在 wanted 集合里」清掉 shares 目录下所有残留 .conf。
+            return True, "缺少用户名，不提供 %s 共享" % HYPER_SHARE
         try:
             os.remove(target)
         except FileNotFoundError:
@@ -823,6 +921,58 @@ def sync_share(uid):
     return True, ""
 
 
+def smb_targets():
+    """所有启用了 SMB 的用户 → [{uid, username, password, path}]。
+
+    私有 smbd 按这个清单生成 shares/<用户名>.conf 与 smbpasswd。
+    只收录「配了 SMB 账号 + 有密码 + 系统 passwd 里确实有该用户」的记录：
+    Samba 强制要求 SMB 账号能在 unix passwd 里找到，虚拟账号会报
+    `smbpasswd database is corrupt!`（实测日志原文）。
+    """
+    out = []
+    for uid, row in sorted(load_map().items(),
+                           key=lambda x: int(x[0]) if str(x[0]).isdigit() else 0):
+        smb = row.get("smb") if isinstance(row.get("smb"), dict) else {}
+        user = str(smb.get("user") or "").strip()
+        pw = str(smb.get("password") or "")
+        if not user or not pw:
+            continue
+        try:
+            ent = pwd.getpwnam(user)
+        except KeyError:
+            continue                    # 系统里没有这个用户，Samba 会拒绝
+        path = share_path(uid)
+        if not path:
+            continue
+        out.append({"uid": str(uid), "username": user,
+                    "password": pw, "path": path,
+                    "sys_uid": ent.pw_uid})
+    return out
+
+
+def write_smbpasswd(path):
+    """按映射表重写 smbpasswd 文件（私有 smbd 的 passdb）。
+
+    返回 (ok, count, errors)。密码由应用生成，界面不填；条目格式与系统
+    smbpasswd 写的一致（见 ntlm.smbpasswd_line）。
+    """
+    rows = smb_targets()
+    lines, errors = [], []
+    for r in rows:
+        try:
+            lines.append(ntlm.smbpasswd_line(r["username"], r["sys_uid"],
+                                             r["password"]))
+        except Exception as exc:                     # 单条失败不该拖垮整个文件
+            errors.append("%s: %s" % (r["username"], exc))
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        paths.atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""),
+                                0o600)
+    except OSError as exc:
+        return False, 0, errors + [str(exc)]
+    return True, len(lines), errors
+
+
 def sync_all_shares():
     """启动对账：按映射表重生成所有共享段，并删掉没有对应配置的残留文件。"""
     out = {"written": [], "removed": [], "errors": []}
@@ -831,7 +981,8 @@ def sync_all_shares():
         uid = str(row.get("uid") or "")
         ok, reason = sync_share(uid)
         if ok:
-            if share_path(uid):
+            target = share_file(uid)
+            if share_path(uid) and target:
                 wanted.add(os.path.basename(share_file(uid)))
             else:
                 out["removed"].append(uid)
